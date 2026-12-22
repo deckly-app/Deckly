@@ -1,7 +1,7 @@
 # About these docs
 
 These docs are Markdown files in
-[`docs/sdk`](https://github.com/deckly-app/Deckly/tree/dev/docs/sdk) of
+[`docs/sdk`](https://github.com/deckly-app/Deckly/tree/main/docs/sdk) of
 the Deckly repository. The same files make:
 
 - this site, built with [mdBook](https://rust-lang.github.io/mdBook/);
@@ -30,7 +30,7 @@ cargo dev book
 
 Every page has an edit button at the top right. Changes go through the
 usual Deckly workflow (see
-[CONTRIBUTING.md](https://github.com/deckly-app/Deckly/blob/dev/CONTRIBUTING.md)).
+[CONTRIBUTING.md](https://github.com/deckly-app/Deckly/blob/main/CONTRIBUTING.md)).
 
 The Rust examples on these pages are tested:
 

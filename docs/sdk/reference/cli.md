@@ -21,8 +21,9 @@ the same. `deckly-cli help <command>` prints a command's options.
 | `pack` | Builds with optimizations, validates, and writes `target/deckly/<id>-<version>-<target>.decklyPlugin`. `-o <file>` writes it elsewhere. |
 | `pack --merge <files>...` | Joins files of one plugin and version, packed on different systems, into one with every system's program. |
 | `log [id]` | Prints the plugin's log; `-f` keeps printing new lines. |
+| `doctor` | Says whether Rust, git and Deckly are ready, where Deckly's settings folder is and which plugins are linked, with what to do about anything missing. Installs nothing; fails when a plugin cannot be built here. |
 
-Every command except `create` works in the plugin's folder or any folder
+Every command except `create` and `doctor` works in the plugin's folder or any folder
 inside it. In a Cargo workspace with several plugins, pick one with
 `-p <package>`. `--release` builds with optimizations, and
 `--config-dir <folder>` names Deckly's settings folder (otherwise

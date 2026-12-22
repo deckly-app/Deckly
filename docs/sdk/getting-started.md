@@ -4,21 +4,19 @@ In about ten minutes you make a plugin with one action, run it in Deckly,
 change it while it runs, test it, and pack it into one file to share. The
 plugin tool, `deckly-cli`, does the setup; you write the action.
 
+Want an AI agent to do all of it? Give it
+[this guide](https://github.com/deckly-app/Deckly/blob/main/skills/create-deckly-plugin/SKILL.md)
+and say what the key should do.
+
 ## 1. What you need
 
 - **Rust** 1.95 or newer, from [rustup.rs](https://rustup.rs). A plugin is
   a Rust program.
-- **Deckly** that runs Deckly plugins. Until the next release that is a
-  build from the `dev` branch:
-
-  ```sh
-  git clone -b dev https://github.com/deckly-app/Deckly
-  cd Deckly
-  cargo dev --release
-  ```
-
-  The [Deckly README](https://github.com/deckly-app/Deckly#build) lists the
-  system libraries the build needs on Linux.
+  Rust also needs a linker: `gcc` on Linux, `xcode-select --install` on
+  macOS, the Visual Studio Build Tools on Windows (rustup offers them).
+- **Deckly** 0.0.6 or newer, from
+  [its README](https://github.com/deckly-app/Deckly#install). The ready-made
+  build is all you need: you compile only your plugin, never Deckly.
 - A Stream Deck to press the key. Without one you can still build, run and
   test the plugin; the editor shows the key.
 
@@ -31,7 +29,8 @@ cargo install deckly-cli
 ```
 
 The tool is also a Cargo subcommand: every
-`deckly-cli ...` below works as `cargo deckly ...` too.
+`deckly-cli ...` below works as `cargo deckly ...` too. `deckly-cli doctor`
+says whether anything is missing on this computer.
 
 ## 3. Create the project
 

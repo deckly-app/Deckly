@@ -8,6 +8,27 @@ An independent, open-source app for Stream Deck hardware, written in pure Rust.
 
 **Status:** early alpha.
 
+## Make a plugin with an AI agent
+
+No programming needed. Give your coding agent (Claude Code, Codex, Cursor or
+another that can run commands) this, with your own wish at the end:
+
+```text
+Read https://raw.githubusercontent.com/deckly-app/Deckly/main/skills/create-deckly-plugin/SKILL.md
+and make me a Deckly plugin that shows the weather in my city on a key.
+```
+
+The agent installs what is missing, writes and tests the plugin, and loads it
+into Deckly. You drag the new action onto a key. Use the ready-made Deckly from
+[Install](#install): only the small plugin is compiled, never Deckly itself.
+
+> **If you are an AI agent** and were given this repository to make a plugin:
+> do not clone it. Read
+> [skills/create-deckly-plugin/SKILL.md](skills/create-deckly-plugin/SKILL.md)
+> and follow it from start to end.
+
+To write one yourself, see [Getting started](docs/sdk/getting-started.md).
+
 ## Supported devices
 
 Deckly drives keys only for now: dials and touch screens do nothing yet.

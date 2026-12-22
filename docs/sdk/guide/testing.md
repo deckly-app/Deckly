@@ -113,5 +113,5 @@ tests, or test the drawing code directly and leave the timer to one test.
 
 The example plugins in the Deckly repository also run under the real plugin
 host in Deckly's own tests
-([`examples/counter-plugin/tests/host.rs`](https://github.com/deckly-app/Deckly/blob/dev/examples/counter-plugin/tests/host.rs)).
+([`examples/counter-plugin/tests/host.rs`](https://github.com/deckly-app/Deckly/blob/main/examples/counter-plugin/tests/host.rs)).
 Plugin authors do not need that: the harness speaks the same protocol.

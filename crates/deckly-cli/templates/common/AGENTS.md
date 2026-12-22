@@ -119,8 +119,12 @@ tested when it was not.
 
 ## Running and shipping
 
-- `deckly-cli dev` builds, links into the Deckly on this computer and
-  restarts the plugin on every save.
+- `deckly-cli link` builds, links into the Deckly on this computer, restarts
+  the plugin there and exits. Agents use this one, after each change.
+- `deckly-cli dev` does the same on every save and runs until stopped; do not
+  start it in a shell that waits for the command to end. `deckly-cli log`
+  prints the plugin's log once.
+- `deckly-cli doctor` says what is missing on this computer.
 - `deckly-cli pack` makes a `.decklyPlugin` for this system.
 - A `v*` tag runs `.github/workflows/release.yml` (when present), which
   packs on Linux, Windows and macOS and joins them into one file.
