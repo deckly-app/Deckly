@@ -246,6 +246,19 @@ program or `.desktop` file, or a full command with arguments, for example
 `/path/to/python /path/to/script.py toggle "Desk Lamp"`. A command runs
 directly, not in a shell: for pipes, use `sh -c "..."`.
 
+Close asks an application's windows to close, as their close button would, so
+it may still ask about unsaved work. **Applications…** and **File…** choose it.
+A program without a window is asked to quit instead; Windows has no such
+request, so there it ends at once. A second press within five seconds does not
+cut an application short while it closes. What Linux desktops allow differs:
+
+| Session | Windows Deckly can close |
+| --- | --- |
+| X11 | all |
+| Wayland: Hyprland, Sway and other wlroots compositors | all |
+| Wayland: KDE | all |
+| Wayland: GNOME | those that run through XWayland; other programs are asked to quit |
+
 On Linux, Hotkey and Text pick the way that works in your session:
 
 | Session | Way | Setup |
