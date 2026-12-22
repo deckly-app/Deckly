@@ -121,6 +121,9 @@ enum FolderNav {
 /// What the canvas shows: a page, or a folder opened from it.
 struct View {
     page: usize,
+    /// The pinned actions are on the canvas, or the folders were opened
+    /// from them.
+    pinned: bool,
     /// Open folders, outermost first.
     path: Vec<String>,
     live: Live,
@@ -130,24 +133,64 @@ impl View {
     fn location(&self, key: Option<u8>) -> Location {
         Location {
             page: self.page,
+            pinned: self.pinned,
             path: self.path.clone(),
             key,
         }
     }
 
-    /// The page or folder on the canvas.
+    /// The page, folder or pinned actions on the canvas.
     fn shown<'a>(&self, profile: &'a Profile) -> Option<&'a Page> {
         match self.path.last() {
             Some(id) => profile.folder(id),
+            None if self.pinned => profile.pinned.as_ref(),
             None => profile.pages.get(self.page),
         }
     }
 
+    /// The keys of what is on the canvas, its own ones without pinned keys.
     fn keys<'a>(&self, profile: &'a mut Profile) -> Option<&'a mut BTreeMap<u8, KeyConfig>> {
         match self.path.last() {
             Some(id) => profile.folder_mut(id).map(|f| &mut f.keys),
+            // Emptied pinned actions are dropped before the profile is kept.
+            None if self.pinned => Some(&mut profile.pinned.get_or_insert_with(Page::new).keys),
             None => profile.pages.get_mut(self.page).map(|p| &mut p.keys),
         }
+    }
+
+    /// The canvas shows the pinned actions themselves.
+    fn on_pinned(&self) -> bool {
+        self.pinned && self.path.is_empty()
+    }
+
+    /// The id of what is on the canvas.
+    fn page_id(&self, profile: &Profile) -> String {
+        self.shown(profile)
+            .map(|p| p.id.clone())
+            .unwrap_or_default()
+    }
+
+    /// The key at `index` as the canvas shows it, pinned keys included.
+    fn key<'a>(&self, profile: &'a Profile, index: u8) -> Option<deckly_core::ShownKey<'a>> {
+        profile.resolve(self.shown(profile)?, index)
+    }
+
+    /// The key at `index` to edit: the canvas's own key, else the key pinned
+    /// there, which is the same on every page.
+    fn key_mut<'a>(&self, profile: &'a mut Profile, index: u8) -> Option<&'a mut KeyConfig> {
+        let pinned = self.key(profile, index).is_some_and(|k| k.pinned) && !self.on_pinned();
+        if pinned {
+            profile.pinned.as_mut()?.keys.get_mut(&index)
+        } else {
+            self.keys(profile)?.get_mut(&index)
+        }
+    }
+
+    /// The id plugins know the key at `index` by: the page that keeps it.
+    fn owner(&self, profile: &Profile, index: u8) -> String {
+        self.key(profile, index)
+            .map(|k| k.page.id.clone())
+            .unwrap_or_else(|| self.page_id(profile))
     }
 }
 
@@ -165,14 +208,79 @@ struct GroupEdit {
 enum DragPayload {
     /// A built-in or plugin action, by UUID.
     Action(String),
-    Key(u8),
+    /// A key, by the id of the page or folder it is on and its place there.
+    Key { page: String, index: u8 },
     /// An action in the open Multi Action, by position.
     Member(usize),
 }
 
+/// The side of the key image in the drag preview, in points.
+const DRAG_ICON: f32 = 36.0;
+
+/// What the drag preview under the pointer shows, taken when a drag starts.
+enum DragLook {
+    /// A key's icon, without its title or wallpaper.
+    Key(TextureHandle),
+    /// A Multi Action step: its plugin image, or its glyph.
+    Member {
+        image: Option<egui::TextureId>,
+        glyph: &'static str,
+    },
+}
+
 enum KeyCommand {
     Copy(u8),
-    Paste(u8, KeyClipboard),
+    /// Copy the key, then take it off its page or folder.
+    Cut(u8),
+    Paste(u8, Box<KeyClipboard>),
+}
+
+/// Pin the key at a place of a page or folder, or unpin the key pinned there
+/// onto a page or folder.
+enum PinCommand {
+    Pin(u8, String),
+    Unpin(u8, String),
+}
+
+/// How long a drag rests on a page chip before that page opens.
+const PAGE_SPRING: Duration = Duration::from_millis(500);
+
+/// Moves the key at `from` on the page `from_page` to `to` on the page
+/// `to_page`; a key already at `to` goes to where the moved key was. Only
+/// pages, not folders or the pinned actions, trade keys this way.
+fn swap_across_pages(
+    profile: &mut Profile,
+    from_page: &str,
+    from: u8,
+    to_page: &str,
+    to: u8,
+) -> bool {
+    let (Some(a), Some(b)) = (
+        profile.pages.iter().position(|p| p.id == from_page),
+        profile.pages.iter().position(|p| p.id == to_page),
+    ) else {
+        return false;
+    };
+    if a == b || to >= profile.model().key_count() {
+        return false;
+    }
+    let Some(key) = profile.pages.get_mut(a).and_then(|p| p.keys.remove(&from)) else {
+        return false;
+    };
+    let Some(target) = profile.pages.get_mut(b) else {
+        return false;
+    };
+    let displaced = target.keys.insert(to, key);
+    if let (Some(back), Some(source)) = (displaced, profile.pages.get_mut(a)) {
+        source.keys.insert(from, back);
+    }
+    true
+}
+
+/// Whether what is on the canvas has a key of its own at `index`.
+fn keys_has(profile: &Profile, view: &View, index: u8) -> bool {
+    view.shown(profile)
+        .is_some_and(|p| p.keys.contains_key(&index))
 }
 
 struct PendingPaste {
@@ -216,6 +324,13 @@ pub struct App {
     selected_device: Option<String>,
     offline_profile: Option<String>,
     selected_key: Option<u8>,
+    /// How the key or Multi Action step being dragged looks.
+    drag_look: Option<DragLook>,
+    /// The page chip a drag rests on, and since when: after a moment the
+    /// page opens, so the drag can end on one of its keys.
+    page_hover: Option<(usize, Instant)>,
+    /// The profile whose pinned actions are on the canvas.
+    pinned_view: Option<String>,
     /// Open while `selected_key` holds actions and is being edited.
     group: Option<GroupEdit>,
     /// The action of the open group key; the list shows what fits in it.
@@ -303,6 +418,9 @@ impl App {
             selected_device: None,
             offline_profile: None,
             selected_key: None,
+            drag_look: None,
+            page_hover: None,
+            pinned_view: None,
             group: None,
             group_holder: None,
             search: String::new(),
@@ -516,6 +634,53 @@ impl App {
         let id = tex.id();
         self.textures.insert((hash, px), tex);
         id
+    }
+
+    /// Draws what is being dragged under the pointer: a key's own image, or
+    /// the icon of an action or Multi Action step.
+    fn drag_preview(&mut self, ctx: &egui::Context) {
+        let Some(payload) = egui::DragAndDrop::payload::<DragPayload>(ctx) else {
+            self.drag_look = None;
+            return;
+        };
+        let Some(pos) = ctx.pointer_interact_pos() else {
+            return;
+        };
+        let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("drag-preview"));
+        let p = ctx.layer_painter(layer);
+        let look = match (&*payload, &self.drag_look) {
+            (DragPayload::Key { .. }, Some(DragLook::Key(image))) => {
+                let r = Rect::from_center_size(pos + vec2(20.0, 20.0), Vec2::splat(40.0));
+                p.rect_filled(r, CornerRadius::same(8), KEY_BORDER);
+                p.add(
+                    egui::epaint::RectShape::filled(
+                        r.shrink(2.0),
+                        CornerRadius::same(6),
+                        Color32::WHITE,
+                    )
+                    .with_texture(
+                        image.id(),
+                        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                    ),
+                );
+                return;
+            }
+            (DragPayload::Member(_), Some(DragLook::Member { image, glyph })) => (*image, *glyph),
+            (DragPayload::Action(uuid), _) => (
+                None,
+                actions::find(uuid).map_or(icon::PUZZLE_PIECE, |a| a.icon),
+            ),
+            (DragPayload::Key { .. } | DragPayload::Member(_), _) => (None, icon::SQUARE),
+        };
+        let r = Rect::from_center_size(pos + vec2(20.0, 20.0), Vec2::splat(40.0));
+        p.rect_filled(r, CornerRadius::same(8), KEY_BORDER);
+        p.rect_filled(r.shrink(2.0), CornerRadius::same(6), Color32::BLACK);
+        match look {
+            (Some(image), _) => draw_list_icon(&p, r.shrink(9.0), Some(image), TEXT),
+            (None, glyph) => {
+                p.text(r.center(), Align2::CENTER_CENTER, glyph, font(20.0), TEXT);
+            }
+        }
     }
 
     /// A texture for a plugin image (action and category icons).
@@ -1211,22 +1376,44 @@ impl App {
         let mut changed = false;
         let mut open_group = false;
         let mut command = None;
+        let mut pin_command = None;
+        let mut cross_page = None;
         let live = view.live;
-        let page_id = view
-            .path
-            .last()
-            .cloned()
-            .or_else(|| profile.pages.get(view.page).map(|p| p.id.clone()))
-            .unwrap_or_default();
-        let overlays: HashMap<u8, Overlay> = match view.keys(profile) {
-            Some(keys) => {
+        if view.on_pinned() {
+            profile.pinned.get_or_insert_with(Page::new);
+        }
+        let page_id = view.page_id(profile);
+        let overlays: HashMap<u8, Overlay> = match view.shown(profile) {
+            Some(page) => {
                 let s = runtime::lock(&self.state);
-                keys.iter()
-                    .filter_map(|(&i, k)| Some((i, s.overlay(&plugins::context(&page_id, i), k)?)))
+                profile
+                    .shown_keys(page)
+                    .into_iter()
+                    .filter_map(|(i, k)| {
+                        Some((i, s.overlay(&plugins::context(&k.page.id, i), k.key)?))
+                    })
                     .collect()
             }
             None => HashMap::new(),
         };
+        // Pinned keys show, dimmed, where the canvas has no key of its own.
+        let pins: BTreeMap<u8, KeyConfig> = profile
+            .pinned
+            .as_ref()
+            .map(|p| p.keys.clone())
+            .unwrap_or_default();
+        let ghosts = if view.on_pinned() {
+            BTreeMap::new()
+        } else {
+            pins.clone()
+        };
+        // Unpinning on the pinned actions puts the key on the current page.
+        let unpin_page = profile.pages.get(view.page).map(|p| {
+            (
+                p.id.clone(),
+                p.keys.keys().copied().collect::<HashSet<u8>>(),
+            )
+        });
         if overlays
             .values()
             .any(|o| self.renderer.shown_mark(Some(o)).is_some())
@@ -1238,7 +1425,10 @@ impl App {
             .shown(profile)
             .and_then(|p| profile.wallpaper_of(p, global.as_ref()))
             .map(|(w, _)| w.clone());
-        self.wallpaper_button(ui, &geo, profile, view, wallpaper.is_some());
+        // Pinned actions show on pages that bring their own wallpaper.
+        if !view.on_pinned() {
+            self.wallpaper_button(ui, &geo, profile, view, wallpaper.is_some());
+        }
         let Some(keys) = view.keys(profile) else {
             return;
         };
@@ -1256,12 +1446,33 @@ impl App {
             let rect = Rect::from_min_size(min, Vec2::splat(key_size));
             let response = ui.interact(rect, ui.id().with(("key", index)), Sense::click_and_drag());
             let config = keys.get(&index).cloned();
+            let ghost = ghosts.get(&index).filter(|_| config.is_none());
             // The parent folder key stays in its folder; it can only move.
             let placed = config
                 .as_ref()
                 .is_some_and(|k| k.action == actions::PARENT_FOLDER);
-            if config.is_some() {
-                response.dnd_set_drag_payload(DragPayload::Key(index));
+            if let Some(key) = &config {
+                response.dnd_set_drag_payload(DragPayload::Key {
+                    page: page_id.clone(),
+                    index,
+                });
+                if response.drag_started() {
+                    // Only the key's icon: no title, no piece of the wallpaper.
+                    let icon_only = KeyConfig {
+                        title: String::new(),
+                        ..key.clone()
+                    };
+                    let px = (DRAG_ICON * ppp).round().clamp(32.0, 288.0) as u32;
+                    let img = self
+                        .renderer
+                        .render_on(Some(&icon_only), px, live, None, None);
+                    let size = [px as usize, px as usize];
+                    let color = ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+                    let image = ui
+                        .ctx()
+                        .load_texture("drag-key", color, TextureOptions::LINEAR);
+                    self.drag_look = Some(DragLook::Key(image));
+                }
             }
             let hovered_drop = response.dnd_hover_payload::<DragPayload>().is_some();
             let border_color = if hovered_drop {
@@ -1296,6 +1507,24 @@ impl App {
                         protect_badge(&painter, inner);
                     }
                 }
+                None if let Some(key) = ghost => {
+                    let tex = self.texture(
+                        ui.ctx(),
+                        Some(key),
+                        tex_px,
+                        Live {
+                            pressed: pressed.contains(&index),
+                            ..live
+                        },
+                        overlays.get(&index),
+                        backdrop,
+                    );
+                    painter.add(
+                        egui::epaint::RectShape::filled(inner, inner_radius, PINNED_TINT)
+                            .with_texture(tex, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0))),
+                    );
+                    pin_badge(&painter, inner);
+                }
                 // An empty key shows its piece of the wallpaper.
                 None if backdrop.is_some() => {
                     let tex = self.texture(ui.ctx(), None, tex_px, live, None, backdrop);
@@ -1319,7 +1548,11 @@ impl App {
                             open_group = true;
                         }
                     }
-                    &DragPayload::Key(from) if from != index => {
+                    DragPayload::Key { page, index: from } if *page != page_id => {
+                        // Applied after the loop, which holds this page's keys.
+                        cross_page = Some((page.clone(), *from, index));
+                    }
+                    &DragPayload::Key { index: from, .. } if from != index => {
                         let a = keys.remove(&from);
                         let b = keys.remove(&index);
                         if let Some(a) = a {
@@ -1329,7 +1562,7 @@ impl App {
                             keys.insert(from, b);
                         }
                     }
-                    DragPayload::Key(_) | DragPayload::Member(_) => {}
+                    DragPayload::Key { .. } | DragPayload::Member(_) => {}
                 }
                 self.selected_key = Some(index);
                 self.recording_hotkey = false;
@@ -1348,7 +1581,7 @@ impl App {
             }
             // Double-clicking a folder opens it, as in the official app.
             if response.double_clicked()
-                && let Some(key) = &config
+                && let Some(key) = config.as_ref().or(ghost)
             {
                 if placed {
                     self.folder_nav = Some(FolderNav::Up);
@@ -1363,7 +1596,7 @@ impl App {
             }
             response.context_menu(|ui| {
                 // A blank key can become a Multi Action or Key Logic key.
-                if config.is_none() {
+                if config.is_none() && ghost.is_none() {
                     for (uuid, text) in [
                         (actions::MULTI_ACTION, "Create Multi Action"),
                         (actions::KEY_LOGIC, "Create Key Logic Action"),
@@ -1385,6 +1618,21 @@ impl App {
                 if ui
                     .add_enabled(
                         config.is_some() && !placed,
+                        egui::Button::new(format!("{}  Cut", icon::SCISSORS)).shortcut_text(
+                            ui.ctx().format_shortcut(&egui::KeyboardShortcut::new(
+                                egui::Modifiers::COMMAND,
+                                egui::Key::X,
+                            )),
+                        ),
+                    )
+                    .clicked()
+                {
+                    command = Some(KeyCommand::Cut(index));
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(
+                        (config.is_some() || ghost.is_some()) && !placed,
                         egui::Button::new(format!("{}  Copy", icon::COPY)).shortcut_text(
                             ui.ctx().format_shortcut(&egui::KeyboardShortcut::new(
                                 egui::Modifiers::COMMAND,
@@ -1410,7 +1658,7 @@ impl App {
                     .clicked()
                 {
                     if let Some(c) = self.clipboard.clone() {
-                        command = Some(KeyCommand::Paste(index, c));
+                        command = Some(KeyCommand::Paste(index, Box::new(c)));
                     }
                     ui.close();
                 }
@@ -1424,6 +1672,57 @@ impl App {
                     keys.remove(&index);
                     changed = true;
                     ui.close();
+                }
+                ui.separator();
+                if ghost.is_some() {
+                    if ui
+                        .button(format!("{}  Unpin Action", icon::PUSH_PIN_SLASH))
+                        .on_hover_text(
+                            "Moves the action onto this page; other pages no longer show it",
+                        )
+                        .clicked()
+                    {
+                        pin_command = Some(PinCommand::Unpin(index, page_id.clone()));
+                        ui.close();
+                    }
+                } else if view.on_pinned() {
+                    let target = unpin_page
+                        .as_ref()
+                        .filter(|(_, taken)| !taken.contains(&index));
+                    let resp = ui
+                        .add_enabled(
+                            config.is_some() && target.is_some(),
+                            egui::Button::new(format!("{}  Unpin Action", icon::PUSH_PIN_SLASH)),
+                        )
+                        .on_hover_text("Moves the action onto the current page")
+                        .on_disabled_hover_text(
+                            "The current page has its own action at this place",
+                        );
+                    if resp.clicked()
+                        && let Some((target, _)) = target
+                    {
+                        pin_command = Some(PinCommand::Unpin(index, target.clone()));
+                        ui.close();
+                    }
+                } else {
+                    let resp = ui
+                        .add_enabled(
+                            config.is_some() && !placed && !pins.contains_key(&index),
+                            egui::Button::new(format!("{}  Pin Action", icon::PUSH_PIN)),
+                        )
+                        .on_hover_text(
+                            "Shows the action at this place on every page and folder of the \
+                             profile that has no action there",
+                        )
+                        .on_disabled_hover_text(if pins.contains_key(&index) {
+                            "Another action is pinned at this place"
+                        } else {
+                            "Only an action on a key can be pinned"
+                        });
+                    if resp.clicked() {
+                        pin_command = Some(PinCommand::Pin(index, page_id.clone()));
+                        ui.close();
+                    }
                 }
                 if let Some(key) = keys
                     .get_mut(&index)
@@ -1473,11 +1772,45 @@ impl App {
         {
             changed = true;
         }
+        if let Some((from_page, from, to)) = cross_page
+            && !view.on_pinned()
+        {
+            changed |= swap_across_pages(profile, &from_page, from, &page_id, to);
+        }
+        if let Some(pin) = pin_command {
+            let done = match &pin {
+                PinCommand::Pin(index, page) => profile.pin(page, *index),
+                PinCommand::Unpin(index, page) => profile.unpin(*index, page),
+            };
+            match done {
+                Ok(()) => changed = true,
+                Err(e) => runtime::lock(&self.state).notify(e.to_string()),
+            }
+        }
         if changed {
             self.mark_dirty(&profile.id);
         }
+        // A pinned key is copied from the pinned actions.
+        let pinned_now = profile.pinned.as_ref().map(|p| p.id.clone());
+        let ghost_shown: HashSet<u8> = match (&profile.pinned, view.on_pinned()) {
+            (Some(pinned), false) => pinned
+                .keys
+                .keys()
+                .copied()
+                .filter(|&i| !keys_has(profile, view, i))
+                .collect(),
+            _ => HashSet::new(),
+        };
+        let copy_from = |index: u8| match &pinned_now {
+            Some(pinned) if ghost_shown.contains(&index) => pinned.clone(),
+            _ => page_id.clone(),
+        };
         if let Some(command) = command {
-            self.key_command(ui.ctx(), profile, &page_id, view.path.len(), command);
+            let from = match &command {
+                KeyCommand::Copy(index) => copy_from(*index),
+                KeyCommand::Cut(..) | KeyCommand::Paste(..) => page_id.clone(),
+            };
+            self.key_command(ui.ctx(), profile, &from, view.path.len(), command);
         }
         // winit maps Ctrl (Windows/Linux) or Cmd (macOS) to these events,
         // including the physical-key fallback for non-Latin layouts.
@@ -1489,9 +1822,18 @@ impl App {
                 egui::Event::Copy => self.key_command(
                     ui.ctx(),
                     profile,
-                    &page_id,
+                    &copy_from(index),
                     view.path.len(),
                     KeyCommand::Copy(index),
+                ),
+                // A pinned key shown on this page is cut from the pinned
+                // actions only by Unpin, as Delete leaves it too.
+                egui::Event::Cut if keys_has(profile, view, index) => self.key_command(
+                    ui.ctx(),
+                    profile,
+                    &page_id,
+                    view.path.len(),
+                    KeyCommand::Cut(index),
                 ),
                 egui::Event::Paste(text) => match KeyClipboard::from_text(&text) {
                     Ok(Some(copy)) => self.key_command(
@@ -1499,7 +1841,7 @@ impl App {
                         profile,
                         &page_id,
                         view.path.len(),
-                        KeyCommand::Paste(index, copy),
+                        KeyCommand::Paste(index, Box::new(copy)),
                     ),
                     Ok(None) => {}
                     Err(e) => runtime::lock(&self.state).notify(e),
@@ -1509,12 +1851,12 @@ impl App {
         }
 
         if view.path.is_empty() {
-            self.pager(ui, &geo, profile, &mut view.page);
+            self.pager(ui, &geo, profile, &mut view.page, &mut view.pinned);
         } else {
             self.folder_strip(ui, &geo, profile, view);
         }
 
-        drag_preview(ui.ctx());
+        self.drag_preview(ui.ctx());
     }
 
     /// The wallpaper button at the right end of the page strip's row. It
@@ -1604,6 +1946,7 @@ impl App {
         geo: &CanvasGeometry,
         profile: &mut Profile,
         page: &mut usize,
+        pinned: &mut bool,
     ) {
         const CHIP: f32 = 30.0;
         const HEIGHT: f32 = 20.0;
@@ -1615,7 +1958,8 @@ impl App {
             .min(pages.saturating_sub(WINDOW));
         let shown = first..pages.min(first + WINDOW);
         let can_add = pages < deckly_core::profile::MAX_PAGES;
-        let width = shown.len() as f32 * CHIP + if can_add { 26.0 } else { 0.0 } + 4.0;
+        // The pinned actions come first, left of the page numbers.
+        let width = (shown.len() + 1) as f32 * CHIP + if can_add { 26.0 } else { 0.0 } + 4.0;
         let strip = Rect::from_center_size(
             pos2(
                 geo.grid.center().x,
@@ -1626,16 +1970,65 @@ impl App {
         let painter = ui.painter().clone();
         painter.rect_filled(strip, CornerRadius::same(10), PAGER);
         let mut new_page = *page;
+        let mut new_pinned = *pinned;
         let mut delete = None;
+        // An action or a key of a page can be dragged onto another page:
+        // resting on its chip opens it.
+        let springs =
+            egui::DragAndDrop::payload::<DragPayload>(ui.ctx()).is_some_and(|p| match &*p {
+                DragPayload::Action(_) => true,
+                DragPayload::Key { page, .. } => profile.pages.iter().any(|p| p.id == *page),
+                DragPayload::Member(_) => false,
+            });
+        let mut resting = None;
+        // The pointer itself, not hover: a resting drag sends no events.
+        let pointer = ui.ctx().pointer_latest_pos();
+        {
+            let r = Rect::from_min_size(pos2(strip.left() + 2.0, strip.top()), vec2(CHIP, HEIGHT));
+            let resp = ui
+                .interact(r, ui.id().with("pinned-page"), Sense::click())
+                .on_hover_text(
+                    "Pinned actions: each shows at its place on every page and folder \
+                     of this profile that has no action there",
+                );
+            if *pinned {
+                painter.rect_filled(r.shrink2(vec2(1.0, 1.0)), CornerRadius::same(9), PAGER_CHIP);
+            }
+            let color = if *pinned {
+                PAGER_CHIP_TEXT
+            } else if resp.hovered() {
+                TEXT
+            } else {
+                TEXT_DIM
+            };
+            painter.text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                icon::PUSH_PIN,
+                font(13.0),
+                color,
+            );
+            if resp.clicked() {
+                new_pinned = true;
+            }
+        }
         for (slot, i) in shown.enumerate() {
             let r = Rect::from_min_size(
-                pos2(strip.left() + 2.0 + slot as f32 * CHIP, strip.top()),
+                pos2(strip.left() + 2.0 + (slot + 1) as f32 * CHIP, strip.top()),
                 vec2(CHIP, HEIGHT),
             );
             let mut resp = ui.interact(r, ui.id().with(("page", i)), Sense::click());
-            let current = i == *page;
+            let current = i == *page && !*pinned;
             if current {
                 painter.rect_filled(r.shrink2(vec2(1.0, 1.0)), CornerRadius::same(9), PAGER_CHIP);
+            } else if springs && pointer.is_some_and(|p| r.contains(p)) {
+                resting = Some(i);
+                painter.rect_stroke(
+                    r.shrink2(vec2(1.0, 1.0)),
+                    CornerRadius::same(9),
+                    Stroke::new(2.0, KEY_DROP),
+                    egui::StrokeKind::Inside,
+                );
             }
             let color = if current {
                 PAGER_CHIP_TEXT
@@ -1667,6 +2060,7 @@ impl App {
             }
             if resp.clicked() {
                 new_page = i;
+                new_pinned = false;
             }
             resp.context_menu(|ui| {
                 if ui
@@ -1680,6 +2074,24 @@ impl App {
                     ui.close();
                 }
             });
+        }
+        match (resting, self.page_hover) {
+            (Some(i), Some((was, since))) if i == was => {
+                if since.elapsed() >= PAGE_SPRING {
+                    new_page = i;
+                    new_pinned = false;
+                    self.page_hover = None;
+                } else {
+                    // A timed wake-up does not always come while the button
+                    // is held, so keep drawing for these few frames.
+                    ui.ctx().request_repaint();
+                }
+            }
+            (Some(i), _) => {
+                self.page_hover = Some((i, Instant::now()));
+                ui.ctx().request_repaint();
+            }
+            (None, _) => self.page_hover = None,
         }
         if can_add {
             let r = Rect::from_min_max(
@@ -1700,6 +2112,7 @@ impl App {
             if resp.clicked() {
                 profile.pages.insert(*page + 1, Page::new());
                 new_page = *page + 1;
+                new_pinned = false;
                 self.mark_dirty(&profile.id);
             }
         }
@@ -1716,8 +2129,9 @@ impl App {
             };
             self.mark_dirty(&profile.id);
         }
-        if new_page != *page || delete.is_some() {
+        if new_page != *page || new_pinned != *pinned || delete.is_some() {
             *page = new_page.min(profile.pages.len().saturating_sub(1));
+            *pinned = new_pinned;
             self.selected_key = None;
             self.recording_hotkey = false;
         }
@@ -1793,7 +2207,8 @@ impl App {
     fn check_group(&mut self, profile: &mut Profile, view: &View) {
         let holder = self
             .selected_key
-            .and_then(|k| view.keys(profile)?.get(&k))
+            .and_then(|k| view.key(profile, k))
+            .map(|k| k.key)
             .filter(|k| !k.groups.is_empty());
         match (holder, &mut self.group) {
             (Some(key), Some(group)) => {
@@ -1817,13 +2232,10 @@ impl App {
         let (Some(index), Some(group)) = (self.selected_key, self.group) else {
             return;
         };
-        let Some(keys) = view.keys(profile) else {
-            return;
-        };
         match group.member {
             Some(member) => {
-                if let Some(list) = keys
-                    .get_mut(&index)
+                if let Some(list) = view
+                    .key_mut(profile, index)
                     .and_then(|k| k.groups.get_mut(group.list))
                     && member < list.len()
                 {
@@ -1831,7 +2243,13 @@ impl App {
                 }
             }
             None => {
-                keys.remove(&index);
+                // A pinned key goes from every page that shows it.
+                let pinned = view.key(profile, index).is_some_and(|k| k.pinned);
+                if pinned && let Some(p) = &mut profile.pinned {
+                    p.keys.remove(&index);
+                } else if let Some(keys) = view.keys(profile) {
+                    keys.remove(&index);
+                }
                 self.group = None;
             }
         }
@@ -1846,17 +2264,13 @@ impl App {
         let (Some(index), Some(mut group)) = (self.selected_key, self.group) else {
             return;
         };
-        let page_id = view
-            .path
-            .last()
-            .cloned()
-            .or_else(|| profile.pages.get(view.page).map(|p| p.id.clone()))
-            .unwrap_or_default();
+        // Plugins know a pinned key by the pinned actions' id.
+        let page_id = view.owner(profile, index);
         let live = view.live;
         let area = ui.max_rect();
         let mut remove = false;
         let device = profile.device;
-        let Some(key) = view.keys(profile).and_then(|k| k.get_mut(&index)) else {
+        let Some(key) = view.key_mut(profile, index) else {
             return;
         };
         let before = key.clone();
@@ -1949,7 +2363,7 @@ impl App {
         }
         for event in clipboard_events(ui.ctx(), shortcuts) {
             match event {
-                egui::Event::Copy => {
+                egui::Event::Copy | egui::Event::Cut => {
                     if let Some(member) = group
                         .member
                         .and_then(|m| key.groups.get(group.list)?.get(m))
@@ -1959,6 +2373,7 @@ impl App {
                             Ok(text) => {
                                 ui.ctx().copy_text(text);
                                 self.clipboard = Some(copy);
+                                remove |= event == egui::Event::Cut;
                             }
                             Err(e) => runtime::lock(&self.state).notify(e),
                         }
@@ -1979,7 +2394,7 @@ impl App {
         ) {
             self.history_shortcut = Some(direction);
         }
-        drag_preview(ui.ctx());
+        self.drag_preview(ui.ctx());
         let changed = *key != before;
         self.group = (!close).then_some(group);
         if changed {
@@ -2025,6 +2440,9 @@ impl App {
                         Sense::click_and_drag(),
                     );
                     resp.dnd_set_drag_payload(DragPayload::Member(i));
+                    if resp.drag_started() {
+                        self.drag_look = Some(DragLook::Member { image: *tex, glyph });
+                    }
                     let on = group.member == Some(i);
                     let fill = if on {
                         PREF_ROW_SELECTED
@@ -2264,12 +2682,11 @@ impl App {
     fn inspector(&mut self, ui: &mut Ui, profile: &mut Profile, view: &View) {
         let panel = ui.max_rect();
         let profile_id = profile.id.clone();
-        let page_id = view
-            .path
-            .last()
-            .cloned()
-            .or_else(|| profile.pages.get(view.page).map(|p| p.id.clone()))
-            .unwrap_or_default();
+        // A pinned key is kept, and known to plugins, by the pinned actions.
+        let page_id = match self.selected_key {
+            Some(index) => view.owner(profile, index),
+            None => view.page_id(profile),
+        };
         let profiles: Vec<(String, String)> = runtime::lock(&self.state)
             .profiles
             .iter()
@@ -2332,7 +2749,7 @@ impl App {
             self.image_editor = None;
         }
         let before = key.clone();
-        if key.action != actions::OPEN {
+        if key.action != actions::OPEN && key.action != actions::CLOSE {
             self.app_picker = None;
         }
         let defaults = self.renderer.title_defaults.clone();
@@ -2917,6 +3334,64 @@ impl App {
                 ui.end_row();
                 crate::open_window::rows(ui, &mut key.settings, &mut self.open_monitors, &label);
             }
+            actions::CLOSE => {
+                label(ui, "App");
+                let mut selected_app = None;
+                ui.vertical(|ui| {
+                    let name = actions::str_setting(s, "application_name");
+                    if !name.is_empty() {
+                        ui.label(RichText::new(name).strong());
+                    }
+                    let mut app = actions::str_setting(s, "app").to_owned();
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut app)
+                                .hint_text("Program, app or window class")
+                                .desired_width(320.0),
+                        )
+                        .changed()
+                    {
+                        actions::set_setting(s, "app", json!(app));
+                        actions::set_setting(s, "application_name", json!(""));
+                    }
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(format!("{}  Applications…", icon::APP_WINDOW))
+                            .clicked()
+                        {
+                            self.app_picker =
+                                Some(crate::app_picker::Picker::new(ui.ctx(), context.to_owned()));
+                        }
+                        if ui.button("File…").clicked()
+                            && let Some(p) = rfd::FileDialog::new()
+                                .set_title("Choose the program to close")
+                                .pick_file()
+                        {
+                            actions::set_setting(s, "app", json!(p.to_string_lossy()));
+                            actions::set_setting(s, "application_name", json!(""));
+                        }
+                    });
+                    if let Some(picker) = &mut self.app_picker {
+                        match picker.show(ui.ctx()) {
+                            crate::app_picker::Selection::Pending => {}
+                            crate::app_picker::Selection::Cancelled => self.app_picker = None,
+                            crate::app_picker::Selection::Application(app) => {
+                                selected_app = Some(app);
+                                self.app_picker = None;
+                            }
+                        }
+                    }
+                    let note = crate::os::close::limitation().unwrap_or(
+                        "Its windows are asked to close, as their close button would. \
+                         Without a window, the program is asked to quit.",
+                    );
+                    ui.add(egui::Label::new(RichText::new(note).weak()).wrap());
+                });
+                if let Some(app) = selected_app {
+                    crate::app_picker::apply_close(key, &app);
+                }
+                ui.end_row();
+            }
             actions::WEBSITE => {
                 label(ui, "URL");
                 let mut url = actions::str_setting(s, "url").to_owned();
@@ -3138,6 +3613,7 @@ impl App {
                 // Input not saved yet belongs to the settings undo replaced.
                 self.key_form = Default::default();
                 view.page = location.page.min(profile.pages.len().saturating_sub(1));
+                view.pinned = location.pinned;
                 view.path = location.path;
                 view.live.page = view.page + 1;
                 self.selected_key = location.key.filter(|k| *k < profile.model().key_count());
@@ -3158,6 +3634,30 @@ impl App {
         }
     }
 
+    /// Puts the key on the clipboard; returns whether it was copied.
+    fn copy_key(
+        &mut self,
+        ctx: &egui::Context,
+        profile: &Profile,
+        page_id: &str,
+        index: u8,
+    ) -> bool {
+        let Some(copy) = KeyClipboard::copy(profile, page_id, index) else {
+            return false;
+        };
+        match copy.text() {
+            Ok(text) => {
+                ctx.copy_text(text);
+                self.clipboard = Some(copy);
+                true
+            }
+            Err(e) => {
+                runtime::lock(&self.state).notify(e);
+                false
+            }
+        }
+    }
+
     fn key_command(
         &mut self,
         ctx: &egui::Context,
@@ -3171,14 +3671,16 @@ impl App {
         }
         match command {
             KeyCommand::Copy(index) => {
-                if let Some(copy) = KeyClipboard::copy(profile, page_id, index) {
-                    match copy.text() {
-                        Ok(text) => {
-                            ctx.copy_text(text);
-                            self.clipboard = Some(copy);
-                        }
-                        Err(e) => runtime::lock(&self.state).notify(e),
-                    }
+                self.copy_key(ctx, profile, page_id, index);
+            }
+            KeyCommand::Cut(index) => {
+                let removed = self.copy_key(ctx, profile, page_id, index)
+                    && profile
+                        .all_pages_mut()
+                        .find(|p| p.id == page_id)
+                        .is_some_and(|page| page.keys.remove(&index).is_some());
+                if removed {
+                    self.mark_dirty(&profile.id);
                 }
             }
             KeyCommand::Paste(index, copy) => {
@@ -3188,14 +3690,14 @@ impl App {
                 }
                 self.selected_key = Some(index);
                 self.recording_hotkey = false;
-                self.clipboard = Some(copy.clone());
+                self.clipboard = Some((*copy).clone());
                 if let Some(original) = original {
                     self.pending_paste = Some(PendingPaste {
                         profile: profile.id.clone(),
                         page: page_id.to_owned(),
                         index,
                         original: original.clone(),
-                        clipboard: copy,
+                        clipboard: *copy,
                     });
                     ctx.request_repaint();
                 } else {
@@ -3277,12 +3779,8 @@ impl App {
         let Some(pending) = self.pending_paste.take() else {
             return;
         };
-        let page_id = view
-            .path
-            .last()
-            .map(String::as_str)
-            .or_else(|| profile.pages.get(view.page).map(|p| p.id.as_str()))
-            .unwrap_or_default();
+        let page_id = view.page_id(profile);
+        let page_id = page_id.as_str();
         if !pending.matches(profile, page_id) {
             runtime::lock(&self.state).notify("Paste cancelled: the destination changed");
             return;
@@ -3758,6 +4256,7 @@ impl eframe::App for App {
                     p.clone(),
                     View {
                         page: s.page(p),
+                        pinned: self.pinned_view.as_deref() == Some(p.id.as_str()),
                         path: s.folder_path(p),
                         live: s.live(p),
                     },
@@ -3870,6 +4369,10 @@ impl eframe::App for App {
         self.paste_confirmation(&ctx, &mut profile, &view);
         self.folder_exit_confirmation(&ctx, &mut profile, &view);
         let wallpaper_edit = self.wallpaper_window(&ctx, &mut profile);
+        // Showing the empty pinned actions is no edit.
+        if profile.pinned.as_ref().is_some_and(|p| p.keys.is_empty()) {
+            profile.pinned = None;
+        }
 
         // Write the edited copy back. Profile switches made this frame
         // already changed which profile is current; only write if it still
@@ -3886,6 +4389,7 @@ impl eframe::App for App {
             original_location,
             group,
         );
+        self.pinned_view = view.pinned.then(|| profile.id.clone());
         if profile != original || view.page != original_page || view.path != original_path {
             let mut s = runtime::lock(&self.state);
             if let Some(p) = s.profile_mut(&profile.id) {
@@ -3927,13 +4431,8 @@ impl eframe::App for App {
         }
         // The settings window follows the selected key.
         if let Some(host) = &self.host {
-            let page_id = view
-                .path
-                .last()
-                .cloned()
-                .or_else(|| profile.pages.get(view.page).map(|p| p.id.clone()))
-                .unwrap_or_default();
             let selected = self.selected_key.and_then(|k| {
+                let page_id = view.owner(&profile, k);
                 let key = edited_key(&mut profile, &view, k, self.group)?;
                 Some((edited_context(&page_id, k, self.group), key.action.clone()))
             });
@@ -4385,6 +4884,20 @@ fn protect_controls(ui: &mut Ui, setting: &mut Option<Protection>) {
 }
 
 /// Marks a protected key in the editor's grid.
+/// Marks a pinned key shown on a page that has no key of its own there.
+fn pin_badge(painter: &egui::Painter, key: Rect) {
+    let radius = (key.width() * 0.12).clamp(7.0, 11.0);
+    let center = pos2(key.left() + radius + 3.0, key.top() + radius + 3.0);
+    painter.circle_filled(center, radius, Color32::from_black_alpha(200));
+    painter.text(
+        center,
+        Align2::CENTER_CENTER,
+        icon::PUSH_PIN,
+        font(radius * 1.3),
+        TEXT,
+    );
+}
+
 fn protect_badge(painter: &egui::Painter, key: Rect) {
     let radius = (key.width() * 0.12).clamp(7.0, 11.0);
     let center = pos2(key.right() - radius - 3.0, key.top() + radius + 3.0);
@@ -4480,26 +4993,6 @@ fn auto_exit_toggle(ui: &mut Ui, value: &mut bool) -> egui::Response {
     response
 }
 
-/// Preview of what is being dragged.
-fn drag_preview(ctx: &egui::Context) {
-    let Some(payload) = egui::DragAndDrop::payload::<DragPayload>(ctx) else {
-        return;
-    };
-    let Some(pos) = ctx.pointer_interact_pos() else {
-        return;
-    };
-    let glyph = match &*payload {
-        DragPayload::Action(uuid) => actions::find(uuid).map_or(icon::PUZZLE_PIECE, |a| a.icon),
-        DragPayload::Key(_) | DragPayload::Member(_) => icon::SQUARE,
-    };
-    let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("drag-preview"));
-    let p = ctx.layer_painter(layer);
-    let r = Rect::from_center_size(pos + vec2(20.0, 20.0), Vec2::splat(40.0));
-    p.rect_filled(r, CornerRadius::same(8), KEY_BORDER);
-    p.rect_filled(r.shrink(2.0), CornerRadius::same(6), Color32::BLACK);
-    p.text(r.center(), Align2::CENTER_CENTER, glyph, font(20.0), TEXT);
-}
-
 /// Puts a copied action in the open group: after the selected row, or in
 /// the selected Key Logic slot in place of what it holds.
 fn paste_member(key: &mut KeyConfig, group: &mut GroupEdit, copy: &KeyClipboard) {
@@ -4537,7 +5030,7 @@ fn edited_key<'a>(
     index: u8,
     group: Option<GroupEdit>,
 ) -> Option<&'a mut KeyConfig> {
-    let key = view.keys(profile)?.get_mut(&index)?;
+    let key = view.key_mut(profile, index)?;
     match group {
         Some(GroupEdit {
             list,
@@ -4665,7 +5158,10 @@ fn clipboard_events(ctx: &egui::Context, enabled: bool) -> Vec<egui::Event> {
     ctx.input_mut(|i| {
         let mut events = Vec::new();
         i.events.retain(|event| {
-            if matches!(event, egui::Event::Copy | egui::Event::Paste(_)) {
+            if matches!(
+                event,
+                egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_)
+            ) {
                 events.push(event.clone());
                 false
             } else {
@@ -5111,6 +5607,58 @@ mod auto_exit_tests {
     }
 
     #[test]
+    fn a_key_dragged_to_another_page_moves_there_and_trades_places() {
+        let mut profile = Profile::new("Test", DeviceKind::Mk2);
+        profile.add_page();
+        let (one, two) = (profile.pages[0].id.clone(), profile.pages[1].id.clone());
+        profile.pages[0].keys.insert(2, new_key(actions::WEBSITE));
+        assert!(swap_across_pages(&mut profile, &one, 2, &two, 7));
+        assert!(profile.pages[0].keys.is_empty());
+        assert_eq!(profile.pages[1].keys[&7].action, actions::WEBSITE);
+
+        // A key already in the target place goes back to the first page.
+        profile.pages[0].keys.insert(3, new_key(actions::TEXT));
+        assert!(swap_across_pages(&mut profile, &one, 3, &two, 7));
+        assert_eq!(profile.pages[1].keys[&7].action, actions::TEXT);
+        assert_eq!(profile.pages[0].keys[&3].action, actions::WEBSITE);
+    }
+
+    #[test]
+    fn a_dragged_key_keeps_its_image_until_the_drag_ends() {
+        let mut app = clipboard_tests::editor();
+        let ctx = egui::Context::default();
+        let color = ColorImage::new([4, 4], vec![Color32::WHITE; 16]);
+        let image = ctx.load_texture("drag-key", color, TextureOptions::LINEAR);
+        app.drag_look = Some(DragLook::Key(image));
+        egui::DragAndDrop::set_payload(
+            &ctx,
+            DragPayload::Key {
+                page: "p".to_owned(),
+                index: 0,
+            },
+        );
+        app.drag_preview(&ctx);
+        assert!(app.drag_look.is_some());
+        egui::DragAndDrop::clear_payload(&ctx);
+        app.drag_preview(&ctx);
+        assert!(app.drag_look.is_none());
+    }
+
+    #[test]
+    fn a_cross_page_drag_ignores_missing_pages_keys_and_places() {
+        let mut profile = Profile::new("Test", DeviceKind::Mk2);
+        profile.add_page();
+        let (one, two) = (profile.pages[0].id.clone(), profile.pages[1].id.clone());
+        profile.pages[0].keys.insert(0, new_key(actions::WEBSITE));
+        let before = profile.clone();
+        assert!(!swap_across_pages(&mut profile, &one, 0, "gone", 1));
+        assert!(!swap_across_pages(&mut profile, &one, 5, &two, 1));
+        assert!(!swap_across_pages(&mut profile, &one, 0, &two, 200));
+        assert!(!swap_across_pages(&mut profile, &one, 0, &one, 1));
+        assert_eq!(profile, before);
+    }
+
+    #[test]
     fn a_group_key_has_its_own_folder_exit_control_but_members_do_not() {
         let ctx = egui::Context::default();
         apply(&ctx);
@@ -5126,6 +5674,7 @@ mod auto_exit_tests {
         profile.folder_mut(&folder).unwrap().keys.insert(1, key);
         app.selected_key = Some(1);
         let view = View {
+            pinned: false,
             page: 0,
             path: vec![folder],
             live: Live::default(),
@@ -5233,6 +5782,7 @@ mod auto_exit_tests {
         profile.folder_mut(&inner).unwrap().keys.insert(1, action);
         let original = profile.clone();
         let mut view = View {
+            pinned: false,
             page: 0,
             path: vec![outer.clone()],
             live: Live::default(),
@@ -5291,6 +5841,7 @@ mod key_image_tests {
         events: Vec<egui::Event>,
     ) -> Vec<egui::epaint::ClippedShape> {
         let mut view = View {
+            pinned: false,
             page: 0,
             path: Vec::new(),
             live: Live::default(),
@@ -5411,6 +5962,9 @@ mod clipboard_tests {
             selected_device: None,
             offline_profile: None,
             selected_key: Some(0),
+            drag_look: None,
+            page_hover: None,
+            pinned_view: None,
             group: None,
             group_holder: None,
             search: String::new(),
@@ -5458,6 +6012,7 @@ mod clipboard_tests {
         text_focus: bool,
     ) -> Vec<egui::epaint::ClippedShape> {
         let mut view = View {
+            pinned: false,
             page: 0,
             path: Vec::new(),
             live: Live::default(),
@@ -5495,6 +6050,112 @@ mod clipboard_tests {
                 ..Default::default()
             },
         }
+    }
+
+    /// Runs `edit` as the editor would within one frame, so it is recorded.
+    fn edit_frame(
+        ctx: &egui::Context,
+        app: &mut App,
+        profile: &mut Profile,
+        edit: impl FnOnce(&mut Profile),
+    ) {
+        let mut view = View {
+            pinned: false,
+            page: 0,
+            path: Vec::new(),
+            live: Live::default(),
+        };
+        let mut edit = Some(edit);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |_| {
+            let original = profile.clone();
+            let original_location = view.location(app.selected_key);
+            if let Some(edit) = edit.take() {
+                edit(profile);
+            }
+            app.finish_edit(ctx, profile, &mut view, &original, original_location, None);
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn pin_override_and_unpin_are_undone_and_redone() {
+        let ctx = egui::Context::default();
+        ctx.set_os(egui::os::OperatingSystem::Windows);
+        apply(&ctx);
+        let mut app = editor();
+        let mut profile = Profile::new("Test", DeviceKind::Mk2);
+        let key = KeyConfig::new(actions::WEBSITE, json!({"url": "https://example.com"}));
+        profile.pages[0].keys.insert(1, key.clone());
+        let page = profile.pages[0].id.clone();
+        let undo = || shortcut(egui::Key::Z, false, false);
+        let redo = || shortcut(egui::Key::Y, false, false);
+
+        edit_frame(&ctx, &mut app, &mut profile, |p| p.pin(&page, 1).unwrap());
+        assert_eq!(profile.pinned_key(1), Some(&key));
+        frame(&ctx, &mut app, &mut profile, vec![undo()], false);
+        assert_eq!(profile.pinned, None);
+        assert_eq!(profile.pages[0].keys[&1], key);
+        frame(&ctx, &mut app, &mut profile, vec![redo()], false);
+        assert_eq!(profile.pinned_key(1), Some(&key));
+
+        // Copying the pinned key on a page copies the pin; pasting it there
+        // is a key of the page's own that overrides the pin.
+        app.selected_key = Some(1);
+        frame(&ctx, &mut app, &mut profile, vec![egui::Event::Copy], false);
+        assert_eq!(app.clipboard.as_ref().and_then(|c| c.key()), Some(&key));
+        let other = KeyConfig::new(actions::TEXT, json!({}));
+        let copy = KeyClipboard::of_key(profile.device, &other);
+        frame(
+            &ctx,
+            &mut app,
+            &mut profile,
+            vec![egui::Event::Paste(copy.text().unwrap())],
+            false,
+        );
+        assert_eq!(profile.pages[0].keys[&1].action, actions::TEXT);
+        assert_eq!(profile.pinned_key(1), Some(&key), "the pin stays");
+        frame(&ctx, &mut app, &mut profile, vec![undo()], false);
+        assert!(!profile.pages[0].keys.contains_key(&1));
+        assert_eq!(profile.pinned_key(1), Some(&key));
+
+        edit_frame(&ctx, &mut app, &mut profile, |p| p.unpin(1, &page).unwrap());
+        assert_eq!(profile.pinned, None);
+        frame(&ctx, &mut app, &mut profile, vec![undo()], false);
+        assert_eq!(profile.pinned_key(1), Some(&key));
+        assert!(!profile.pages[0].keys.contains_key(&1));
+    }
+
+    #[test]
+    fn the_inspector_edits_the_pin_under_an_empty_key() {
+        let mut profile = Profile::new("Test", DeviceKind::Mk2);
+        profile.add_page();
+        profile.pages[0]
+            .keys
+            .insert(3, KeyConfig::new(actions::TEXT, json!({})));
+        let first = profile.pages[0].id.clone();
+        profile.pin(&first, 3).unwrap();
+        let pinned = profile.pinned.as_ref().unwrap().id.clone();
+        let view = View {
+            pinned: false,
+            page: 1,
+            path: Vec::new(),
+            live: Live::default(),
+        };
+        assert_eq!(view.owner(&profile, 3), pinned);
+        assert_eq!(view.owner(&profile, 4), profile.pages[1].id);
+        edited_key(&mut profile, &view, 3, None).unwrap().title = "Shared".into();
+        assert_eq!(profile.pinned_key(3).unwrap().title, "Shared");
+        assert!(profile.pages[1].keys.is_empty());
+        // On the pinned actions themselves the keys are their own.
+        let on_pinned = View {
+            pinned: true,
+            page: 1,
+            path: Vec::new(),
+            live: Live::default(),
+        };
+        assert!(on_pinned.on_pinned());
+        assert_eq!(on_pinned.page_id(&profile), pinned);
+        assert_eq!(on_pinned.key(&profile, 3).map(|k| k.pinned), Some(true));
     }
 
     #[test]
@@ -5600,6 +6261,7 @@ mod clipboard_tests {
         assert_eq!(profile, edited);
         app.recording_hotkey = false;
         let mut view = View {
+            pinned: false,
             page: 0,
             path: Vec::new(),
             live: Live::default(),
@@ -5670,6 +6332,101 @@ mod clipboard_tests {
         assert!(app.pending_paste.is_none());
         assert_eq!(profile, original);
         assert!(app.dirty.is_empty());
+    }
+
+    #[test]
+    fn keyboard_cut_moves_a_key_and_is_undone() {
+        let ctx = egui::Context::default();
+        ctx.set_os(egui::os::OperatingSystem::Windows);
+        apply(&ctx);
+        let mut app = editor();
+        let mut profile = Profile::new("Test", DeviceKind::Mk2);
+        let key = KeyConfig::new(actions::WEBSITE, json!({"url": "https://example.com"}));
+        profile.pages[0].keys.insert(0, key.clone());
+        app.selected_key = Some(0);
+        frame(&ctx, &mut app, &mut profile, vec![egui::Event::Cut], false);
+        assert!(!profile.pages[0].keys.contains_key(&0));
+        assert_eq!(app.clipboard.as_ref().and_then(|c| c.key()), Some(&key));
+        assert!(app.dirty.contains(&profile.id));
+
+        let text = app.clipboard.as_ref().unwrap().text().unwrap();
+        app.selected_key = Some(2);
+        frame(
+            &ctx,
+            &mut app,
+            &mut profile,
+            vec![egui::Event::Paste(text)],
+            false,
+        );
+        assert_eq!(profile.pages[0].keys[&2], key);
+
+        let undo = || shortcut(egui::Key::Z, false, false);
+        frame(&ctx, &mut app, &mut profile, vec![undo()], false);
+        frame(&ctx, &mut app, &mut profile, vec![undo()], false);
+        assert_eq!(profile.pages[0].keys[&0], key);
+        assert!(!profile.pages[0].keys.contains_key(&2));
+    }
+
+    #[test]
+    fn cut_leaves_blank_keys_pinned_keys_and_text_fields_alone() {
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        let mut app = editor();
+        let mut profile = Profile::new("Test", DeviceKind::Mk2);
+        let key = KeyConfig::new(actions::WEBSITE, json!({}));
+        profile.pages[0].keys.insert(0, key.clone());
+        let page = profile.pages[0].id.clone();
+        profile.pages[0].keys.insert(1, key.clone());
+        profile.pin(&page, 1).unwrap();
+        let original = profile.clone();
+        for (index, text_focus) in [(0, true), (1, false), (3, false)] {
+            app.selected_key = Some(index);
+            frame(
+                &ctx,
+                &mut app,
+                &mut profile,
+                vec![egui::Event::Cut],
+                text_focus,
+            );
+            assert_eq!(profile, original, "key {index}");
+            assert!(app.clipboard.is_none(), "key {index}");
+        }
+    }
+
+    #[test]
+    fn keyboard_cut_moves_an_action_out_of_a_multi_action() {
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        let mut app = editor();
+        let mut profile = Profile::new("Test", DeviceKind::Mk2);
+        let mut key = new_key(actions::MULTI_ACTION);
+        let first = KeyConfig::new(actions::WEBSITE, json!({"url": "https://example.com"}));
+        let second = KeyConfig::new(actions::TEXT, json!({}));
+        key.groups[0].push(first.clone());
+        key.groups[0].push(second.clone());
+        profile.pages[0].keys.insert(0, key);
+        app.selected_key = Some(0);
+        app.group = Some(GroupEdit {
+            list: 0,
+            member: Some(0),
+        });
+        let view = View {
+            pinned: false,
+            page: 0,
+            path: Vec::new(),
+            live: Live::default(),
+        };
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(852.0, 742.0))),
+                events: vec![egui::Event::Cut],
+                ..Default::default()
+            },
+            |ui| app.group_canvas(ui, &mut profile, &view),
+        );
+        output.textures_delta.clear();
+        assert_eq!(profile.pages[0].keys[&0].groups[0], vec![second]);
+        assert_eq!(app.clipboard.as_ref().and_then(|c| c.key()), Some(&first));
     }
 
     #[test]
@@ -5787,6 +6544,7 @@ mod clipboard_tests {
             events: Vec<egui::Event>,
         ) -> Vec<egui::epaint::ClippedShape> {
             let view = View {
+                pinned: false,
                 page: 0,
                 path: Vec::new(),
                 live: Live::default(),
