@@ -38,8 +38,8 @@ deckly_sdk::plugin!("com.example.counter", "Counter", [Counter]);
 ```
 
 > **Preview.** The SDK is at version 0.0.x and its API may still change. Deckly
-> plugins need a Deckly built from the `dev` branch until the next release
-> (see [Getting started](getting-started.md)).
+> plugins need Deckly 0.0.6 or newer (see
+> [Getting started](getting-started.md)).
 
 ## How it works
 
@@ -67,9 +67,14 @@ it and keeps the rest of the app working.
 | Run an existing Stream Deck plugin in Deckly | [Stream Deck plugins in Deckly](stream-deck-plugins.md) |
 
 A complete example plugin, with settings, forms, a timer and tests, is
-[`examples/counter-plugin`](https://github.com/deckly-app/Deckly/tree/dev/examples/counter-plugin).
+[`examples/counter-plugin`](https://github.com/deckly-app/Deckly/tree/main/examples/counter-plugin).
 
 ## For AI agents
+
+To have an agent make a plugin from start to end, give it
+[`create-deckly-plugin`](https://github.com/deckly-app/Deckly/blob/main/skills/create-deckly-plugin/SKILL.md),
+a skill that covers the setup, the code, the checks and loading the plugin
+into Deckly.
 
 The whole book is also plain Markdown, made for reading by tools:
 
@@ -78,7 +83,7 @@ The whole book is also plain Markdown, made for reading by tools:
 - [`llms-full.txt`](https://deckly-app.github.io/Deckly/llms-full.txt):
   every page in one file. Give an agent this one link and it has the whole
   SDK.
-- The sources: [`docs/sdk`](https://github.com/deckly-app/Deckly/tree/dev/docs/sdk)
+- The sources: [`docs/sdk`](https://github.com/deckly-app/Deckly/tree/main/docs/sdk)
   in the Deckly repository.
 
 Deckly is an independent project and is not made, approved or supported by

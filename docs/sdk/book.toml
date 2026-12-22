@@ -17,8 +17,8 @@ create-missing = false
 edition = "2024"
 
 [output.html]
-git-repository-url = "https://github.com/deckly-app/Deckly/tree/dev/docs/sdk"
-edit-url-template = "https://github.com/deckly-app/Deckly/edit/dev/docs/sdk/{path}"
+git-repository-url = "https://github.com/deckly-app/Deckly/tree/main/docs/sdk"
+edit-url-template = "https://github.com/deckly-app/Deckly/edit/main/docs/sdk/{path}"
 site-url = "/Deckly/"
 no-section-label = true
 

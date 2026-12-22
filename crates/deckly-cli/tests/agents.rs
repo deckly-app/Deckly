@@ -60,3 +60,38 @@ fn the_named_sdk_calls_exist() {
         );
     }
 }
+
+/// Every `deckly-cli <command>` that the skill, the README of a new project
+/// and its AGENTS.md name is a command of this tool.
+#[test]
+fn the_named_commands_exist() {
+    let Some(root) = repository() else { return };
+    let skill = std::fs::read_to_string(root.join("skills/create-deckly-plugin/SKILL.md")).unwrap();
+    let readme = include_str!("../templates/common/README.md");
+    for (file, text) in [
+        ("SKILL.md", skill.as_str()),
+        ("AGENTS.md", AGENTS),
+        ("README.md", readme),
+    ] {
+        // Code only: a command starts a line or a code span.
+        let mut named = 0;
+        for rest in text
+            .split("deckly-cli ")
+            .zip(text.split("deckly-cli ").skip(1))
+            .filter(|(before, _)| before.ends_with(['`', '\n']))
+            .map(|(_, rest)| rest)
+        {
+            // `help create` names a command too: the one it explains.
+            let rest = rest.strip_prefix("help ").unwrap_or(rest);
+            let command: String = rest.chars().take_while(char::is_ascii_lowercase).collect();
+            let status = std::process::Command::new(env!("CARGO_BIN_EXE_deckly-cli"))
+                .args(["help", &command])
+                .output()
+                .unwrap()
+                .status;
+            assert!(status.success(), "{file} names `deckly-cli {command}`");
+            named += 1;
+        }
+        assert!(named >= 2, "{file} names no commands");
+    }
+}

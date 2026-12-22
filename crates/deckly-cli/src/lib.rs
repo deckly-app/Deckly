@@ -16,6 +16,7 @@ mod config;
 mod control;
 mod create;
 mod dev;
+mod doctor;
 mod link;
 mod log;
 mod pack;
@@ -76,6 +77,7 @@ fn run(command: Command) -> Result<(), String> {
         Command::List(c) => link::list_command(&c),
         Command::Validate { common, start } => validate::command(&common, start),
         Command::Pack { common, merge, out } => pack::command(&common, merge, out),
+        Command::Doctor(c) => doctor::command(&c),
         Command::Log { common, follow, id } => log::command(&common, follow, id),
     }
 }

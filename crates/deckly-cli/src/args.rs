@@ -20,9 +20,10 @@ Commands:
   validate        Check the plugin folder and start the plugin once
   pack            Validate, then make target/deckly/<id>-<version>-<target>.decklyPlugin
   log             Print the plugin's log (-f to follow it)
+  doctor          Say what this computer has and lacks for making plugins
   help [command]  Show this, or a command's options
 
-Every command except create works in the plugin's folder or any folder
+Every command except create and doctor works in the plugin's folder or any folder
 inside it. Run `deckly-cli help <command>` for its options.
 ";
 
@@ -208,6 +209,7 @@ pub enum Command {
         id: Option<String>,
     },
     List(Common),
+    Doctor(Common),
     Validate {
         common: Common,
         start: bool,
@@ -252,6 +254,14 @@ fn help_for(command: &str) -> Result<String, String> {
             "deckly-cli list [options]\n\nLists the linked plugins.\n",
             "",
         ),
+        "doctor" => {
+            return Ok(
+                "deckly-cli doctor [--config-dir <folder>]\n\nChecks for Rust, git and Deckly, and lists the linked plugins. Each line that\n\
+                 is not ok says what to do. Installs nothing. Fails when a plugin cannot be\n\
+                 built here.\n"
+                    .to_owned(),
+            );
+        }
         "validate" => (
             "deckly-cli validate [options]\n\nBuilds the plugin, checks its folder as Deckly will, then starts it once\n\
              as Deckly does: it must answer hello, and exit when its input closes.\n",
@@ -341,6 +351,7 @@ fn parse_inner(mut p: Parser) -> Result<Command, lexopt::Error> {
             id: positional,
         },
         "list" => Command::List(common),
+        "doctor" => Command::Doctor(common),
         "validate" => Command::Validate { common, start },
         "pack" => Command::Pack { common, merge, out },
         _ => Command::Log {
@@ -448,6 +459,8 @@ mod tests {
         assert!(parse_str(&["pack", "--merge", "a"]).is_err());
         assert!(parse_str(&["build", "--no-log"]).is_err());
         assert!(parse_str(&["frobnicate"]).is_err());
+        assert!(matches!(parse_str(&["doctor"]), Ok(Command::Doctor(_))));
+        assert!(parse_str(&["doctor", "extra"]).is_err());
         assert!(
             matches!(parse_str(&["help", "dev"]), Ok(Command::Help(t)) if t.contains("--no-log"))
         );
