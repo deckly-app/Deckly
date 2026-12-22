@@ -9,9 +9,10 @@ The user says what a key should do; you do everything else. They may not be a
 programmer: do not ask them to run commands, edit files or choose technical
 options that have a sensible default.
 
-A plugin is its own small Rust project. **Do not clone the Deckly repository
-and do not write the plugin inside it**; the tool `deckly-cli` makes the
-project. The `AGENTS.md` at the root of the Deckly repository is for work on
+A plugin is its own small Rust project. **Do not clone or build the Deckly
+repository, and do not write the plugin inside it.** The tool `deckly-cli`
+makes the project, and only the plugin is compiled; the user runs a ready-made
+Deckly. The `AGENTS.md` at the root of the Deckly repository is for work on
 Deckly itself and does not apply to plugins.
 
 ## 1. Know what to build
@@ -61,7 +62,7 @@ deckly-cli create "Weather" --yes --description "Shows the weather on a key."
 
 `--yes` answers every question with its default, so it never waits for
 input. This makes `./weather/`, builds it and links it into Deckly. The first
-build takes minutes; give the command a long timeout. `deckly-cli help create`
+build can take minutes on a slow computer; give the command a long timeout. `deckly-cli help create`
 lists the flags, such as `--example minimal`, `--author` and `--id`.
 
 The plugin id must never change once people use the plugin.

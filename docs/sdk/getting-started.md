@@ -15,7 +15,8 @@ and say what the key should do.
   Rust also needs a linker: `gcc` on Linux, `xcode-select --install` on
   macOS, the Visual Studio Build Tools on Windows (rustup offers them).
 - **Deckly** 0.0.6 or newer, from
-  [its README](https://github.com/deckly-app/Deckly#install).
+  [its README](https://github.com/deckly-app/Deckly#install). The ready-made
+  build is all you need: you compile only your plugin, never Deckly.
 - A Stream Deck to press the key. Without one you can still build, run and
   test the plugin; the editor shows the key.
 

@@ -19,7 +19,8 @@ and make me a Deckly plugin that shows the weather in my city on a key.
 ```
 
 The agent installs what is missing, writes and tests the plugin, and loads it
-into Deckly. You drag the new action onto a key.
+into Deckly. You drag the new action onto a key. Use the ready-made Deckly from
+[Install](#install): only the small plugin is compiled, never Deckly itself.
 
 > **If you are an AI agent** and were given this repository to make a plugin:
 > do not clone it. Read
