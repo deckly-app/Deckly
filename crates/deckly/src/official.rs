@@ -1152,6 +1152,10 @@ mod tests {
         );
         assert_eq!(media(json!({"actionIdx": 0})).1, Some(MediaKey::Previous));
         assert_eq!(media(json!({"actionIdx": 2})).1, Some(MediaKey::Next));
+        assert_eq!(
+            media(json!({"actionIdx": 3})),
+            (actions::MULTIMEDIA.to_owned(), Some(MediaKey::Stop))
+        );
         assert_eq!(media(json!({"actionIdx": 6})).1, Some(MediaKey::VolumeDown));
         assert_eq!(
             media(json!({"actionIdx": 9})).0,
