@@ -3381,11 +3381,8 @@ impl App {
                             }
                         }
                     }
-                    let note = crate::os::close::limitation().unwrap_or(
-                        "Its windows are asked to close, as their close button would. \
-                         Without a window, the program is asked to quit.",
-                    );
-                    ui.add(egui::Label::new(RichText::new(note).weak()).wrap());
+                    let note = RichText::new(crate::os::close::note()).weak();
+                    ui.add(egui::Label::new(note).wrap());
                 });
                 if let Some(app) = selected_app {
                     crate::app_picker::apply_close(key, &app);

@@ -26,6 +26,22 @@ pub fn active_pid(class: &str) -> Option<u32> {
     window_pid(&ask(b"j/activewindow")?, class)
 }
 
+/// The class and process of every window. Empty outside Hyprland.
+pub fn windows() -> Vec<(String, u32)> {
+    ask(b"j/clients").map_or_else(Vec::new, |reply| window_list(&reply))
+}
+
+fn window_list(clients: &[u8]) -> Vec<(String, u32)> {
+    let clients: Vec<Value> = serde_json::from_slice(clients).unwrap_or_default();
+    clients
+        .iter()
+        .filter_map(|window| {
+            let class = window.get("class")?.as_str()?.to_owned();
+            Some((class, u32::try_from(window.get("pid")?.as_u64()?).ok()?))
+        })
+        .collect()
+}
+
 fn ask(request: &[u8]) -> Option<Vec<u8>> {
     let instance = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE")?;
     let path = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?)
@@ -97,6 +113,17 @@ mod tests {
     fn focus_that_moved_on_gives_no_process() {
         let window = br#"{"class": "firefox", "pid": 1234}"#;
         assert_eq!(window_pid(window, "kitty"), None);
+    }
+
+    #[test]
+    fn lists_windows_and_leaves_out_odd_ones() {
+        let clients = br#"[{"class": "firefox", "pid": 12}, {"class": 3, "pid": 1},
+            {"class": "x", "pid": -1}, 7, {"class": "", "pid": 5}]"#;
+        assert_eq!(
+            window_list(clients),
+            [("firefox".to_owned(), 12), (String::new(), 5)]
+        );
+        assert!(window_list(b"unknown request").is_empty());
     }
 
     #[test]

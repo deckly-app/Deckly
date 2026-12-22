@@ -12,6 +12,9 @@
 //! class, of which only the last part of a path counts.
 
 use deckly_core::AppRule;
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -20,10 +23,25 @@ mod macos;
 #[cfg(windows)]
 mod windows;
 
+#[cfg(target_os = "linux")]
+use self::linux as platform;
+#[cfg(target_os = "macos")]
+use self::macos as platform;
+#[cfg(windows)]
+use self::windows as platform;
+
 /// More windows or processes than this are not looked at; no desktop has as
 /// many, and a reply that claims so is not trusted.
 #[cfg(any(target_os = "linux", windows))]
 const MAX_ITEMS: usize = 65_536;
+
+/// After its windows were asked to close, an application may take this long to
+/// save and end before its processes are asked too. A second press must not cut
+/// that short, least of all on Windows, where a process ends at once.
+const CLOSING_TIME: Duration = Duration::from_secs(5);
+
+/// The application asked last, and when.
+static ASKED: Mutex<Option<(String, Instant)>> = Mutex::new(None);
 
 /// What the action found to close.
 #[derive(Debug, PartialEq, Eq)]
@@ -37,7 +55,7 @@ pub enum Closed {
 /// The application to close, from the action's settings: what the picker or
 /// a chosen file gave. `None` when nothing names a running program.
 pub fn target(app: &str) -> Option<AppRule> {
-    let app = app.trim();
+    let app = unquoted(app);
     // A chosen desktop file goes by its name, as its windows do.
     let app = app.strip_suffix(".desktop").unwrap_or(app);
     if app.contains("://") {
@@ -47,56 +65,159 @@ pub fn target(app: &str) -> Option<AppRule> {
     (!rule.id.is_empty()).then_some(rule)
 }
 
+/// Windows copies a path in quotes.
+fn unquoted(app: &str) -> &str {
+    app.trim().trim_matches('"').trim()
+}
+
 /// Asks the application's windows to close, or its processes to end when it
 /// has no window. An application that is not running is an error, so the key
 /// shows that nothing happened.
 pub fn close(app: &str) -> Result<Closed, String> {
-    let rule = target(app).ok_or("no application chosen")?;
-    let closed = platform_close(&rule)?;
-    match closed {
-        Closed::Windows(0) | Closed::Processes(0) => Err(format!("{} is not running", rule.id)),
-        closed => Ok(closed),
+    if unquoted(app).is_empty() {
+        return Err("no application chosen".into());
+    }
+    let rule = target(app).ok_or_else(|| {
+        format!(
+            "\"{}\" does not name a running program; choose its file instead",
+            unquoted(app)
+        )
+    })?;
+    if is_deckly(&rule) {
+        return Err("Deckly does not close itself".into());
+    }
+    let file = Path::new(unquoted(app));
+    let file = (file.is_absolute() && file.is_file()).then_some(file);
+    let windows = platform::close_windows(&rule, file)?;
+    let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    if windows > 0 {
+        *asked = Some((rule.id, Instant::now()));
+        return Ok(Closed::Windows(windows));
+    }
+    if still_closing(asked.as_ref(), &rule.id, Instant::now()) {
+        return Err(format!("{} was just asked to close", rule.id));
+    }
+    drop(asked);
+    match platform::end_processes(&rule, file)? {
+        0 => Err(format!("{} is not running", rule.id)),
+        n => Ok(Closed::Processes(n)),
     }
 }
 
-/// What this desktop cannot do, for the inspector to say.
-pub fn limitation() -> Option<&'static str> {
+fn still_closing(asked: Option<&(String, Instant)>, id: &str, now: Instant) -> bool {
+    asked.is_some_and(|(asked, at)| {
+        asked.eq_ignore_ascii_case(id) && now.saturating_duration_since(*at) < CLOSING_TIME
+    })
+}
+
+/// Deckly and its helper, by every name a system gives them.
+fn is_deckly(rule: &AppRule) -> bool {
+    let exe = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.to_str().map(str::to_owned));
+    let mut names: Vec<String> = [
+        "deckly",
+        "deckly.exe",
+        "deckly-web",
+        "deckly-web.exe",
+        "Deckly.app",
+        "io.github.auuruum.deckly",
+    ]
+    .map(str::to_owned)
+    .into();
+    names.extend(exe);
+    rule.matches(&names)
+}
+
+/// What really happens to the application here, for the inspector to say.
+pub fn note() -> &'static str {
     #[cfg(target_os = "linux")]
-    return linux::limitation();
-    #[cfg(not(target_os = "linux"))]
-    None
-}
-
-#[cfg(target_os = "linux")]
-fn platform_close(rule: &AppRule) -> Result<Closed, String> {
-    linux::close(rule)
-}
-
-#[cfg(target_os = "macos")]
-fn platform_close(rule: &AppRule) -> Result<Closed, String> {
-    macos::close(rule)
-}
-
-#[cfg(windows)]
-fn platform_close(rule: &AppRule) -> Result<Closed, String> {
-    windows::close(rule)
+    if let Some(note) = linux::limitation() {
+        return note;
+    }
+    if cfg!(windows) {
+        "Its windows are asked to close, as their close button would. \
+         A program without a window is ended at once."
+    } else if cfg!(target_os = "macos") {
+        "The app is asked to quit, as Quit in its menu would. \
+         A program that is no app is asked to end."
+    } else {
+        "Its windows are asked to close, as their close button would. \
+         Without a window of that name, the program is asked to quit."
+    }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn platform_close(_: &AppRule) -> Result<Closed, String> {
-    Err("Closing applications is not supported on this system.".into())
+mod platform {
+    use super::{AppRule, Path};
+
+    const UNSUPPORTED: &str = "Closing applications is not supported on this system.";
+
+    pub fn close_windows(_: &AppRule, _: Option<&Path>) -> Result<usize, String> {
+        Err(UNSUPPORTED.into())
+    }
+
+    pub fn end_processes(_: &AppRule, _: Option<&Path>) -> Result<usize, String> {
+        Err(UNSUPPORTED.into())
+    }
 }
 
-/// The names of a process from its command line: the program it was started
-/// as and its first argument, which for a script is the script. `args` is the
-/// raw, null-separated command line.
+/// Programs that run a script named on their command line.
 #[cfg(any(target_os = "linux", test))]
-fn command_names(args: &[u8]) -> Vec<String> {
-    args.split(|byte| *byte == 0)
+const INTERPRETERS: [&str; 18] = [
+    "bash", "bun", "dash", "deno", "fish", "gjs", "java", "ksh", "lua", "luajit", "mono", "node",
+    "perl", "php", "python", "ruby", "sh", "zsh",
+];
+
+/// The names of a process from its raw, null-separated command line: what it
+/// was started as and, for an interpreter alone, its script. The arguments of
+/// other programs name what they work on: `less firefox` is not Firefox.
+#[cfg(any(target_os = "linux", test))]
+fn command_names(args: &[u8]) -> (Option<String>, Option<String>) {
+    let mut args = args
+        .split(|byte| *byte == 0)
         .filter(|arg| !arg.is_empty())
-        .take(2)
-        .map(|arg| String::from_utf8_lossy(arg).into_owned())
-        .collect()
+        .map(|arg| String::from_utf8_lossy(arg).into_owned());
+    let program = args.next();
+    let script = program
+        .as_deref()
+        .is_some_and(is_interpreter)
+        .then(|| args.find(|arg| !arg.starts_with('-')))
+        .flatten();
+    (program, script)
+}
+
+/// Also with a version at the end, as `python3.13`.
+#[cfg(any(target_os = "linux", test))]
+fn is_interpreter(program: &str) -> bool {
+    let name = program.rsplit('/').next().unwrap_or(program);
+    let name = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+    INTERPRETERS.contains(&name)
+}
+
+/// Windows names a program with its `.exe`; people often leave it out.
+#[cfg(any(windows, test))]
+fn matches_program(rule: &AppRule, names: &[String]) -> bool {
+    let bare = |name: &String| {
+        let at = name.len().checked_sub(4)?;
+        name.get(at..)?
+            .eq_ignore_ascii_case(".exe")
+            .then(|| name.get(..at).map(str::to_owned))?
+    };
+    rule.matches(names) || rule.matches(&names.iter().filter_map(bare).collect::<Vec<_>>())
+}
+
+/// `pkill` reads a pattern; a name is meant as it is written.
+#[cfg(any(target_os = "macos", test))]
+fn literal_pattern(name: &str) -> String {
+    let mut pattern = String::new();
+    for c in name.chars() {
+        if r"\.^$*+?()[]{}|".contains(c) {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
+    pattern
 }
 
 #[cfg(test)]
@@ -147,15 +268,100 @@ mod tests {
     }
 
     #[test]
-    fn a_command_line_names_its_program_and_script() {
+    fn a_link_says_what_to_do_instead() {
+        // The Windows picker gives this for a game started by a link.
+        let error = close(r"shell:AppsFolder\steam://rungameid/240").unwrap_err();
+        assert!(error.contains("choose its file"), "{error}");
+    }
+
+    #[test]
+    fn a_path_copied_with_its_quotes_is_the_same_path() {
         assert_eq!(
-            command_names(b"/usr/bin/python3\0/home/me/run.py\0--fast\0"),
-            ["/usr/bin/python3", "/home/me/run.py"]
+            target("\"C:\\Program Files\\App\\app.exe\"").unwrap().id,
+            "app.exe"
         );
-        assert_eq!(command_names(b"top\0"), ["top"]);
-        assert!(command_names(b"").is_empty());
-        assert!(command_names(b"\0\0").is_empty());
-        assert_eq!(command_names(b"odd\xff\0"), ["odd\u{fffd}"]);
+        assert!(target("\"\"").is_none());
+        assert_eq!(close(" \"\" ").unwrap_err(), "no application chosen");
+    }
+
+    #[test]
+    fn deckly_never_closes_itself() {
+        let own = std::env::current_exe().unwrap();
+        for name in [
+            "deckly",
+            "/usr/bin/Deckly",
+            r"C:\Apps\deckly.exe",
+            "deckly-web",
+            "/Applications/Deckly.app",
+            "io.github.auuruum.deckly",
+            "/usr/share/applications/deckly.desktop",
+            own.to_str().unwrap(),
+        ] {
+            assert_eq!(close(name).unwrap_err(), "Deckly does not close itself");
+        }
+        assert!(!is_deckly(&target("deckly-tools").unwrap()));
+    }
+
+    #[test]
+    fn an_application_gets_time_to_close_before_its_process_is_ended() {
+        let now = Instant::now();
+        let asked = ("Firefox".to_owned(), now);
+        assert!(still_closing(Some(&asked), "firefox", now));
+        assert!(!still_closing(Some(&asked), "kitty", now));
+        assert!(!still_closing(Some(&asked), "firefox", now + CLOSING_TIME));
+        assert!(!still_closing(None, "firefox", now));
+    }
+
+    #[test]
+    fn a_command_line_names_its_program_and_script() {
+        let names = |args: &[u8]| {
+            let (program, script) = command_names(args);
+            (program.unwrap_or_default(), script.unwrap_or_default())
+        };
+        let pair = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+        assert_eq!(
+            names(b"/usr/bin/python3.13\0/home/me/run.py\0--fast\0"),
+            pair("/usr/bin/python3.13", "/home/me/run.py")
+        );
+        assert_eq!(names(b"bash\0-e\0./run.sh\0"), pair("bash", "./run.sh"));
+        assert_eq!(names(b"top\0"), pair("top", ""));
+        assert_eq!(names(b"sh\0"), pair("sh", ""));
+        assert_eq!(names(b""), pair("", ""));
+        assert_eq!(names(b"\0\0"), pair("", ""));
+        assert_eq!(names(b"odd\xff\0"), pair("odd\u{fffd}", ""));
+    }
+
+    /// `vim run.py` and `man firefox` were once ended along with the program.
+    #[test]
+    fn what_a_program_works_on_is_not_its_name() {
+        for args in [
+            b"vim\0run.py\0".as_slice(),
+            b"/usr/bin/less\0/usr/bin/firefox\0",
+            b"tail\0-f\0run.py\0",
+        ] {
+            assert_eq!(command_names(args).1, None);
+        }
+    }
+
+    #[test]
+    fn a_windows_program_may_leave_out_its_ending() {
+        let names = [r"C:\Windows\Notepad.EXE".to_owned()];
+        assert!(matches_program(&target("notepad").unwrap(), &names));
+        assert!(matches_program(&target("notepad.exe").unwrap(), &names));
+        assert!(!matches_program(&target("note").unwrap(), &names));
+        for odd in ["", "exe", ".exe", "\u{e9}\u{e9}xe"] {
+            assert!(!matches_program(
+                &target("note").unwrap(),
+                &[odd.to_owned()]
+            ));
+        }
+    }
+
+    #[test]
+    fn a_name_is_no_pattern() {
+        assert_eq!(literal_pattern("run.py"), r"run\.py");
+        assert_eq!(literal_pattern("a+b (2)"), r"a\+b \(2\)");
+        assert_eq!(literal_pattern("plain-name"), "plain-name");
     }
 
     /// A program that is surely not running.

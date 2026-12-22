@@ -1,83 +1,60 @@
 //! Linux: on X11 the window manager closes a window when asked through the
 //! root window (EWMH `_NET_CLOSE_WINDOW`), or the window itself is sent
-//! `WM_DELETE_WINDOW`. On Wayland a client may ask the compositor to close
-//! another's window only through the wlr foreign toplevel protocol, which
-//! wlroots desktops (Hyprland, Sway, labwc and others) offer. GNOME and KDE do
-//! not; there the program gets a termination signal, as a program without a
-//! window does everywhere.
+//! `WM_DELETE_WINDOW`. On Wayland only the compositor can close another's
+//! window: wlroots desktops (Hyprland, Sway, labwc and others) offer the wlr
+//! foreign toplevel protocol, and KDE does it over D-Bus. GNOME offers
+//! nothing; there Deckly closes what runs through XWayland, and any other
+//! program gets a termination signal, as one without a window does everywhere.
 
-use super::{Closed, MAX_ITEMS, command_names};
-use crate::os::active_window::linux::{class_names, gone_is_none, is_wayland, program};
+mod kwin;
+mod process;
+
+use super::MAX_ITEMS;
+use crate::os::active_window::linux::{class_names, gone_is_none, is_wayland};
 use deckly_core::AppRule;
 use std::error::Error;
+use std::path::Path;
 use std::sync::OnceLock;
 
-const NO_WINDOW_CLOSE: &str = "This desktop does not let other applications close its windows. \
-     Deckly asks the program to quit instead, so it may not ask about unsaved work.";
+pub use process::end as end_processes;
 
-pub fn close(rule: &AppRule) -> Result<Closed, String> {
-    let windows = if is_wayland() {
-        wayland::close(rule)
-    } else {
-        x11::close(rule)
-    };
-    match windows {
-        Ok(Some(n)) if n > 0 => return Ok(Closed::Windows(n)),
-        Err(e) => eprintln!("deckly: Close: cannot reach the windows: {e}"),
-        _ => {}
+const ONLY_XWAYLAND: &str = "This desktop lets Deckly close only windows that run through \
+     XWayland, as their close button would. Other programs are asked to quit instead, \
+     so they may not ask about unsaved work.";
+
+/// Deckly's own windows, where a desktop gives no process.
+const OWN_IDS: [&str; 2] = ["deckly", "deckly-web"];
+
+/// How many windows were asked to close. A desktop that cannot be asked has
+/// none, and the program is asked to end.
+pub fn close_windows(rule: &AppRule, file: Option<&Path>) -> Result<usize, String> {
+    if is_wayland() {
+        for closed in [
+            wayland::close(rule, file),
+            kwin::close(rule, file).map_err(Into::into),
+        ] {
+            match closed {
+                Ok(Some(n)) => return Ok(n),
+                Ok(None) => {}
+                Err(e) => eprintln!("deckly: Close: cannot reach the windows: {e}"),
+            }
+        }
     }
-    Ok(Closed::Processes(end_processes(rule)))
+    // On Wayland this is XWayland, if it runs.
+    if std::env::var_os("DISPLAY").is_none_or(|display| display.is_empty()) {
+        return Ok(0);
+    }
+    Ok(x11::close(rule, file).unwrap_or_else(|e| {
+        eprintln!("deckly: Close: cannot reach the X11 windows: {e}");
+        0
+    }))
 }
 
 pub fn limitation() -> Option<&'static str> {
     static SUPPORTED: OnceLock<bool> = OnceLock::new();
-    let supported = *SUPPORTED.get_or_init(|| !is_wayland() || wayland::supported());
-    (!supported).then_some(NO_WINDOW_CLOSE)
-}
-
-/// Sends a termination signal to each of this user's processes that the rule
-/// names, by program or script; Deckly is never one of them. Returns how many
-/// took it.
-fn end_processes(rule: &AppRule) -> usize {
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return 0;
-    };
-    let own = std::process::id();
-    let mut ended = 0;
-    for entry in entries.take(MAX_ITEMS).flatten() {
-        let Some(pid) = entry
-            .file_name()
-            .to_str()
-            .and_then(|n| n.parse::<u32>().ok())
-        else {
-            continue;
-        };
-        if pid == own || !rule.matches(&process_names(pid)) {
-            continue;
-        }
-        let signalled = i32::try_from(pid)
-            .ok()
-            .and_then(rustix::process::Pid::from_raw)
-            .is_some_and(|pid| {
-                rustix::process::kill_process(pid, rustix::process::Signal::TERM).is_ok()
-            });
-        ended += usize::from(signalled);
-    }
-    ended
-}
-
-/// The longest command line read; only its first two parts count.
-const MAX_COMMAND_BYTES: u64 = 64 * 1024;
-
-fn process_names(pid: u32) -> Vec<String> {
-    use std::io::Read;
-    let mut names: Vec<String> = program(pid).into_iter().collect();
-    let mut args = Vec::new();
-    if let Ok(file) = std::fs::File::open(format!("/proc/{pid}/cmdline")) {
-        let _ = file.take(MAX_COMMAND_BYTES).read_to_end(&mut args);
-    }
-    names.extend(command_names(&args));
-    names
+    let supported =
+        *SUPPORTED.get_or_init(|| !is_wayland() || wayland::supported() || kwin::supported());
+    (!supported).then_some(ONLY_XWAYLAND)
 }
 
 mod x11 {
@@ -96,8 +73,8 @@ mod x11 {
         delete: Atom,
     }
 
-    /// How many windows closed; `None` without a window manager list.
-    pub fn close(rule: &AppRule) -> Result<Option<usize>, Box<dyn Error>> {
+    /// How many windows were asked to close.
+    pub fn close(rule: &AppRule, file: Option<&Path>) -> Result<usize, Box<dyn Error>> {
         let (connection, screen) = x11rb::connect(None)?;
         let root = connection
             .setup()
@@ -129,9 +106,6 @@ mod x11 {
                 })
         };
         let windows = list(root, atoms.clients, AtomEnum::WINDOW)?;
-        if windows.is_empty() {
-            return Ok(None);
-        }
         let by_manager = list(root, atoms.supported, AtomEnum::ATOM)?.contains(&atoms.net_close);
         let own = std::process::id();
         let mut closed = 0;
@@ -144,7 +118,7 @@ mod x11 {
                 0,
                 64,
             )?;
-            let mut names = gone_is_none(class.reply())?
+            let names = gone_is_none(class.reply())?
                 .map(|reply| class_names(&reply.value))
                 .unwrap_or_default();
             let pid = list(window, atoms.pid, AtomEnum::CARDINAL)?
@@ -153,8 +127,7 @@ mod x11 {
             if pid == Some(own) {
                 continue;
             }
-            names.extend(pid.and_then(program));
-            if !rule.matches(&names) {
+            if !rule.matches(&names) && !pid.is_some_and(|pid| process::is_named(pid, rule, file)) {
                 continue;
             }
             let event = if by_manager {
@@ -178,12 +151,13 @@ mod x11 {
         }
         // Waits until the server has every request.
         connection.get_input_focus()?.reply()?;
-        Ok(Some(closed))
+        Ok(closed)
     }
 }
 
 mod wayland {
     use super::*;
+    use crate::os::linux::hyprland;
     use std::collections::HashMap;
     use wayland_client::backend::ObjectId;
     use wayland_client::globals::{GlobalListContents, registry_queue_init};
@@ -195,9 +169,6 @@ mod wayland {
     use wayland_protocols_wlr::foreign_toplevel::v1::client::zwlr_foreign_toplevel_manager_v1::{
         self, ZwlrForeignToplevelManagerV1,
     };
-
-    /// Deckly's own windows, which the protocol names by application id only.
-    const OWN_IDS: [&str; 2] = ["deckly", "deckly-web"];
 
     #[derive(Default)]
     struct Windows {
@@ -268,8 +239,27 @@ mod wayland {
             })
     }
 
-    /// How many windows closed; `None` when the compositor cannot do it.
-    pub fn close(rule: &AppRule) -> Result<Option<usize>, Box<dyn Error>> {
+    /// The window names of a program that does not go by its own. The protocol
+    /// does not tell a window's process, but Hyprland does. A name that other
+    /// programs' windows have too tells nothing.
+    pub(super) fn classes(
+        windows: &[(String, u32)],
+        is_named: impl Fn(u32) -> bool,
+    ) -> Vec<String> {
+        let mut classes = HashMap::new();
+        for (class, pid) in windows {
+            *classes.entry(class).or_insert(true) &= is_named(*pid);
+        }
+        classes
+            .into_iter()
+            .filter(|(class, all)| *all && !class.is_empty())
+            .map(|(class, _)| class.clone())
+            .collect()
+    }
+
+    /// How many windows were asked to close; `None` when the compositor cannot
+    /// do it.
+    pub fn close(rule: &AppRule, file: Option<&Path>) -> Result<Option<usize>, Box<dyn Error>> {
         let connection = Connection::connect_to_env()?;
         let (globals, mut queue) = registry_queue_init::<Windows>(&connection)?;
         let manager: Result<ZwlrForeignToplevelManagerV1, _> =
@@ -281,9 +271,14 @@ mod wayland {
         // The first lists the windows, the second their details.
         queue.roundtrip(&mut windows)?;
         queue.roundtrip(&mut windows)?;
+        let named = classes(&hyprland::windows(), |pid| {
+            process::is_named(pid, rule, file)
+        });
         let mut closed = 0;
         for (handle, app_id) in windows.handles.values() {
-            if OWN_IDS.contains(&app_id.as_str()) || !rule.matches(std::slice::from_ref(app_id)) {
+            if OWN_IDS.contains(&app_id.as_str())
+                || !(rule.matches(std::slice::from_ref(app_id)) || named.contains(app_id))
+            {
                 continue;
             }
             handle.close();
@@ -298,91 +293,88 @@ mod wayland {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::process::ExitStatusExt;
-    use std::process::{Child, Command};
+    use std::process::{Child, Command, ExitStatus};
     use std::time::{Duration, Instant};
 
-    fn rule(id: &str) -> AppRule {
-        AppRule::new("", id)
+    /// Ends with the test, also with a failed one.
+    struct Window(Child);
+
+    impl Drop for Window {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
     }
 
-    /// Waits for the child to end, and says how.
-    fn ended(child: &mut Child, within: Duration) -> Option<std::process::ExitStatus> {
-        let start = Instant::now();
-        while start.elapsed() < within {
-            if let Ok(Some(status)) = child.try_wait() {
-                return Some(status);
+    impl Window {
+        fn open(class: &str, x11: bool) -> Self {
+            let mut command = Command::new("kitty");
+            command.args(["--class", class, "-o", "confirm_os_window_close=0"]);
+            if x11 {
+                command
+                    .env_remove("WAYLAND_DISPLAY")
+                    .args(["-o", "linux_display_server=x11"]);
             }
-            std::thread::sleep(Duration::from_millis(50));
+            Self(command.args(["sleep", "60"]).spawn().unwrap())
         }
-        let _ = child.kill();
-        None
+
+        fn ended(&mut self) -> ExitStatus {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(5) {
+                if let Some(status) = self.0.try_wait().unwrap() {
+                    return status;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            panic!("the window did not close");
+        }
     }
 
-    #[test]
-    fn a_program_without_a_window_is_asked_to_end() {
-        let dir = std::env::temp_dir().join(format!("deckly-close-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let program = dir.join("deckly-close-sleeper");
-        std::fs::copy("/bin/sleep", &program).unwrap();
-        let mut child = Command::new(&program).arg("30").spawn().unwrap();
-        // The program runs once its file is open; until then it is the test.
-        let start = Instant::now();
-        while process_names(child.id())
-            .first()
-            .is_none_or(|exe| !exe.ends_with("deckly-close-sleeper"))
-            && start.elapsed() < Duration::from_secs(5)
-        {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(end_processes(&rule("deckly-close-sleeper")), 1);
-        let status = ended(&mut child, Duration::from_secs(5)).unwrap();
-        assert_eq!(
-            status.signal(),
-            Some(rustix::process::Signal::TERM.as_raw())
-        );
-        assert_eq!(end_processes(&rule("deckly-close-sleeper")), 0);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// Opens a kitty window with its own class, closes it the way the session
-    /// does it, and waits for kitty to end.
-    fn closes_a_kitty_window(x11: bool) {
+    /// Opens two windows of one application and one of another, closes the
+    /// first two the way a key does on this desktop, and waits for them to
+    /// end. The other stays open.
+    fn closes_its_windows_only(x11: bool) {
+        use std::os::unix::process::ExitStatusExt;
         let class = format!("deckly-close-test-{}", std::process::id());
-        let mut command = Command::new("kitty");
-        command.args(["--class", &class, "-o", "confirm_os_window_close=0"]);
-        if x11 {
-            command
-                .env_remove("WAYLAND_DISPLAY")
-                .args(["-o", "linux_display_server=x11"]);
+        let mut windows = [Window::open(&class, x11), Window::open(&class, x11)];
+        let mut other = Window::open(&format!("{class}-other"), x11);
+        std::thread::sleep(Duration::from_secs(3));
+        let closed = crate::os::close::close(&class);
+        assert_eq!(closed, Ok(crate::os::close::Closed::Windows(2)));
+        for window in &mut windows {
+            // Closed as by its button, not by a signal.
+            assert_eq!(window.ended().signal(), None);
         }
-        let mut child = command.spawn().unwrap();
-        let start = Instant::now();
-        let mut closed = 0;
-        while closed == 0 && start.elapsed() < Duration::from_secs(10) {
-            std::thread::sleep(Duration::from_millis(200));
-            let result = if x11 {
-                x11::close(&rule(&class))
-            } else {
-                wayland::close(&rule(&class))
-            };
-            closed = result.unwrap().unwrap();
-        }
-        assert_eq!(closed, 1);
-        let status = ended(&mut child, Duration::from_secs(5)).expect("kitty did not close");
-        // Closed as by its button, not by a signal.
-        assert_eq!(status.signal(), None, "{status:?}");
+        assert!(other.0.try_wait().unwrap().is_none());
+        // By then the application is gone, and no process is touched.
+        let error = crate::os::close::close(&class).unwrap_err();
+        assert!(error.contains("just asked"), "{error}");
     }
 
     #[test]
-    #[ignore = "opens a kitty window on a wlr Wayland desktop"]
-    fn closes_a_wayland_window() {
-        closes_a_kitty_window(false);
+    #[ignore = "opens kitty windows on a wlr or KDE Wayland desktop"]
+    fn closes_wayland_windows() {
+        closes_its_windows_only(false);
     }
 
     #[test]
-    #[ignore = "opens a kitty window on X11 or XWayland"]
-    fn closes_an_x11_window() {
-        closes_a_kitty_window(true);
+    #[ignore = "opens kitty windows on X11 or XWayland"]
+    fn closes_x11_windows() {
+        closes_its_windows_only(true);
+    }
+
+    #[test]
+    #[ignore = "prints what the inspector says on this desktop"]
+    fn says_what_this_desktop_cannot_do() {
+        println!("limitation: {:?}", limitation());
+    }
+
+    #[test]
+    fn a_window_name_shared_with_other_programs_tells_nothing() {
+        let windows = [("app", 1), ("app", 1), ("term", 1), ("term", 2), ("", 1)]
+            .map(|(class, pid)| (class.to_owned(), pid));
+        assert_eq!(wayland::classes(&windows, |pid| pid == 1), ["app"]);
+        assert!(wayland::classes(&windows, |_| false).is_empty());
+        assert!(wayland::classes(&[], |_| true).is_empty());
     }
 }

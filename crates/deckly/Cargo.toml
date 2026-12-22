@@ -90,5 +90,9 @@ objc2 = { version = "0.6.5", default-features = false, features = ["std"] }
 # tree through eframe.
 winit = { version = "0.30.13", default-features = false }
 
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+# A small app of its own for the Close action to quit.
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSApplication"] }
+
 [lints]
 workspace = true

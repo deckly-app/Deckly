@@ -535,6 +535,11 @@ impl Run<'_> {
                 (actions::OPEN, json!({ "path": text(s, "path") }))
             }
             "com.elgato.streamdeck.system.openapp" => (actions::OPEN, open_app(s)),
+            // Deckly only asks politely; a key that forces stays as it is
+            // rather than doing less than it says.
+            "com.elgato.streamdeck.system.close" if !actions::bool_setting(s, "forceQuit") => {
+                (actions::CLOSE, json!({ "app": text(s, "path") }))
+            }
             "com.elgato.streamdeck.system.website" => {
                 (actions::WEBSITE, json!({ "url": web_address(s) }))
             }
@@ -1264,15 +1269,49 @@ mod tests {
         assert_eq!(c.report.outlines, 1);
     }
 
+    /// Both forms seen in the profiles of app 7.5 and later; the older one has
+    /// no `forceQuit`.
     #[test]
-    fn built_in_actions_without_a_counterpart_are_kept_and_reported() {
+    fn close_keys_become_close_keys() {
+        for settings in [
+            json!({"path": r"C:\Program Files\App\app.exe"}),
+            json!({"forceQuit": false, "path": r"C:\Program Files\App\app.exe"}),
+        ] {
+            let c = run(json!({"0,0": {"UUID": "com.elgato.streamdeck.system.close",
+                "Settings": settings}}));
+            let key = &c.profile.pages[0].keys[&0];
+            assert_eq!(key.action, actions::CLOSE);
+            let app = actions::str_setting(&key.settings, "app");
+            assert_eq!(crate::os::close::target(app).unwrap().id, "app.exe");
+            assert!(c.report.unsupported.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_close_key_that_forces_is_kept_and_reported() {
+        let settings = json!({"forceQuit": true, "path": "x.exe"});
         let c = run(json!({"0,0": {"UUID": "com.elgato.streamdeck.system.close",
-            "Settings": {"path": "x.exe"}}}));
+            "Settings": settings}}));
         let key = &c.profile.pages[0].keys[&0];
         assert_eq!(key.action, "com.elgato.streamdeck.system.close");
-        assert_eq!(key.settings, json!({"path": "x.exe"}));
+        assert_eq!(key.settings, settings);
         assert_eq!(
             c.report.unsupported["com.elgato.streamdeck.system.close"],
+            1
+        );
+    }
+
+    #[test]
+    fn built_in_actions_without_a_counterpart_are_kept_and_reported() {
+        let c = run(
+            json!({"0,0": {"UUID": "com.elgato.streamdeck.soundboard.playaudio",
+            "Settings": {"path": "x.mp3"}}}),
+        );
+        let key = &c.profile.pages[0].keys[&0];
+        assert_eq!(key.action, "com.elgato.streamdeck.soundboard.playaudio");
+        assert_eq!(key.settings, json!({"path": "x.mp3"}));
+        assert_eq!(
+            c.report.unsupported["com.elgato.streamdeck.soundboard.playaudio"],
             1
         );
     }
