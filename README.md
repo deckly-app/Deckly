@@ -11,8 +11,8 @@ An independent, open-source app for Stream Deck hardware, written in pure Rust.
 ## Supported devices
 
 Deckly drives keys only for now: dials and touch screens do nothing yet.
-Only the MK.2 has been run on real hardware, and Deckly has not been run on
-macOS.
+Only the MK.2 has been run on real hardware, on Windows and Linux. macOS is
+[experimental and untested](#-macos-help-wanted).
 
 ✅ Tested &nbsp;·&nbsp; 🟡 Should work, not tested &nbsp;·&nbsp; 🟠 Keys only,
 not tested &nbsp;·&nbsp; ❌ Not supported
@@ -40,6 +40,25 @@ not tested &nbsp;·&nbsp; ❌ Not supported
 Untested models are built from Elgato's published HID documentation.
 [docs/devices.md](docs/devices.md) records what was checked and how to test a
 new model.
+
+### 🍎 macOS: help wanted
+
+macOS support is **experimental**. The code is written, and it builds and
+passes its tests in CI, but nobody has run Deckly on a Mac yet, so expect to
+find things that need fixing. The maintainer has no Mac, so this part needs
+contributors.
+
+If you have a Mac, you can help with any of these:
+
+- [Install Deckly](#install) or [build it from source](#build), start it, and
+  report what works and what breaks.
+- Check key images, key presses and brightness with a real Stream Deck.
+- Try Hotkey, Text and Multimedia (they need Accessibility access), the tray
+  menu, and plugins with web pages.
+- Fix what you find and open a pull request.
+
+Open an [issue](https://github.com/deckly-app/Deckly/issues) with your macOS
+version, Mac model (Apple silicon or Intel) and Stream Deck model.
 
 ## Install
 
