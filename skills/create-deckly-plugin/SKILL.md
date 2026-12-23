@@ -103,6 +103,15 @@ exits; run it again after each change. **Do not run `deckly-cli dev` or
 `deckly-cli log -f`** in a shell that waits for the command: they run until
 stopped. `deckly-cli log` prints the plugin's log once.
 
+Only if the user requests a Marketplace listing, check
+`deckly-cli help validate` for `--marketplace` (development builds). If available, run
+`deckly-cli marketplace init` in the project. Preserve existing edits in
+`marketplace/listing.json`. Confirm declared access, costs, tested systems
+and image redistribution rights with the user. Run
+`deckly-cli validate --marketplace` and report errors, warnings and deferred release checks
+separately. Creating a plugin or preparing a listing does not authorize
+creating a public repository, releasing or submitting it.
+
 ## 6. Hand it over
 
 Tell the user, in their language and without jargon:

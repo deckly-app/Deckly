@@ -19,6 +19,7 @@ mod dev;
 mod doctor;
 mod link;
 mod log;
+mod marketplace;
 mod pack;
 mod project;
 mod prompt;
@@ -64,6 +65,9 @@ fn run(command: Command) -> Result<(), String> {
             println!("deckly-cli {VERSION} (new projects use deckly-sdk {SDK_VERSION})");
             Ok(())
         }
+        Command::MarketplaceInit(c) => {
+            marketplace::init(&project::Project::find(c.package.as_deref())?.dir)
+        }
         Command::Create(a) => create::run(a),
         Command::Build(c) => {
             let project = project::Project::find(c.package.as_deref())?;
@@ -75,7 +79,11 @@ fn run(command: Command) -> Result<(), String> {
         Command::Link(c) => link::link_command(&c),
         Command::Unlink { common, id } => link::unlink_command(&common, id),
         Command::List(c) => link::list_command(&c),
-        Command::Validate { common, start } => validate::command(&common, start),
+        Command::Validate {
+            common,
+            start,
+            marketplace,
+        } => validate::command(&common, start, marketplace),
         Command::Pack { common, merge, out } => pack::command(&common, merge, out),
         Command::Doctor(c) => doctor::command(&c),
         Command::Log { common, follow, id } => log::command(&common, follow, id),

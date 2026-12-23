@@ -49,6 +49,71 @@ without `--yes` it stops and names the flags it is missing. A folder that
 exists and is not empty stops it before anything is written. Without
 `cargo` it still writes the project and says what to install.
 
+## Optional Marketplace preflight (development builds)
+
+Check `deckly-cli help validate` for `--marketplace` first. The published CLI
+may not have it. Private projects need no listing. Neither `create`, ordinary
+`validate` nor `pack` requires one.
+
+In a new or existing plugin project, run `deckly-cli marketplace init`. It
+creates `marketplace/listing.json` and `marketplace/media/` without building,
+linking or replacing files. Repeating it preserves even an unfinished draft.
+Fill in the draft yourself: it makes no claims about compatibility or rights.
+
+For example, a clock packaged for two systems might use:
+
+```json
+{
+  "summary": "Show the local time on a key.",
+  "description": "Choose a 12-hour or 24-hour clock.",
+  "categories": ["information"],
+  "tags": ["clock"],
+  "deckly": { "min": "0.0.4" },
+  "packages": [{
+    "targets": [
+      { "target": "x86_64-unknown-linux-gnu", "sessions": ["x11", "wayland"] },
+      { "target": "aarch64-apple-darwin" }
+    ]
+  }],
+  "changelog": "First release.",
+  "access": [],
+  "paid_services": [],
+  "support_url": "https://example.org/clock/help",
+  "media": {
+    "icon": { "file": "icon.png", "redistributable": true },
+    "screenshots": []
+  }
+}
+```
+
+- The listing contains the author-supplied fields of a registry release.
+  The built manifest supplies ID, name, stable version, author, licence,
+  actions and protocol. An author name does not verify publisher identity.
+  Leave out release URLs, hashes, sizes, image dimensions and review fields.
+- Use one to three categories, up to ten tags and an HTTPS support address.
+  Declare access as entries like `{"what":"Network: example.org","why":"Load forecasts"}`.
+  This describes behavior, not enforced permissions. List any paid services
+  as strings. Use empty arrays only when none apply.
+- Give the minimum supported Deckly version and optionally an exclusive
+  `below` version. Both use stable `x.y.z`. Group targets by planned package;
+  list each target once. Include every target in the built manifest's
+  `programs`. The CLI checks declarations for other builds but cannot
+  confirm their binaries are present. Linux needs `x11`, `wayland` or both.
+  Omit sessions elsewhere. Declare only systems you have tested.
+- Put static PNGs in `marketplace/media/`, not the plugin's `assets/`.
+  Use plain filenames ending in `.png`, not paths or links. Each side
+  must be 1–4096 pixels. The icon (512,000 bytes), up to five screenshots
+  (3,000,000 bytes each) and optional banner (5,000,000 bytes) use the
+  same fields. Set `redistributable` to true only with permission for the
+  Marketplace to copy and display that image.
+
+Run `deckly-cli validate --marketplace` in a trusted checkout that isn’t changing.
+This runs ordinary validation first. Even with `--no-start`, it builds and
+runs the plugin for its manifest. Fix local errors (exit 1); recommendations
+are warnings and do not fail validation. Checks needing a published release,
+including source and package verification, are reported separately and
+**not run**. Neither command creates a release or submits anything.
+
 ## What dev and link change in Deckly
 
 `link` writes the plugin's folder into `dev-plugins.json` in Deckly's

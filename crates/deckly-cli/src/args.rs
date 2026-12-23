@@ -17,6 +17,7 @@ Commands:
   link            Show this plugin's folder to the local Deckly
   unlink [id]     Remove the link (this plugin's, or the plugin with that id)
   list            List the linked plugins
+  marketplace init  Prepare an optional local Marketplace listing
   validate        Check the plugin folder and start the plugin once
   pack            Validate, then make target/deckly/<id>-<version>-<target>.decklyPlugin
   log             Print the plugin's log (-f to follow it)
@@ -210,9 +211,11 @@ pub enum Command {
     },
     List(Common),
     Doctor(Common),
+    MarketplaceInit(Common),
     Validate {
         common: Common,
         start: bool,
+        marketplace: bool,
     },
     Pack {
         common: Common,
@@ -262,10 +265,15 @@ fn help_for(command: &str) -> Result<String, String> {
                     .to_owned(),
             );
         }
+        "marketplace" => {
+            return Ok("deckly-cli marketplace init [-p <package>]\n\n\
+                Create marketplace/listing.json and marketplace/media/ without replacing local work.\n\
+                Fill in the draft and run `deckly-cli validate --marketplace`. Nothing is published.\n".into());
+        }
         "validate" => (
             "deckly-cli validate [options]\n\nBuilds the plugin, checks its folder as Deckly will, then starts it once\n\
              as Deckly does: it must answer hello, and exit when its input closes.\n",
-            "  --no-start              Check the folder only\n",
+            "  --no-start              Skip the smoke start\n  --marketplace           Also check local Marketplace listing and PNGs\n",
         ),
         "pack" => (
             "deckly-cli pack [options]\n       deckly-cli pack --merge <file>... [-o <file>]\n\n\
@@ -313,6 +321,7 @@ fn parse_inner(mut p: Parser) -> Result<Command, lexopt::Error> {
     let mut positional: Option<String> = None;
     let (mut log, mut start, mut follow) = (true, true, false);
     let mut merge = Vec::new();
+    let mut marketplace = false;
     let mut merging = false;
     let mut out = None;
     while let Some(arg) = p.next()? {
@@ -326,14 +335,15 @@ fn parse_inner(mut p: Parser) -> Result<Command, lexopt::Error> {
             (_, Arg::Short('p') | Arg::Long("package")) => {
                 common.package = Some(string(p.value()?)?);
             }
-            (_, Arg::Long("release")) => common.release = true,
+            (_, Arg::Long("release")) if command != "marketplace" => common.release = true,
             ("dev", Arg::Long("no-log")) => log = false,
+            ("validate", Arg::Long("marketplace")) => marketplace = true,
             ("validate", Arg::Long("no-start")) => start = false,
             ("log", Arg::Short('f') | Arg::Long("follow")) => follow = true,
             ("pack", Arg::Long("merge")) => merging = true,
             ("pack", Arg::Short('o') | Arg::Long("output")) => out = Some(p.value()?.into()),
             ("pack", Arg::Value(v)) if merging => merge.push(PathBuf::from(v)),
-            ("unlink" | "log", Arg::Value(v)) if positional.is_none() => {
+            ("unlink" | "log" | "marketplace", Arg::Value(v)) if positional.is_none() => {
                 positional = Some(string(v)?);
             }
             (_, other) => return Err(other.unexpected()),
@@ -343,6 +353,8 @@ fn parse_inner(mut p: Parser) -> Result<Command, lexopt::Error> {
         return Err("--merge needs two or more .decklyPlugin files".into());
     }
     Ok(match command.as_str() {
+        "marketplace" if positional.as_deref() == Some("init") => Command::MarketplaceInit(common),
+        "marketplace" => return Err("use `deckly-cli marketplace init`".into()),
         "dev" => Command::Dev { common, log },
         "build" => Command::Build(common),
         "link" => Command::Link(common),
@@ -352,7 +364,11 @@ fn parse_inner(mut p: Parser) -> Result<Command, lexopt::Error> {
         },
         "list" => Command::List(common),
         "doctor" => Command::Doctor(common),
-        "validate" => Command::Validate { common, start },
+        "validate" => Command::Validate {
+            common,
+            start,
+            marketplace,
+        },
         "pack" => Command::Pack { common, merge, out },
         _ => Command::Log {
             common,

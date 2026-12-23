@@ -152,6 +152,257 @@ fn create_yes_makes_a_project_that_tests_builds_validates_and_packs() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+fn marketplace_project(name: &str) -> (PathBuf, PathBuf) {
+    let root = folder(name);
+    let config = root.join("config");
+    run(
+        &mut cli(
+            &root,
+            &[
+                "create",
+                name,
+                "--author",
+                "Test Author",
+                "--yes",
+                "--no-git",
+                "--no-build",
+                "--no-link",
+                "--sdk-path",
+                repository().to_str().unwrap(),
+            ],
+        ),
+        &config,
+    );
+    let project = root.join(name);
+    (project, config)
+}
+
+#[test]
+fn marketplace_init_is_optional_and_preserves_local_work() {
+    let (project, config) = marketplace_project("marketplace-init");
+    let listing = project.join("marketplace/listing.json");
+    assert!(!listing.exists());
+    let init = || run(&mut cli(&project, &["marketplace", "init"]), &config);
+    init();
+    let draft: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&listing).unwrap()).unwrap();
+    assert_eq!(draft["media"]["icon"]["file"], "icon.png");
+    assert_eq!(draft["media"]["icon"]["redistributable"], false);
+    std::fs::write(&listing, "unfinished").unwrap();
+    init();
+    assert_eq!(std::fs::read_to_string(listing).unwrap(), "unfinished");
+    assert!(!config.exists());
+}
+
+fn preflight(project: &Path, config: &Path, code: i32) -> String {
+    let output = cli(project, &["validate", "--marketplace", "--no-start"])
+        .env("DECKLY_CONFIG_DIR", config)
+        .env(
+            "CARGO_TARGET_DIR",
+            Path::new(env!("CARGO_TARGET_TMPDIR")).join("create-target"),
+        )
+        .output()
+        .unwrap();
+    let report = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.status.code(), Some(code), "{report}");
+    report
+}
+
+#[test]
+fn marketplace_distinguishes_local_errors_from_release_checks() {
+    let (project, config) = marketplace_project("marketplace-errors");
+    assert!(preflight(&project, &config, 1).contains("marketplace init"));
+    run(&mut cli(&project, &["marketplace", "init"]), &config);
+    let report = preflight(&project, &config, 1);
+    for expected in [
+        "error: summary",
+        "categories",
+        "support_url",
+        "deckly.min",
+        "targets",
+        "requires a published release",
+    ] {
+        assert!(report.contains(expected), "{report}");
+    }
+    let file = project.join("marketplace/listing.json");
+    std::fs::write(&file, r#"{"summmary":"typo"}"#).unwrap();
+    assert!(preflight(&project, &config, 1).contains("unknown field"));
+    let mut draft = listing();
+    draft["categories"] = serde_json::json!(["one", "two", "three", "four"]);
+    std::fs::write(&file, draft.to_string()).unwrap();
+    let report = preflight(&project, &config, 1);
+    assert!(
+        report.contains("categories") && report.contains("at most 3"),
+        "{report}"
+    );
+    std::fs::write(&file, vec![b' '; 262145]).unwrap();
+    assert!(preflight(&project, &config, 1).contains("262144"));
+    run(&mut cli(&project, &["validate"]), &config);
+}
+
+fn listing() -> serde_json::Value {
+    let host = deckly_plugin_protocol::current_target();
+    let mut target = serde_json::json!({"target": host});
+    if cfg!(target_os = "linux") {
+        target["sessions"] = serde_json::json!(["x11", "wayland"]);
+    }
+    serde_json::json!({
+        "summary":"Shows the time", "description":"A clock.", "categories":["information"], "tags":[],
+        "deckly":{"min":"0.0.4"},"changelog":"","paid_services":[],"access":[],
+        "support_url":"https://example.org/help",
+        "packages":[{"targets":[target]}],
+        "media":{"icon":{"file":"icon.png","redistributable":true}}
+    })
+}
+
+#[test]
+fn marketplace_checks_package_targets_across_packages() {
+    let (project, config) = marketplace_project("marketplace-targets");
+    run(&mut cli(&project, &["marketplace", "init"]), &config);
+    let mut draft = listing();
+    draft["packages"] = serde_json::json!([
+        {"targets":[{"target":"x86_64-unknown-linux-gnu"},{"target":"aarch64-apple-darwin","sessions":["x11"]}]},
+        {"targets":[{"target":"x86_64-unknown-linux-gnu","sessions":["wayland","wayland"]},{"target":"imaginary-linux"},{"target":"aarch64-unknown-linux-gnu","sessions":["other"]}]}
+    ]);
+    std::fs::write(project.join("marketplace/listing.json"), draft.to_string()).unwrap();
+    let report = preflight(&project, &config, 1);
+    for expected in [
+        "unknown target",
+        "duplicate target",
+        "Linux requires",
+        "only Linux",
+        "duplicate session",
+        "x11 or wayland",
+    ] {
+        assert!(report.contains(expected), "{report}");
+    }
+}
+
+#[test]
+fn marketplace_checks_media_before_reporting_local_success() {
+    let (project, config) = marketplace_project("marketplace-media");
+    run(&mut cli(&project, &["marketplace", "init"]), &config);
+    let dir = project.join("marketplace");
+    let file = dir.join("listing.json");
+    let icon = dir.join("media/icon.png");
+    let mut draft = listing();
+    draft["media"]["screenshots"] =
+        serde_json::json!([{"file":"../outside.png","redistributable":false}]);
+    draft["media"]["banner"] = serde_json::json!({"file":"missing.png","redistributable":true});
+    std::fs::write(&file, draft.to_string()).unwrap();
+    std::fs::write(&icon, vec![0; 512001]).unwrap();
+    let report = preflight(&project, &config, 1);
+    for expected in ["512000", "plain PNG", "redistributable", "missing.png"] {
+        assert!(report.contains(expected), "{report}");
+    }
+    std::fs::write(&file, listing().to_string()).unwrap();
+    let png = |width| {
+        let mut bytes = Vec::new();
+        let mut writer = png::Encoder::new(&mut bytes, width, 1)
+            .write_header()
+            .unwrap();
+        writer.write_image_data(&vec![0; width as usize]).unwrap();
+        writer.finish().unwrap();
+        bytes
+    };
+    std::fs::write(&icon, png(4097)).unwrap();
+    assert!(preflight(&project, &config, 1).contains("4096"));
+    let mut bytes = png(1);
+    std::fs::write(&icon, &bytes).unwrap();
+    let report = preflight(&project, &config, 0);
+    for expected in [
+        "warning:",
+        "screenshots",
+        "requires a published release",
+        "Local Marketplace checks passed",
+    ] {
+        assert!(report.contains(expected), "{report}");
+    }
+    let mut foreign = listing();
+    let host = deckly_plugin_protocol::current_target();
+    let other = if host == "aarch64-apple-darwin" {
+        "x86_64-apple-darwin"
+    } else {
+        "aarch64-apple-darwin"
+    };
+    foreign["packages"] = serde_json::json!([{"targets":[{"target":other}]}]);
+    std::fs::write(&file, foreign.to_string()).unwrap();
+    let report = preflight(&project, &config, 1);
+    assert!(
+        report.contains("manifest target") && report.contains(&host),
+        "{report}"
+    );
+    std::fs::write(&file, listing().to_string()).unwrap();
+    bytes.truncate(33);
+    std::fs::write(&icon, bytes).unwrap();
+    assert!(preflight(&project, &config, 1).contains("invalid PNG"));
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(&icon).unwrap();
+        std::os::unix::fs::symlink(project.join("Cargo.toml"), &icon).unwrap();
+        assert!(preflight(&project, &config, 1).contains("regular file"));
+    }
+}
+
+#[test]
+fn marketplace_uses_the_built_manifest_not_cargo_defaults() {
+    let (project, config) = marketplace_project("marketplace-manifest");
+    run(&mut cli(&project, &["marketplace", "init"]), &config);
+    std::fs::write(
+        project.join("src/main.rs"),
+        r#"
+fn main() {
+    deckly_sdk::Plugin::new("org.example.empty", "Empty")
+        .version("1.0.0-beta.1")
+        .run_or_exit()
+}
+"#,
+    )
+    .unwrap();
+    let report = preflight(&project, &config, 1);
+    for expected in [
+        "manifest license",
+        "manifest author",
+        "manifest version",
+        "at least one action",
+    ] {
+        assert!(report.contains(expected), "{report}");
+    }
+}
+
+#[test]
+fn marketplace_only_initializes_on_an_explicit_local_request() {
+    let (project, config) = marketplace_project("marketplace-opt-in");
+    for args in [
+        &["marketplace"][..],
+        &["marketplace", "publish"],
+        &["marketplace", "init", "--release"],
+    ] {
+        let output = cli(&project, args)
+            .env("DECKLY_CONFIG_DIR", &config)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+    }
+    let dir = project.join("marketplace");
+    assert!(!dir.exists());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&project, &dir).unwrap();
+        let output = cli(&project, &["marketplace", "init"])
+            .env("DECKLY_CONFIG_DIR", &config)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(!project.join("listing.json").exists());
+        assert!(!project.join("media").exists());
+    }
+}
+
 #[test]
 fn the_minimal_example_passes_its_own_test() {
     let root = folder("create-minimal");
