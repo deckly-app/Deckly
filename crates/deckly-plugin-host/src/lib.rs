@@ -26,6 +26,7 @@ pub use guard::{GUARD_ARG, run_guard};
 pub use manifest::{Entry, Manifest};
 pub use protocol::{AppInfo, Command, DeviceInfo, Instance, TitleParameters};
 
+use protocol::{REGISTER_INSPECTOR, REGISTER_PLUGIN};
 use server::{Server, ServerEvent};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -597,6 +598,10 @@ impl Supervisor {
                 }
                 Some(Ctl::Install(staged, reply)) => self.install(*staged, reply),
                 Some(Ctl::Remove(id, reply)) => {
+                    if let Err(e) = install::check_remove(&self.config.plugins_dir, &id) {
+                        let _ = reply.send(Err(e.to_string()));
+                        continue;
+                    }
                     if let Some(r) = self.replacing.remove(&id) {
                         let _ = r.reply.send(Err("it was uninstalled".into()));
                     }
@@ -1119,7 +1124,7 @@ impl Supervisor {
             "-pluginUUID".to_owned(),
             token.clone(),
             "-registerEvent".to_owned(),
-            "registerPlugin".to_owned(),
+            REGISTER_PLUGIN.to_owned(),
             "-info".to_owned(),
             info.clone(),
         ];
@@ -1174,7 +1179,7 @@ impl Supervisor {
                     .arg(page)
                     .arg(self.server.port().to_string())
                     .arg(&token)
-                    .arg("registerPlugin")
+                    .arg(REGISTER_PLUGIN)
                     .arg(&info);
                 c
             }),
@@ -1206,7 +1211,7 @@ impl Supervisor {
             command.stdout(Stdio::null()).stderr(Stdio::null());
         }
         hide_console(&mut command);
-        self.server.allow(&token);
+        self.server.allow(&token, REGISTER_PLUGIN);
         match command.spawn() {
             Ok(child) => {
                 let slot = self.slots.entry(id.to_owned()).or_default();
@@ -1579,7 +1584,14 @@ impl Supervisor {
                 .map(|i| (i.token.clone(), i.plugin.clone(), i.instance.clone()))
         };
         match e {
-            ServerEvent::Registered { token, .. } => {
+            ServerEvent::WrongRegistration { token } => {
+                if let Some(id) = self.plugin_by_token(&token)
+                    && self.replacing.contains_key(&id)
+                {
+                    self.go_back(&id, "wrong registration event");
+                }
+            }
+            ServerEvent::Registered { token } => {
                 if let Some((t, plugin, instance)) = &inspector
                     && *t == token
                 {
@@ -1728,7 +1740,7 @@ impl Supervisor {
             .arg(page)
             .arg(self.server.port().to_string())
             .arg(&token)
-            .arg("registerPropertyInspector")
+            .arg(REGISTER_INSPECTOR)
             .arg(&info)
             .arg(instance.action_info())
             .arg(title)
@@ -1738,7 +1750,7 @@ impl Supervisor {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         hide_console(&mut command);
-        self.server.allow(&token);
+        self.server.allow(&token, REGISTER_INSPECTOR);
         match command.spawn() {
             Ok(child) => {
                 self.inspector_child = Some(child);

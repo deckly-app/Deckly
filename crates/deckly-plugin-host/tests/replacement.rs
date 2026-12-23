@@ -497,6 +497,62 @@ fn the_copy_to_go_back_to_is_the_last_one_that_started() {
     assert!(confirmed.action(&action).unwrap().form.is_some());
 }
 
+/// A copy of this test program stands in for a Stream Deck SDK plugin.
+#[test]
+#[ignore = "launched by the host with a loopback port and token"]
+fn sdk_peer() {
+    let Ok(port) = std::env::var("TEST_SDK_PORT") else {
+        return;
+    };
+    let token = std::env::var("TEST_SDK_TOKEN").unwrap();
+    let event = std::env::var("TEST_SDK_EVENT").unwrap();
+    let address = format!("127.0.0.1:{port}");
+    let stream = std::net::TcpStream::connect(&address).unwrap();
+    let (mut ws, _) = tungstenite::client(format!("ws://{address}"), stream).unwrap();
+    let hello = serde_json::json!({"uuid": token, "event": event});
+    ws.send(tungstenite::Message::text(hello.to_string()))
+        .unwrap();
+    let _ = ws.read(); // Stay connected until the host stops this copy.
+}
+
+#[test]
+fn sdk_replacement_requires_plugin_registration() {
+    let _one = one_at_a_time();
+    let f = Fixture::new("sdk-registration");
+    let folder = format!("{ID}.sdPlugin");
+    let package = |version: &str, event: &str| {
+        let dir = f.0.join(version).join(&folder);
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = serde_json::json!({"Name":"Peer", "Version":version, "CodePath":"run"});
+        std::fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let script = format!(
+            "#!/bin/sh\nexport TEST_SDK_PORT=$2 TEST_SDK_TOKEN=$4 TEST_SDK_EVENT={event}\nexec '{}' --exact sdk_peer --ignored\n",
+            exe.display()
+        );
+        std::fs::write(dir.join("run"), script).unwrap();
+        dir
+    };
+    let deckly = f.start();
+    let started = |version: &str| {
+        while !matches!(deckly.events.recv_timeout(Duration::from_secs(5)).unwrap(), HostEvent::Started(id) if id == ID)
+        {
+        }
+        assert_eq!(deckly.state(ID), Some((version.into(), Status::Running)));
+    };
+    deckly.host.install(&package("1", "$6")).unwrap();
+    started("1");
+    let error = deckly
+        .host
+        .install(&package("2", "registerPropertyInspector"))
+        .unwrap_err();
+    assert!(error.contains("put back"), "{error}");
+    started("1");
+    deckly.host.install(&package("3", "$6")).unwrap();
+    started("3");
+    assert_eq!(f.folders(), [folder]);
+}
+
 #[test]
 fn another_protocol_with_the_same_id_does_not_stop_the_installed_copy() {
     let _one = one_at_a_time();
@@ -537,6 +593,78 @@ fn a_package_cannot_replace_another_plugin_by_claiming_its_folder_as_an_id() {
 }
 
 #[test]
+fn destination_collision_is_refused_before_stopping_the_running_plugin() {
+    let _one = one_at_a_time();
+    let f = Fixture::new("running-collision");
+    let deckly = f.start();
+    deckly.host.install(&f.package(ID, "1", WORKS)).unwrap();
+    deckly.runs(ID, "1");
+    let starts = f.starts();
+    let target = f.installed(ID);
+    std::fs::rename(&target, f.0.join("moved")).unwrap();
+    std::fs::rename(f.package(OTHER, "1", WORKS), &target).unwrap();
+    std::fs::write(target.join("notes"), b"keep").unwrap();
+    deckly.host.install(&f.package(ID, "2", WORKS)).unwrap_err();
+    assert_eq!(deckly.state(ID), Some(("1".into(), Status::Running)));
+    assert_eq!(f.starts(), starts);
+    assert_eq!(std::fs::read(target.join("notes")).unwrap(), b"keep");
+    assert_eq!(f.folders(), [ID]);
+}
+
+#[test]
+fn invalid_recovery_marker_blocks_install_before_stop() {
+    let _one = one_at_a_time();
+    let f = Fixture::new("running-marker");
+    let deckly = f.start();
+    deckly.host.install(&f.package(ID, "1", WORKS)).unwrap();
+    deckly.runs(ID, "1");
+    let starts = f.starts();
+    let marker = f.installed(&format!(".{ID}.previous"));
+    std::fs::write(&marker, b"keep").unwrap();
+    deckly.host.install(&f.package(ID, "2", WORKS)).unwrap_err();
+    assert_eq!(deckly.state(ID), Some(("1".into(), Status::Running)));
+    assert_eq!(std::fs::read(marker).unwrap(), b"keep");
+    assert_eq!(f.starts(), starts);
+}
+
+#[test]
+fn uninstall_refuses_unrelated_contents_before_stopping_the_plugin() {
+    let _one = one_at_a_time();
+    let f = Fixture::new("uninstall-collision");
+    let deckly = f.start();
+    deckly.host.install(&f.package(ID, "1", WORKS)).unwrap();
+    deckly.runs(ID, "1");
+    let starts = f.starts();
+    let refused = || {
+        deckly.host.remove(ID).unwrap_err();
+        assert_eq!(deckly.state(ID), Some(("1".into(), Status::Running)));
+        assert_eq!(f.starts(), starts);
+    };
+    let marker = f.installed(&format!(".{ID}.previous"));
+    std::fs::write(&marker, b"keep").unwrap();
+    refused();
+    assert_eq!(std::fs::read(&marker).unwrap(), b"keep");
+    assert!(f.installed(ID).join("deckly-plugin.json").is_file());
+    std::fs::remove_file(marker).unwrap();
+
+    let target = f.installed(ID);
+    let moved = f.0.join("moved");
+    std::fs::rename(&target, &moved).unwrap();
+    std::fs::rename(f.package(OTHER, "1", WORKS), &target).unwrap();
+    std::fs::write(target.join("notes"), b"keep").unwrap();
+    refused();
+    std::fs::remove_file(target.join("deckly-plugin.json")).unwrap();
+    refused();
+    assert_eq!(std::fs::read(target.join("notes")).unwrap(), b"keep");
+
+    std::fs::remove_dir_all(&target).unwrap();
+    std::fs::rename(&moved, &target).unwrap();
+    deckly.host.remove(ID).unwrap();
+    assert_eq!(deckly.state(ID), None);
+    assert!(f.folders().is_empty());
+}
+
+#[test]
 fn a_denied_write_leaves_the_running_plugin_alone() {
     let _one = one_at_a_time();
     let f = Fixture::new("denied-install");
@@ -552,6 +680,46 @@ fn a_denied_write_leaves_the_running_plugin_alone() {
     assert_eq!(deckly.state(ID), Some(("1".into(), Status::Running)));
     assert_eq!(f.starts_of(ID), starts);
     assert_eq!(f.folders(), [OTHER, ID]);
+}
+
+#[test]
+fn recovery_does_not_discard_an_unrelated_destination() {
+    let _one = one_at_a_time();
+    let f = Fixture::new("recovery-collision");
+    let previous = f.installed(&format!(".{ID}.previous"));
+    std::fs::rename(f.package(ID, "1", WORKS), &previous).unwrap();
+    let target = f.installed(ID);
+    std::fs::create_dir(&target).unwrap();
+    std::fs::write(target.join("notes"), b"keep").unwrap();
+    let deckly = f.start();
+    deckly.events.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(matches!(deckly.state(ID), Some((_, Status::Failed(_)))));
+    assert_eq!(std::fs::read(target.join("notes")).unwrap(), b"keep");
+    assert!(previous.join("deckly-plugin.json").is_file());
+}
+
+#[test]
+fn invalid_previous_copy_cannot_replace_the_installed_plugin() {
+    let _one = one_at_a_time();
+    let f = Fixture::new("unrelated-previous");
+    let previous = f.installed(&format!(".{ID}.previous"));
+    let target = f.installed(ID);
+    std::fs::rename(f.package(ID, "1", WORKS), &target).unwrap();
+    std::fs::write(target.join("notes"), b"keep").unwrap();
+    std::fs::rename(f.package(OTHER, "1", WORKS), &previous).unwrap();
+    let blocked = || {
+        let deckly = f.start();
+        deckly.events.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(deckly.state(ID), Some((_, Status::Failed(_)))));
+        assert_eq!(std::fs::read(target.join("notes")).unwrap(), b"keep");
+        assert!(previous.join("deckly-plugin.json").is_file());
+    };
+    blocked();
+    let manifest = previous.join("deckly-plugin.json");
+    std::fs::remove_file(&manifest).unwrap();
+    std::os::unix::fs::symlink(target.join("deckly-plugin.json"), &manifest).unwrap();
+    blocked();
+    assert!(manifest.is_symlink());
 }
 
 #[test]

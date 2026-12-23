@@ -7,7 +7,7 @@
 //! are kept.
 
 use crate::protocol::{MAX_MESSAGE_BYTES, parse_registration};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
@@ -29,7 +29,8 @@ type Events = Arc<dyn Fn(ServerEvent) + Send + Sync>;
 
 #[derive(Debug, PartialEq)]
 pub enum ServerEvent {
-    Registered { token: String, event: String },
+    Registered { token: String },
+    WrongRegistration { token: String },
     Message { token: String, text: String },
     Closed { token: String },
 }
@@ -42,7 +43,7 @@ struct Peer {
 
 #[derive(Default)]
 struct Inner {
-    allowed: HashSet<String>,
+    allowed: HashMap<String, &'static str>,
     peers: HashMap<String, Peer>,
     connections: usize,
     next_conn: u64,
@@ -113,9 +114,9 @@ impl Server {
         self.port
     }
 
-    /// Lets one connection register with this token.
-    pub fn allow(&self, token: &str) {
-        lock(&self.inner).allowed.insert(token.to_owned());
+    /// Only the registration event given to this launch can claim its token.
+    pub fn allow(&self, token: &str, event: &'static str) {
+        lock(&self.inner).allowed.insert(token.to_owned(), event);
     }
 
     /// Forgets a token and closes its connection without a `Closed` event.
@@ -163,20 +164,25 @@ impl Server {
         let Ok(mut ws) = tungstenite::accept_with_config(duplex, Some(config)) else {
             return;
         };
-        // The first text message must register with a known token.
-        let token = loop {
+        // Check the event before publishing a peer or reading any commands.
+        let (event, token) = loop {
             match ws.read() {
-                Ok(Message::Text(text)) => match parse_registration(text.as_str()) {
-                    Some((event, token)) if lock(&self.inner).allowed.contains(&token) => {
-                        break (event, token);
-                    }
-                    _ => return,
-                },
+                Ok(Message::Text(text)) => {
+                    let Some(registration) = parse_registration(text.as_str()) else {
+                        return;
+                    };
+                    break registration;
+                }
                 Ok(Message::Close(_)) | Err(_) => return,
                 Ok(_) => {}
             }
         };
-        let (event, token) = token;
+        let expected = lock(&self.inner).allowed.get(&token).copied();
+        let Some(expected) = expected else { return };
+        if event != expected {
+            events(ServerEvent::WrongRegistration { token });
+            return;
+        }
         // Socket options belong to each handle on Windows: clear the
         // registration timeout on the handle the reader uses, or a plugin
         // that stays quiet that long is cut off.
@@ -209,6 +215,10 @@ impl Server {
         }
         {
             let mut s = lock(&self.inner);
+            // The host may have stopped this launch while the writer started.
+            if s.allowed.get(&token) != Some(&expected) {
+                return;
+            }
             let Ok(socket) = stream.try_clone() else {
                 return;
             };
@@ -225,7 +235,6 @@ impl Server {
         }
         events(ServerEvent::Registered {
             token: token.clone(),
-            event,
         });
         loop {
             match ws.read() {
@@ -301,7 +310,7 @@ mod tests {
         let (tx, rx) = channel();
         let tx = Mutex::new(tx);
         let server = Server::start(move |e| drop(lock_tx(&tx).send(e))).unwrap();
-        server.allow("tok");
+        server.allow("tok", "registerPlugin");
         let mut ws = client(server.port());
         ws.send(Message::text(r#"{"event":"registerPlugin","uuid":"tok"}"#))
             .unwrap();
@@ -309,7 +318,6 @@ mod tests {
             next(&rx),
             ServerEvent::Registered {
                 token: "tok".into(),
-                event: "registerPlugin".into()
             }
         );
         ws.send(Message::text(r#"{"event":"logMessage"}"#)).unwrap();
@@ -334,11 +342,49 @@ mod tests {
     }
 
     #[test]
+    fn only_inspector_registration_can_use_an_inspector_token() {
+        let (tx, rx) = channel();
+        let server = Server::start(move |e| drop(tx.send(e))).unwrap();
+        server.allow("pi", "registerPropertyInspector");
+        let mut wrong = client(server.port());
+        wrong
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        wrong
+            .send(Message::text(r#"{"event":"registerPlugin","uuid":"pi"}"#))
+            .unwrap();
+        let _ = wrong.send(Message::text("unregistered command"));
+        assert_eq!(
+            next(&rx),
+            ServerEvent::WrongRegistration { token: "pi".into() }
+        );
+        assert!(wrong.read().is_err());
+        assert!(!server.send("pi", "hello".into()));
+
+        let mut inspector = client(server.port());
+        inspector
+            .send(Message::text(
+                r#"{"event":"registerPropertyInspector","uuid":"pi"}"#,
+            ))
+            .unwrap();
+        inspector.send(Message::text("inspector command")).unwrap();
+        assert_eq!(next(&rx), ServerEvent::Registered { token: "pi".into() });
+        assert_eq!(
+            next(&rx),
+            ServerEvent::Message {
+                token: "pi".into(),
+                text: "inspector command".into()
+            }
+        );
+    }
+
+    #[test]
     fn quiet_peers_stay_connected_after_registering() {
         let (tx, rx) = channel();
         let tx = Mutex::new(tx);
         let server = Server::start(move |e| drop(lock_tx(&tx).send(e))).unwrap();
-        server.allow("tok");
+        server.allow("tok", "registerPlugin");
         let mut ws = client(server.port());
         ws.send(Message::text(r#"{"event":"registerPlugin","uuid":"tok"}"#))
             .unwrap();
@@ -360,7 +406,7 @@ mod tests {
         let (tx, rx) = channel();
         let tx = Mutex::new(tx);
         let server = Server::start(move |e| drop(lock_tx(&tx).send(e))).unwrap();
-        server.allow("tok6");
+        server.allow("tok6", "registerPlugin");
         let Ok(stream) = TcpStream::connect(("::1", server.port())) else {
             return; // no IPv6 on this machine
         };

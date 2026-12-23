@@ -78,6 +78,22 @@ impl Staged {
                 "another plugin uses the same id in {other}"
             )));
         }
+        let replacement = Replacement {
+            plugins_dir: plugins.to_owned(),
+            folder: self.manifest.folder_name(),
+        };
+        let (target, previous) = (replacement.target(), replacement.previous());
+        let mut installed = target.clone();
+        if exists(&previous)? {
+            // Placing this copy first puts the previous one back.
+            if exists(&target)? {
+                check_owned(&target, &replacement.folder)?;
+            }
+            installed = previous;
+        }
+        if exists(&installed)? {
+            check_copy(&installed, &replacement.folder)?;
+        }
         Ok(())
     }
 }
@@ -425,26 +441,112 @@ impl Replacement {
     }
 
     /// Puts the previous copy back and deletes the new one. Interrupted or
-    /// failed, it can be done again. Only the normal scan under the original
-    /// folder name can validate a manifest that takes its id from the folder.
+    /// failed, it can be done again.
     pub fn undo(&self) -> io::Result<()> {
         let (target, previous) = (self.target(), self.previous());
-        if !std::fs::symlink_metadata(&previous)?.is_dir() {
-            return Err(io::Error::other("the previous copy is not a folder"));
-        }
-        let has_manifest = if self.folder.ends_with(".sdPlugin") {
-            previous.join("manifest.json").is_file()
+        let replaced = exists(&target)?;
+        let candidate = if replaced {
+            check_owned(&target, &self.folder)?
         } else {
-            crate::pipe::is_plugin_dir(&previous)
+            None
         };
-        if !has_manifest {
-            return Err(io::Error::other("cannot find the previous plugin manifest"));
+        if let Err(e) = check_copy(&previous, &self.folder) {
+            // A truncated previous manifest must not bless the candidate.
+            // Recover it for repair only if the program is still in place.
+            if e.kind() != io::ErrorKind::UnexpectedEof
+                || !candidate
+                    .as_ref()
+                    .is_some_and(|m| has_program(&previous, m))
+            {
+                return Err(e);
+            }
         }
-        if exists(&target)? {
+        if replaced {
             discard(&self.plugins_dir, &target)?;
         }
         rename(&previous, &target)
     }
+}
+
+/// A matching name alone does not make an existing path ours to move or
+/// delete. A damaged manifest that names no other plugin is
+/// `UnexpectedEof` when cut short, otherwise `InvalidData`.
+fn check_copy(dir: &Path, folder: &str) -> io::Result<Manifest> {
+    let error = |kind| {
+        let why = format!("{} is not a matching plugin folder", dir.display());
+        io::Error::new(kind, why)
+    };
+    let invalid = || error(io::ErrorKind::Other);
+    let sdk = folder.ends_with(".sdPlugin");
+    let file = if sdk {
+        "manifest.json"
+    } else {
+        deckly_plugin_protocol::MANIFEST_FILE
+    };
+    let path = dir.join(file);
+    // Only a missing folder is `NotFound`, not one without a manifest.
+    if !dir.symlink_metadata()?.is_dir() || !exists(&path)? || !path.symlink_metadata()?.is_file() {
+        return Err(invalid());
+    }
+    let mut bytes = Vec::new();
+    let limit = crate::manifest::MAX_MANIFEST_BYTES;
+    File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(error(io::ErrorKind::InvalidData));
+    }
+    // SDK manifests may omit UUID. Even in .previous use the original name.
+    let parsed = if sdk {
+        Manifest::parse(&bytes, plugin_id(folder)).ok()
+    } else {
+        deckly_plugin_protocol::Manifest::parse(&bytes)
+            .ok()
+            .map(crate::pipe::describe)
+    };
+    let Some(manifest) = parsed else {
+        let json = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+        return Err(match serde_json::from_slice::<serde_json::Value>(json) {
+            Err(e) if e.is_eof() => error(io::ErrorKind::UnexpectedEof),
+            Err(_) => error(io::ErrorKind::InvalidData),
+            Ok(v) => match v.get(if sdk { "UUID" } else { "id" }) {
+                Some(id) if id == plugin_id(folder) => error(io::ErrorKind::InvalidData),
+                None if sdk && v.is_object() => error(io::ErrorKind::InvalidData),
+                _ => invalid(),
+            },
+        });
+    };
+    if manifest.folder_name() != folder {
+        return Err(invalid());
+    }
+    if sdk && manifest.offers_nothing() {
+        return Err(error(io::ErrorKind::InvalidData));
+    }
+    Ok(manifest)
+}
+
+/// Whether a copy may be deleted: a plugin with a damaged manifest still may,
+/// anything else in its place may not.
+fn check_owned(dir: &Path, folder: &str) -> io::Result<Option<Manifest>> {
+    match check_copy(dir, folder) {
+        Ok(manifest) => Ok(Some(manifest)),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::UnexpectedEof | io::ErrorKind::InvalidData
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn has_program(dir: &Path, candidate: &Manifest) -> bool {
+    let path = match &candidate.deckly {
+        Some(m) => m.program_for(&deckly_plugin_protocol::current_target()),
+        None => Some(candidate.code_path.as_str()),
+    };
+    path.and_then(|p| crate::manifest::safe_join(dir, p))
+        .is_some_and(|p| p.symlink_metadata().is_ok_and(|m| m.is_file()))
 }
 
 fn plugin_id(folder: &str) -> &str {
@@ -510,6 +612,7 @@ pub(crate) fn place(
         rename(&staged.dir, &target)?;
         return Ok(None);
     }
+    check_copy(&target, &replacement.folder)?;
     rename(&target, &previous)?;
     if let Err(e) = rename(&staged.dir, &target) {
         let _ = replacement.undo();
@@ -518,34 +621,65 @@ pub(crate) fn place(
     Ok(Some(replacement))
 }
 
-/// Deletes an installed plugin folder, and the copy kept from a replacement
-/// that did not get to its end.
-pub fn remove(plugins_dir: &Path, uuid: &str) -> Result<(), InstallError> {
+/// What uninstalling a plugin deletes: its folder, or the replacements that
+/// did not get to their end. An error when anything there is not the plugin's.
+fn removable(plugins_dir: &Path, uuid: &str) -> Result<(Vec<Replacement>, PathBuf), InstallError> {
     if !crate::manifest::valid_uuid(uuid) {
         return Err(InstallError::NotAPlugin(format!("bad plugin id {uuid}")));
     }
+    let mut kept = unfinished(plugins_dir);
+    kept.retain(|r| r.id() == uuid);
+    for r in &kept {
+        let (target, previous) = (r.target(), r.previous());
+        if exists(&target)? {
+            check_owned(&target, &r.folder)?;
+        }
+        // An empty folder holds nothing to lose.
+        let empty =
+            previous.symlink_metadata()?.is_dir() && std::fs::read_dir(&previous)?.next().is_none();
+        if !empty {
+            check_owned(&previous, &r.folder)?;
+        }
+    }
+    let stream_deck = format!("{uuid}.sdPlugin");
+    let folder = if !plugins_dir.join(&stream_deck).exists() && exists(&plugins_dir.join(uuid))? {
+        uuid
+    } else {
+        &stream_deck
+    };
+    let dir = plugins_dir.join(folder);
+    if kept.is_empty() {
+        check_owned(&dir, folder)?;
+    }
+    Ok((kept, dir))
+}
+
+/// Whether [`remove`] would refuse because of files that are not the
+/// plugin's. Files that are already gone are no reason to keep it running.
+pub(crate) fn check_remove(plugins_dir: &Path, uuid: &str) -> Result<(), InstallError> {
+    match removable(plugins_dir, uuid) {
+        Err(InstallError::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result.map(|_| ()),
+    }
+}
+
+/// Deletes an installed plugin folder, and the copy kept from a replacement
+/// that did not get to its end.
+pub fn remove(plugins_dir: &Path, uuid: &str) -> Result<(), InstallError> {
+    let (kept, dir) = removable(plugins_dir, uuid)?;
+    if kept.is_empty() {
+        return Ok(discard(plugins_dir, &dir)?);
+    }
     // Until both moves succeed, reopening must recover the previous copy,
     // never mistake the candidate for a confirmed installation.
-    let mut removed = false;
-    for r in unfinished(plugins_dir).iter().filter(|r| r.id() == uuid) {
+    for r in kept {
         let target = r.target();
         if exists(&target)? {
             discard(plugins_dir, &target)?;
         }
         r.confirm()?;
-        removed = true;
     }
-    if removed {
-        return Ok(());
-    }
-    let stream_deck = plugins_dir.join(format!("{uuid}.sdPlugin"));
-    let deckly = plugins_dir.join(uuid);
-    let dir = if !stream_deck.exists() && crate::pipe::is_plugin_dir(&deckly) {
-        deckly
-    } else {
-        stream_deck
-    };
-    Ok(discard(plugins_dir, &dir)?)
+    Ok(())
 }
 
 /// Deletes a plugin folder. It is renamed first so a half-deleted folder
@@ -820,6 +954,129 @@ mod tests {
         std::fs::create_dir_all(dir.join("src/com.other.sdPlugin")).unwrap();
         assert!(stage_folder(&dir.join("src"), &plugins).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offline_commit_preserves_non_plugin_destinations() {
+        let dir = temp("offline-collisions");
+        let plugins = dir.join("plugins");
+        let src = dir.join("src");
+        std::fs::create_dir_all(&plugins).unwrap();
+        std::fs::create_dir(&src).unwrap();
+        let manifest = br#"{"id":"com.example.c","name":"C","version":"1","protocol":1,
+            "programs":{"x86_64-unknown-linux-gnu":"c"}}"#;
+        std::fs::write(src.join("deckly-plugin.json"), manifest).unwrap();
+        let target = plugins.join("com.example.c");
+        let refused = || {
+            commit(stage_folder(&src, &plugins).unwrap(), &plugins).unwrap_err();
+            assert_eq!(names(&plugins), ["com.example.c"]);
+        };
+        std::fs::write(&target, b"notes").unwrap();
+        refused();
+        assert_eq!(std::fs::read(&target).unwrap(), b"notes");
+        std::fs::remove_file(&target).unwrap();
+
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("notes"), b"keep").unwrap();
+        refused();
+        std::fs::write(target.join("deckly-plugin.json"), b"{}").unwrap();
+        refused();
+        assert_eq!(std::fs::read(target.join("notes")).unwrap(), b"keep");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            std::fs::remove_file(target.join("deckly-plugin.json")).unwrap();
+            symlink(
+                src.join("deckly-plugin.json"),
+                target.join("deckly-plugin.json"),
+            )
+            .unwrap();
+            refused();
+            assert!(target.join("deckly-plugin.json").is_symlink());
+            std::fs::remove_dir_all(&target).unwrap();
+            let linked = dir.join("linked");
+            std::fs::create_dir(&linked).unwrap();
+            std::fs::write(linked.join("deckly-plugin.json"), manifest).unwrap();
+            symlink(&linked, &target).unwrap();
+            refused();
+            assert_eq!(std::fs::read_link(&target).unwrap(), linked);
+            std::fs::remove_dir_all(&linked).unwrap();
+            refused();
+            assert!(target.is_symlink());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn uninstall_preserves_unrelated_contents() {
+        let (dir, plugins) = replaced("remove-unrelated");
+        let target = plugins.join("com.example.p.sdPlugin");
+        let previous = plugins.join(".com.example.p.sdPlugin.previous");
+        let refused = || {
+            let before = names(&plugins).len();
+            remove(&plugins, "com.example.p").unwrap_err();
+            assert_eq!(names(&plugins).len(), before);
+        };
+        // Not a plugin where the previous copy belongs: nothing is deleted.
+        let kept = dir.join("kept");
+        std::fs::rename(&previous, &kept).unwrap();
+        std::fs::write(&previous, b"keep").unwrap();
+        refused();
+        assert_eq!(std::fs::read(&previous).unwrap(), b"keep");
+        assert!(target.join("bin/p.js").is_file());
+        std::fs::remove_file(&previous).unwrap();
+        std::fs::create_dir(&previous).unwrap();
+        std::fs::write(previous.join("notes"), b"keep").unwrap();
+        refused();
+        assert_eq!(std::fs::read(previous.join("notes")).unwrap(), b"keep");
+        std::fs::remove_dir_all(&previous).unwrap();
+
+        // Nor where the plugin itself belongs, with and without a previous copy.
+        std::fs::remove_dir_all(&target).unwrap();
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("notes"), b"keep").unwrap();
+        refused();
+        std::fs::rename(&kept, &previous).unwrap();
+        refused();
+        assert!(previous.join("bin/p.js").is_file());
+        std::fs::write(
+            target.join("manifest.json"),
+            br#"{"UUID":"com.example.other","Name":"Other","CodePath":"other"}"#,
+        )
+        .unwrap();
+        refused();
+        assert_eq!(std::fs::read(target.join("notes")).unwrap(), b"keep");
+        #[cfg(unix)]
+        {
+            std::fs::remove_dir_all(&target).unwrap();
+            std::fs::remove_dir_all(&previous).unwrap();
+            let linked = dir.join("linked");
+            std::fs::create_dir(&linked).unwrap();
+            std::fs::write(linked.join("manifest.json"), MANIFEST).unwrap();
+            std::os::unix::fs::symlink(&linked, &target).unwrap();
+            refused();
+            assert_eq!(std::fs::read_link(&target).unwrap(), linked);
+            assert!(linked.join("manifest.json").is_file());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_copy_can_be_undone_and_uninstalled() {
+        let (dir, plugins) = replaced("damaged");
+        let target = plugins.join("com.example.p.sdPlugin");
+        // The previous copy proves that the damaged one is its replacement.
+        std::fs::write(target.join("manifest.json"), b"{").unwrap();
+        unfinished(&plugins)[0].undo().unwrap();
+        assert_eq!(std::fs::read(target.join("bin/p.js")).unwrap(), b"// v1");
+
+        for damaged in [&b""[..], b"{", b"ELGATO", br#"{"UUID":"com.example.p"}"#] {
+            std::fs::create_dir_all(&target).unwrap();
+            std::fs::write(target.join("manifest.json"), damaged).unwrap();
+            remove(&plugins, "com.example.p").unwrap();
+            assert_eq!(names(&plugins), [""; 0]);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
