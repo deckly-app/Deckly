@@ -6,6 +6,18 @@
 //! Archives are untrusted: entry names must stay inside the target folder and
 //! sizes and counts are bounded. Files are unpacked into a staging folder
 //! next to the plugins and only moved into place once the manifest reads.
+//!
+//! Replacing an installed plugin is safe to interrupt at any point, because
+//! each step is one rename and the folders alone say how far it got:
+//!
+//! 1. the new copy is complete and on disk in `.staging-*`;
+//! 2. the installed folder is renamed to `.<folder>.previous`;
+//! 3. the new copy is renamed to `<folder>`;
+//! 4. once the new copy has started, `.<folder>.previous` is renamed to
+//!    `.trash-*` and deleted ([`Replacement::confirm`]).
+//!
+//! So a `.<folder>.previous` found at a start means that a replacement did
+//! not get to its end, and [`Replacement::undo`] puts that copy back.
 
 use crate::manifest::{Manifest, ManifestError};
 use std::fmt;
@@ -53,6 +65,23 @@ pub struct Staged {
     _root: TempDir,
 }
 
+impl Staged {
+    pub(crate) fn check_destination(&self, plugins: &Path) -> Result<(), InstallError> {
+        let id = &self.manifest.uuid;
+        let other = if self.manifest.deckly.is_some() {
+            format!("{id}.sdPlugin")
+        } else {
+            id.clone()
+        };
+        if exists(&plugins.join(&other))? || exists(&plugins.join(format!(".{other}.previous")))? {
+            return Err(InstallError::NotAPlugin(format!(
+                "another plugin uses the same id in {other}"
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// A staging folder, removed with whatever is left in it when dropped.
 #[derive(Debug)]
 struct TempDir(PathBuf);
@@ -69,23 +98,41 @@ fn staging_root(plugins_dir: &Path) -> io::Result<TempDir> {
     Ok(TempDir(root))
 }
 
-fn staged(root: TempDir, dir: PathBuf) -> Result<Staged, InstallError> {
-    let manifest = if crate::pipe::is_plugin_dir(&dir) {
-        crate::pipe::load(&dir).map_err(InstallError::NotAPlugin)?
+fn load(dir: &Path) -> Result<Manifest, InstallError> {
+    if crate::pipe::is_plugin_dir(dir) {
+        crate::pipe::load(dir).map_err(InstallError::NotAPlugin)
     } else {
-        Manifest::load(&dir).map_err(InstallError::Manifest)?
-    };
+        Manifest::load(dir).map_err(InstallError::Manifest)
+    }
+}
+
+fn staged(root: TempDir, dir: PathBuf) -> Result<Staged, InstallError> {
+    let manifest = load(&dir)?;
     if manifest.deckly.is_none() && manifest.offers_nothing() {
         return Err(InstallError::NotAPlugin(
             "it has no actions and no code Deckly can use".into(),
         ));
     }
     let expected = manifest.folder_name();
+    if manifest.deckly.is_some() && expected.to_ascii_lowercase().ends_with(".sdplugin") {
+        return Err(InstallError::NotAPlugin(
+            "the .sdPlugin suffix is reserved for Stream Deck plugin folders".into(),
+        ));
+    }
     if dir.file_name().and_then(|n| n.to_str()) != Some(expected.as_str()) {
         return Err(InstallError::NotAPlugin(format!(
             "the plugin folder should be named {expected}"
         )));
     }
+    // Archives and backups made on Windows carry no executable bit.
+    #[cfg(unix)]
+    if let Ok(crate::manifest::Entry::Native(program)) = manifest.entry(&dir) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o755))?;
+    }
+    // A full disk may show only here. After this, nothing about the new
+    // copy can fail but the renames.
+    sync_tree(&dir)?;
     Ok(Staged {
         manifest,
         dir,
@@ -306,29 +353,182 @@ fn copy_dir(
     Ok(())
 }
 
-/// Moves a staged plugin into `plugins_dir`, replacing an installed copy.
-/// The running plugin must be stopped first. Returns the plugin id.
-pub fn commit(staged: Staged, plugins_dir: &Path) -> Result<String, InstallError> {
-    let uuid = staged.manifest.uuid.clone();
-    let target = plugins_dir.join(staged.manifest.folder_name());
-    if target.exists() {
-        remove(plugins_dir, &uuid)?;
+/// Flush staged files before stopping the running copy. This can surface
+/// delayed write errors; directory durability still depends on the OS.
+fn sync_tree(dir: &Path) -> io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            sync_tree(&entry.path())?;
+        } else if kind.is_file() {
+            // Windows flushes only files opened for writing.
+            let file = File::options()
+                .read(true)
+                .write(cfg!(windows))
+                .open(entry.path());
+            match file {
+                Ok(file) => file.sync_all()?,
+                // A read-only file on Windows, an unreadable one elsewhere:
+                // left to the system to write out.
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {}
+                Err(e) => return Err(e),
+            }
+        }
     }
-    // Archives and backups made on Windows carry no executable bit.
-    #[cfg(unix)]
-    if let Ok(crate::manifest::Entry::Native(program)) = staged.manifest.entry(&staged.dir) {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o755))?;
-    }
-    retry(|| std::fs::rename(&staged.dir, &target))?;
-    Ok(uuid)
+    sync_dir(dir);
+    Ok(())
 }
 
-/// Deletes an installed plugin folder. It is renamed first so a half-deleted
-/// folder never looks like an installed plugin.
+/// Writes the names in a folder through to the disk, where the system can:
+/// Windows has no such call for folders.
+fn sync_dir(dir: &Path) {
+    #[cfg(unix)]
+    if let Ok(dir) = File::open(dir) {
+        let _ = dir.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+}
+
+/// An installed plugin being replaced: its previous copy waits next to it
+/// until the new one is known to start.
+#[derive(Clone, Debug)]
+pub(crate) struct Replacement {
+    plugins_dir: PathBuf,
+    /// `<id>.sdPlugin` or `<id>`.
+    folder: String,
+}
+
+impl Replacement {
+    /// The plugin id.
+    pub fn id(&self) -> &str {
+        plugin_id(&self.folder)
+    }
+
+    /// The plugin's own folder.
+    pub fn target(&self) -> PathBuf {
+        self.plugins_dir.join(&self.folder)
+    }
+
+    fn previous(&self) -> PathBuf {
+        self.plugins_dir.join(format!(".{}.previous", self.folder))
+    }
+
+    /// Keeps the new copy and deletes the previous one.
+    pub fn confirm(&self) -> io::Result<()> {
+        let previous = self.previous();
+        if exists(&previous)? {
+            discard(&self.plugins_dir, &previous)?;
+        }
+        Ok(())
+    }
+
+    /// Puts the previous copy back and deletes the new one. Interrupted or
+    /// failed, it can be done again. Only the normal scan under the original
+    /// folder name can validate a manifest that takes its id from the folder.
+    pub fn undo(&self) -> io::Result<()> {
+        let (target, previous) = (self.target(), self.previous());
+        if !std::fs::symlink_metadata(&previous)?.is_dir() {
+            return Err(io::Error::other("the previous copy is not a folder"));
+        }
+        let has_manifest = if self.folder.ends_with(".sdPlugin") {
+            previous.join("manifest.json").is_file()
+        } else {
+            crate::pipe::is_plugin_dir(&previous)
+        };
+        if !has_manifest {
+            return Err(io::Error::other("cannot find the previous plugin manifest"));
+        }
+        if exists(&target)? {
+            discard(&self.plugins_dir, &target)?;
+        }
+        rename(&previous, &target)
+    }
+}
+
+fn plugin_id(folder: &str) -> &str {
+    folder.strip_suffix(".sdPlugin").unwrap_or(folder)
+}
+
+/// Whether there is something at `path`, a broken link included.
+fn exists(path: &Path) -> io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// The replacements that did not get to their end.
+pub(crate) fn unfinished(plugins_dir: &Path) -> Vec<Replacement> {
+    let Ok(entries) = std::fs::read_dir(plugins_dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let folder = name.strip_prefix('.')?.strip_suffix(".previous")?;
+            crate::manifest::valid_uuid(plugin_id(folder)).then(|| Replacement {
+                plugins_dir: plugins_dir.to_owned(),
+                folder: folder.to_owned(),
+            })
+        })
+        .collect()
+}
+
+/// Installs a staged copy offline, without checking startup. Use
+/// [`crate::Host::install`] instead when the plugin host is running.
+pub fn commit(staged: Staged, plugins: &Path) -> Result<String, InstallError> {
+    staged.check_destination(plugins)?;
+    let id = staged.manifest.uuid.clone();
+    if let Some(replacement) = place(staged, plugins)? {
+        replacement.confirm()?;
+    }
+    Ok(id)
+}
+
+/// Moves a staged plugin into `plugins_dir`. The running plugin must be
+/// stopped first. When it replaces an installed copy, that copy is kept
+/// until the returned [`Replacement`] is confirmed or undone; on an error
+/// the installed copy is still in place, or [`unfinished`] lists it.
+pub(crate) fn place(
+    staged: Staged,
+    plugins_dir: &Path,
+) -> Result<Option<Replacement>, InstallError> {
+    let replacement = Replacement {
+        plugins_dir: plugins_dir.to_owned(),
+        folder: staged.manifest.folder_name(),
+    };
+    let (target, previous) = (replacement.target(), replacement.previous());
+    // The copy to go back to is the last one that started.
+    if exists(&previous)? {
+        replacement.undo()?;
+    }
+    if !exists(&target)? {
+        rename(&staged.dir, &target)?;
+        return Ok(None);
+    }
+    rename(&target, &previous)?;
+    if let Err(e) = rename(&staged.dir, &target) {
+        let _ = replacement.undo();
+        return Err(e.into());
+    }
+    Ok(Some(replacement))
+}
+
+/// Deletes an installed plugin folder, and the copy kept from a replacement
+/// that did not get to its end.
 pub fn remove(plugins_dir: &Path, uuid: &str) -> Result<(), InstallError> {
     if !crate::manifest::valid_uuid(uuid) {
         return Err(InstallError::NotAPlugin(format!("bad plugin id {uuid}")));
+    }
+    // First, or an interruption would bring it back.
+    let mut kept = false;
+    for r in unfinished(plugins_dir).iter().filter(|r| r.id() == uuid) {
+        r.confirm()?;
+        kept = true;
     }
     let stream_deck = plugins_dir.join(format!("{uuid}.sdPlugin"));
     let deckly = plugins_dir.join(uuid);
@@ -337,9 +537,19 @@ pub fn remove(plugins_dir: &Path, uuid: &str) -> Result<(), InstallError> {
     } else {
         stream_deck
     };
+    if kept && !exists(&dir)? {
+        return Ok(());
+    }
+    Ok(discard(plugins_dir, &dir)?)
+}
+
+/// Deletes a plugin folder. It is renamed first so a half-deleted folder
+/// never looks like an installed plugin; what cannot be deleted after that
+/// goes at the next start.
+fn discard(plugins_dir: &Path, dir: &Path) -> io::Result<()> {
     let trash = plugins_dir.join(format!(".trash-{}", uuid::Uuid::new_v4().simple()));
-    retry(|| std::fs::rename(&dir, &trash))?;
-    std::fs::remove_dir_all(&trash)?;
+    rename(dir, &trash)?;
+    let _ = std::fs::remove_dir_all(&trash);
     Ok(())
 }
 
@@ -351,18 +561,30 @@ pub fn clean(plugins_dir: &Path) {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name.starts_with(".staging-") || name.starts_with(".trash-") {
+        if !name.ends_with(".previous")
+            && (name.starts_with(".staging-") || name.starts_with(".trash-"))
+        {
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
 }
 
+/// Renames within the plugins folder, flushing its directory where possible.
+fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    retry(|| std::fs::rename(from, to))?;
+    if let Some(dir) = to.parent() {
+        sync_dir(dir);
+    }
+    Ok(())
+}
+
 /// A just-stopped plugin can keep its files locked for a moment on Windows.
+/// Elsewhere a second try would only hold up the other plugins.
 fn retry(mut op: impl FnMut() -> io::Result<()>) -> io::Result<()> {
     let mut last = Ok(());
     for _ in 0..20 {
         last = op();
-        if last.is_ok() {
+        if last.is_ok() || !cfg!(windows) {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
@@ -432,6 +654,71 @@ mod tests {
         assert_eq!(leftovers, ["com.example.p.sdPlugin"]);
         remove(&plugins, "com.example.p").unwrap();
         assert!(!installed.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Installs version 1, then puts version 2 in its place unconfirmed.
+    fn replaced(name: &str) -> (PathBuf, PathBuf) {
+        let dir = temp(name);
+        let plugins = dir.join("plugins");
+        let src = dir.join("com.example.p.sdPlugin");
+        std::fs::create_dir_all(src.join("bin")).unwrap();
+        std::fs::create_dir_all(&plugins).unwrap();
+        std::fs::write(src.join("manifest.json"), MANIFEST).unwrap();
+        std::fs::write(src.join("bin/p.js"), b"// v1").unwrap();
+        commit(stage_folder(&src, &plugins).unwrap(), &plugins).unwrap();
+        std::fs::write(src.join("bin/p.js"), b"// v2").unwrap();
+        let staged = stage_folder(&src, &plugins).unwrap();
+        assert!(place(staged, &plugins).unwrap().is_some());
+        (dir, plugins)
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let entries = std::fs::read_dir(dir).unwrap();
+        entries
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn an_unfinished_replacement_is_found_and_undone() {
+        let (dir, plugins) = replaced("undo");
+        let program = plugins.join("com.example.p.sdPlugin/bin/p.js");
+        assert_eq!(std::fs::read(&program).unwrap(), b"// v2");
+        // Not a replacement: no plugin has such an id.
+        std::fs::create_dir(plugins.join("...previous")).unwrap();
+        let found = unfinished(&plugins);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id(), "com.example.p");
+        found[0].undo().unwrap();
+        assert_eq!(std::fs::read(&program).unwrap(), b"// v1");
+        assert!(unfinished(&plugins).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_manifest_error_does_not_confirm_a_replacement() {
+        let (dir, plugins) = replaced("undo-broken");
+        let previous = plugins.join(".com.example.p.sdPlugin.previous");
+        std::fs::write(previous.join("manifest.json"), b"{").unwrap();
+        unfinished(&plugins)[0].undo().unwrap();
+        assert_eq!(names(&plugins), ["com.example.p.sdPlugin"]);
+        let program = plugins.join("com.example.p.sdPlugin/bin/p.js");
+        assert_eq!(std::fs::read(program).unwrap(), b"// v1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn removing_a_plugin_removes_the_copy_it_replaced() {
+        let (dir, plugins) = replaced("remove-kept");
+        remove(&plugins, "com.example.p").unwrap();
+        assert_eq!(names(&plugins), [""; 0]);
+        // Stopped between the two moves, there is only the kept copy.
+        let kept = plugins.join(".com.example.p.sdPlugin.previous");
+        std::fs::create_dir(kept).unwrap();
+        remove(&plugins, "com.example.p").unwrap();
+        assert_eq!(names(&plugins), [""; 0]);
+        assert!(remove(&plugins, "com.example.p").is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1094,15 +1094,23 @@ fn keep_global_secrets(state: &Shared, plugin: &str, settings: &mut Value) -> Re
 }
 
 /// Saves a plugin's global settings, as its plugin-wide form edits them.
+/// Written next to the old ones and swapped in, so a write that fails or is
+/// interrupted leaves those whole.
 pub fn store_global(plugin: &str, settings: &Value) -> Result<(), String> {
     let path = global_settings_file(plugin).ok_or("no configuration folder")?;
     let text = settings.to_string();
     if text.len() > MAX_GLOBAL_SETTINGS_BYTES {
         return Err("the settings are too large".into());
     }
-    path.parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|()| std::fs::write(&path, text))
+    let dir = path.parent().ok_or("no configuration folder")?;
+    std::fs::create_dir_all(dir)
+        .and_then(|()| tempfile::NamedTempFile::new_in(dir))
+        .and_then(|mut file| {
+            std::io::Write::write_all(&mut file, text.as_bytes())?;
+            file.as_file().sync_all()?;
+            file.persist(&path).map_err(|e| e.error)
+        })
+        .map(drop)
         .map_err(|e| e.to_string())
 }
 
@@ -1274,6 +1282,38 @@ fn percent_decode(text: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regression: the settings file was cut short first and written after,
+    /// so a full disk emptied it.
+    #[cfg(unix)]
+    #[test]
+    fn global_settings_survive_a_write_that_fails_halfway() {
+        // A file size limit fails the write as a full disk does; it is set
+        // for a process of its own.
+        let done = std::process::Command::new("sh")
+            .args(["-c", "trap '' XFSZ; ulimit -f 8; exec \"$@\"", "sh"])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", "plugins::tests::on_a_small_file_limit"])
+            .args(["--ignored", "--nocapture"])
+            .env("DECKLY_SMALL_FILE_LIMIT", "1")
+            .status()
+            .unwrap();
+        assert!(done.success());
+    }
+
+    #[test]
+    #[ignore = "run by another test, with a file size limit"]
+    fn on_a_small_file_limit() {
+        if std::env::var_os("DECKLY_SMALL_FILE_LIMIT").is_none() {
+            return;
+        }
+        let plugin = "com.example.halfway";
+        let old = json!({"city": "Vilnius"});
+        store_global(plugin, &old).unwrap();
+        let large = json!({"city": "x".repeat(64 * 1024)});
+        store_global(plugin, &large).unwrap_err();
+        assert_eq!(load_global(plugin), old);
+    }
 
     #[test]
     fn contexts_round_trip() {

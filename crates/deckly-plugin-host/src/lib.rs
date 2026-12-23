@@ -230,7 +230,10 @@ impl Host {
             shared,
             events,
             slots: HashMap::new(),
+            replacing: HashMap::new(),
+            stuck: Vec::new(),
             inspector_child: None,
+            inspector_waiting: None,
         };
         std::thread::Builder::new()
             .name("deckly-plugins".into())
@@ -471,8 +474,11 @@ impl Host {
             .unwrap_or_else(|_| Err("the plugin host stopped".into()))
     }
 
-    /// Installs a `.streamDeckPlugin` archive or a `.sdPlugin` folder,
-    /// replacing an installed copy. Blocks until done; returns the plugin id.
+    /// Installs a `.streamDeckPlugin` archive or a `.sdPlugin` folder.
+    /// Blocks until done; returns the plugin id. When it replaces an
+    /// installed copy, it is done once the new copy has started, which may
+    /// first need a Node.js download; one that does not start is an error,
+    /// and the previous copy runs again.
     pub fn install(&self, path: &Path) -> Result<String, String> {
         let staged = if path.is_dir() {
             install::stage_folder(path, &self.plugins_dir)
@@ -516,13 +522,29 @@ struct Slot {
     retry_at: Option<Instant>,
 }
 
+/// A plugin whose new copy is in place but has not started yet. Until then
+/// nothing of it reaches the app, so its settings are still the ones the
+/// previous copy left.
+struct Replacing {
+    replacement: install::Replacement,
+    reply: Sender<Result<String, String>>,
+}
+
 struct Supervisor {
     config: Config,
     server: Server,
     shared: Arc<Mutex<Shared>>,
     events: Sender<HostEvent>,
     slots: HashMap<String, Slot>,
+    /// By plugin id.
+    replacing: HashMap<String, Replacing>,
+    /// Interrupted replacements that cannot be undone, and why. Their
+    /// plugins stay stopped.
+    stuck: Vec<(install::Replacement, String)>,
     inspector_child: Option<Child>,
+    /// A property inspector to open once its plugin is no longer being
+    /// replaced: the new copy's page could change settings.
+    inspector_waiting: Option<(String, Instance)>,
     /// Where the editor wants the property inspector drawn.
     inspector_place: Option<[i32; 4]>,
     /// Plugins waiting for a Node.js major being installed.
@@ -557,16 +579,11 @@ impl Supervisor {
                 Some(Ctl::Unlink(id, reply)) => {
                     let _ = reply.send(self.unlink(&id));
                 }
-                Some(Ctl::Install(staged, reply)) => {
-                    let id = staged.manifest.uuid.clone();
-                    self.stop(&id);
-                    let result = install::commit(*staged, &self.config.plugins_dir)
-                        .map_err(|e| e.to_string());
-                    self.slots.remove(&id);
-                    self.rescan();
-                    let _ = reply.send(result);
-                }
+                Some(Ctl::Install(staged, reply)) => self.install(*staged, reply),
                 Some(Ctl::Remove(id, reply)) => {
+                    if let Some(r) = self.replacing.remove(&id) {
+                        let _ = r.reply.send(Err("it was uninstalled".into()));
+                    }
                     self.stop(&id);
                     self.slots.remove(&id);
                     let result =
@@ -596,6 +613,151 @@ impl Supervisor {
                     }
                     let _ = reply.send(());
                     break;
+                }
+            }
+            self.settle();
+        }
+    }
+
+    fn is_linked(&self, id: &str) -> bool {
+        lock(&self.shared)
+            .plugins
+            .iter()
+            .any(|p| p.id == id && p.source.is_some())
+    }
+
+    fn install(&mut self, staged: install::Staged, reply: Sender<Result<String, String>>) {
+        let id = staged.manifest.uuid.clone();
+        // Both protocols share one process slot and one settings namespace.
+        if let Err(e) = staged.check_destination(&self.config.plugins_dir) {
+            drop(staged);
+            let _ = reply.send(Err(e.to_string()));
+            return;
+        }
+        if let Some(earlier) = self.replacing.remove(&id) {
+            let _ = earlier
+                .reply
+                .send(Err("another copy was installed before it started".into()));
+        }
+        // A development plugin runs from its own copy and goes on.
+        if !self.is_linked(&id) {
+            self.stop(&id);
+            self.slots.remove(&id);
+        }
+        match install::place(staged, &self.config.plugins_dir) {
+            Ok(Some(replacement)) => {
+                self.replacing.insert(id, Replacing { replacement, reply });
+                self.rescan();
+            }
+            Ok(None) => {
+                self.rescan();
+                let _ = reply.send(Ok(id));
+            }
+            Err(e) => {
+                self.rescan();
+                let _ = reply.send(Err(e.to_string()));
+            }
+        }
+    }
+
+    /// Keeps the new copy of a plugin being replaced.
+    fn confirm(&mut self, id: &str) -> Result<(), String> {
+        if let Some(r) = self.replacing.get(id) {
+            r.replacement
+                .confirm()
+                .map_err(|e| format!("cannot finish replacing it: {e}"))?;
+        }
+        Ok(())
+    }
+
+    fn installed(&mut self, id: &str) {
+        if let Some(r) = self.replacing.remove(id) {
+            let _ = r.reply.send(Ok(id.to_owned()));
+        }
+    }
+
+    /// A plugin said it is ready; false when it may not go on. The previous
+    /// copy is given up before the app hears of the new one: from then on
+    /// settings may no longer suit the previous copy.
+    fn confirm_started(&mut self, id: &str) -> bool {
+        let Err(e) = self.confirm(id) else {
+            return true;
+        };
+        self.stop(id);
+        self.set_status(id, Status::Failed(e));
+        false
+    }
+
+    /// Ends the replacements whose new copy will not say it is ready.
+    fn settle(&mut self) {
+        let ids: Vec<String> = self.replacing.keys().cloned().collect();
+        for id in ids {
+            let why = if self.is_linked(&id) {
+                // The link runs instead, so there is no start to wait for.
+                self.confirm(&id).map(|()| self.installed(&id)).err()
+            } else {
+                let s = lock(&self.shared);
+                match s.plugins.iter().find(|p| p.id == id).map(|p| &p.status) {
+                    Some(Status::Failed(why)) => Some(why.clone()),
+                    Some(_) => None,
+                    None => Some("its files are gone".to_owned()),
+                }
+            };
+            if let Some(why) = why {
+                self.go_back(&id, &why);
+            }
+        }
+        if let Some((_, instance)) = self
+            .inspector_waiting
+            .take_if(|(id, _)| !self.replacing.contains_key(id))
+        {
+            self.open_inspector(instance);
+        }
+    }
+
+    /// Puts the previous copy of a plugin being replaced back and starts it.
+    fn go_back(&mut self, id: &str, why: &str) {
+        let Some(r) = self.replacing.remove(id) else {
+            return;
+        };
+        if !self.is_linked(id) {
+            self.stop(id);
+            self.slots.remove(id);
+        }
+        let result = match r.replacement.undo() {
+            Ok(()) => Err(format!(
+                "the new copy did not start ({why}), so the previous one was put back"
+            )),
+            Err(e) => Err(format!(
+                "the new copy did not start ({why}), and the previous one cannot be put back: {e}"
+            )),
+        };
+        self.rescan();
+        if let Err(text) = &result {
+            self.note(id, text);
+        }
+        let _ = r.reply.send(result);
+    }
+
+    /// Undoes the replacements an earlier run of Deckly, or a full or
+    /// write-protected disk, left unfinished.
+    fn recover(&mut self) {
+        self.stuck.clear();
+        for r in install::unfinished(&self.config.plugins_dir) {
+            if self.replacing.contains_key(r.id()) {
+                continue;
+            }
+            match r.undo() {
+                Ok(()) => eprintln!(
+                    "deckly: replacing plugin {} was interrupted; restored its previous copy",
+                    r.id()
+                ),
+                Err(e) => {
+                    let why = format!(
+                        "replacing it was interrupted, and the previous copy cannot be put \
+                         back: {e}; restart it to try again"
+                    );
+                    self.stuck.push((r, why));
                 }
             }
         }
@@ -637,15 +799,16 @@ impl Supervisor {
             .collect();
         for id in silent {
             let piped = self.slots.get(&id).is_some_and(|s| s.pipe.is_some());
-            self.note(
-                &id,
-                if piped {
-                    "did not answer Deckly's hello in time"
-                } else {
-                    "did not connect in time"
-                },
-            );
+            let why = if piped {
+                "did not answer Deckly's hello in time"
+            } else {
+                "did not connect in time"
+            };
+            self.note(&id, why);
             self.crashed(&id);
+            if self.replacing.contains_key(&id) {
+                self.set_status(&id, Status::Failed(why.into()));
+            }
         }
     }
 
@@ -672,6 +835,7 @@ impl Supervisor {
 
     /// Reads the plugins folder; starts new plugins, stops removed ones.
     fn rescan(&mut self) {
+        self.recover();
         let mut found = Vec::new();
         if let Ok(entries) = std::fs::read_dir(&self.config.plugins_dir) {
             for entry in entries.flatten() {
@@ -705,6 +869,17 @@ impl Supervisor {
                     source: None,
                 });
             }
+        }
+        for (replacement, why) in &self.stuck {
+            let dir = replacement.target();
+            found.retain(|p| p.dir != dir);
+            found.push(Plugin {
+                id: replacement.id().to_owned(),
+                dir,
+                manifest: None,
+                status: Status::Failed(why.clone()),
+                source: None,
+            });
         }
         if let Some(dev) = self.config.dev.clone() {
             let links = read_links(&dev.links);
@@ -814,6 +989,11 @@ impl Supervisor {
     /// Stops a plugin and starts it again; a development plugin from a
     /// fresh copy of its folder.
     fn restart(&mut self, id: &str) {
+        if !self.is_linked(id) && self.stuck.iter().any(|(r, _)| r.id() == id) {
+            // Tries to put its files right, and starts it if that works.
+            self.rescan();
+            return;
+        }
         self.stop(id);
         if let Some(slot) = self.slots.get_mut(id) {
             slot.crashes.clear();
@@ -1126,6 +1306,9 @@ impl Supervisor {
                         self.crashed(id);
                         return;
                     }
+                    if !self.confirm_started(id) {
+                        return;
+                    }
                     let Some(slot) = self.slots.get_mut(id) else {
                         return;
                     };
@@ -1137,6 +1320,7 @@ impl Supervisor {
                     }
                     self.set_status(id, Status::Running);
                     self.emit(HostEvent::Started(id.to_owned()));
+                    self.installed(id);
                     return;
                 }
                 match pipe::command(received) {
@@ -1301,6 +1485,17 @@ impl Supervisor {
             .get_mut(id)
             .and_then(|s| s.child.as_mut())
             .and_then(|c| c.try_wait().ok().flatten());
+        let reason = match exit.and_then(|s| s.code()) {
+            Some(code) => format!("stopped with exit code {code}"),
+            None => "stopped".to_owned(),
+        };
+        if self.replacing.contains_key(id) {
+            // The previous copy comes back instead of another try, once
+            // this one no longer holds its files.
+            self.stop(id);
+            self.set_status(id, Status::Failed(reason));
+            return;
+        }
         // A Deckly plugin is left to exit on its own in the background, so a
         // plugin that ignores its closed input cannot hold up the host.
         let piped = self.slots.get(id).is_some_and(|s| s.pipe.is_some());
@@ -1325,10 +1520,6 @@ impl Supervisor {
         slot.crashes
             .retain(|t| now.duration_since(*t) < CRASH_WINDOW);
         slot.crashes.push(now);
-        let reason = match exit.and_then(|s| s.code()) {
-            Some(code) => format!("stopped with exit code {code}"),
-            None => "stopped".to_owned(),
-        };
         let count = slot.crashes.len();
         if count >= MAX_CRASHES {
             self.note(id, &format!("{reason}; giving up after {count} crashes"));
@@ -1372,11 +1563,15 @@ impl Supervisor {
                 let Some(id) = self.plugin_by_token(&token) else {
                     return;
                 };
+                if !self.confirm_started(&id) {
+                    return;
+                }
                 if let Some(slot) = self.slots.get_mut(&id) {
                     slot.registered = true;
                 }
                 lock(&self.shared).live.insert(id.clone(), token);
                 self.set_status(&id, Status::Running);
+                self.installed(&id);
                 self.emit(HostEvent::Started(id));
             }
             ServerEvent::Message { token, text } => {
@@ -1466,6 +1661,10 @@ impl Supervisor {
         let Some((id, dir, manifest, action)) = found else {
             return;
         };
+        if self.replacing.contains_key(&id) {
+            self.inspector_waiting = Some((id, instance));
+            return;
+        }
         let path = if action.property_inspector.is_empty() {
             &manifest.property_inspector
         } else {
@@ -1529,6 +1728,7 @@ impl Supervisor {
     }
 
     fn close_inspector(&mut self) {
+        self.inspector_waiting = None;
         let open = lock(&self.shared).inspector.take();
         if let Some(child) = self.inspector_child.take() {
             end_child(child, false);

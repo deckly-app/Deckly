@@ -14,6 +14,7 @@ Inside it:
 | --- | --- |
 | `plugins/<plugin id>/` | An installed Deckly plugin. |
 | `plugins/<plugin id>.sdPlugin/` | An installed Stream Deck plugin. |
+| `plugins/.<folder>.previous/` | The copy being replaced, until the new one has started. Deckly puts it back when that does not happen; leave it alone. |
 | `logs/plugins/<plugin id>.log` | A plugin's log: its standard error and Deckly's notes about it. |
 | `dev-plugins.json` | Plugin folders linked by [`deckly-cli link`](cli.md), run as development plugins. |
 | `dev-run/<plugin id>/` | The copy a development plugin runs from, made afresh at each restart. |
