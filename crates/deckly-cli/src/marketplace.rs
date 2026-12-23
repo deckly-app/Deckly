@@ -81,6 +81,7 @@ pub fn init(project: &crate::project::Project) -> Result<(), String> {
     // Check every existing entry before making even a missing directory.
     if exists(&dir)? {
         directory(&dir)?;
+        warn_staged_drafts(&dir).map_err(|e| format!("cannot inspect marketplace/: {e}"))?;
     }
     let keep = exists(&path)?;
     if keep {
@@ -255,8 +256,36 @@ fn read_file(path: &Path, max: u64) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+const STAGE_PREFIX: &str = ".deckly-listing-";
+const STAGE_SUFFIX: &str = ".tmp";
+const STAGE_CHARS: usize = 12;
+
+fn warn_staged_drafts(dir: &Path) -> std::io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if let Some(id) = name
+            .strip_prefix(STAGE_PREFIX)
+            .and_then(|s| s.strip_suffix(STAGE_SUFFIX))
+            && id.len() == STAGE_CHARS
+            && id.bytes().all(|b| b.is_ascii_alphanumeric())
+            && entry.file_type().is_ok_and(|t| t.is_file())
+        {
+            eprintln!(
+                "warning: temporary draft marketplace/{name} can be deleted when no marketplace init is running"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn install_draft(dir: &Path, path: &Path) -> std::io::Result<()> {
-    let mut staged = tempfile::NamedTempFile::new_in(dir)?;
+    let mut staged = tempfile::Builder::new()
+        .prefix(STAGE_PREFIX)
+        .suffix(STAGE_SUFFIX)
+        .rand_bytes(STAGE_CHARS)
+        .tempfile_in(dir)?;
     staged.write_all(DRAFT.as_bytes())?;
     staged.as_file().sync_all()?;
     staged.persist_noclobber(path)?;
@@ -588,6 +617,7 @@ fn check_stream(bytes: &[u8], expected: u64) -> Option<()> {
     use flate2::{Decompress, FlushDecompress, Status};
     let mut chunks = bytes.get(8..)?;
     let mut data = Vec::new();
+    let mut last_idat = 0;
     loop {
         let (len, rest) = chunks.split_first_chunk::<4>()?;
         let (kind, rest) = rest.split_first_chunk::<4>()?;
@@ -600,6 +630,7 @@ fn check_stream(bytes: &[u8], expected: u64) -> Option<()> {
             break;
         }
         if kind == b"IDAT" {
+            last_idat = data.len() as u64;
             data.extend_from_slice(body);
         }
     }
@@ -612,7 +643,8 @@ fn check_stream(bytes: &[u8], expected: u64) -> Option<()> {
             .decompress(remaining, &mut scratch, FlushDecompress::None)
             .ok()?;
         if status == Status::StreamEnd {
-            return (stream.total_in() == data.len() as u64 && stream.total_out() == expected)
+            // PNG 3 §11.2.3 permits unused bytes at the end of the final IDAT.
+            return (stream.total_in() >= last_idat && stream.total_out() == expected)
                 .then_some(());
         }
         if stream.total_out() > expected || before == (stream.total_in(), stream.total_out()) {

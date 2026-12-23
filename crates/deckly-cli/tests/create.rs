@@ -188,9 +188,34 @@ fn marketplace_init_is_optional_and_preserves_local_work() {
         serde_json::from_slice(&std::fs::read(&listing).unwrap()).unwrap();
     assert_eq!(draft["media"]["icon"]["file"], "icon.png");
     assert_eq!(draft["media"]["icon"]["redistributable"], false);
+    let dir = project.join("marketplace");
+    let leftovers = [
+        ".deckly-listing-a1B2c3D4e5F6.tmp",
+        ".deckly-listing-123456789012.tmp",
+    ];
+    let unrelated = [
+        ".tmpABC123",
+        ".deckly-listing-123.tmp",
+        ".deckly-listing-12345678901_.tmp",
+        ".deckly-listing-123456789012.tmp.bak",
+    ];
+    for name in leftovers.into_iter().chain(unrelated) {
+        std::fs::write(dir.join(name), "keep").unwrap();
+    }
     let edited = draft.to_string();
     std::fs::write(&listing, &edited).unwrap();
-    init();
+    let retry = init();
+    let warnings = String::from_utf8_lossy(&retry.stderr);
+    for name in leftovers {
+        assert!(
+            warnings.contains(name) && warnings.contains("can be deleted"),
+            "{warnings}"
+        );
+        assert_eq!(std::fs::read_to_string(dir.join(name)).unwrap(), "keep");
+    }
+    for name in unrelated {
+        assert!(!warnings.contains(name), "{warnings}");
+    }
     assert_eq!(std::fs::read_to_string(&listing).unwrap(), edited);
     std::fs::write(&listing, "unfinished").unwrap();
     let media = project.join("marketplace/media");
@@ -430,10 +455,28 @@ fn marketplace_init_short_write_never_installs_a_fragment() {
     {
         return;
     }
-    assert!(!result.unwrap().status.success());
-    let path = project.join("marketplace/listing.json");
+    let output = result.unwrap();
+    assert!(!output.status.success());
+    let dir = project.join("marketplace");
+    let path = dir.join("listing.json");
     assert!(!path.exists());
-    run(&mut cli(&project, &["marketplace", "init"]), &config);
+    let retry = run(&mut cli(&project, &["marketplace", "init"]), &config);
+    // SIGXFSZ kills the process before the temporary file can be dropped.
+    if std::os::unix::process::ExitStatusExt::signal(&output.status).is_some() {
+        let fragment = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .find(|e| e.metadata().unwrap().len() == 16 && e.path().is_file())
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&retry.stderr).contains(fragment.file_name().to_str().unwrap())
+        );
+    } else {
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("cannot create marketplace/listing.json")
+        );
+    }
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&std::fs::read(path).unwrap()).unwrap()["summary"],
         ""
@@ -533,6 +576,10 @@ fn marketplace_release_budget_includes_manifest_actions() {
 }
 
 fn png_stream(len: usize, truncate: usize) -> Vec<u8> {
+    png_with_padding(len, truncate, &[])
+}
+
+fn png_with_padding(len: usize, truncate: usize, padding: &[u8]) -> Vec<u8> {
     use std::io::Write;
     let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
     encoder.write_all(&vec![0; len]).unwrap();
@@ -540,9 +587,11 @@ fn png_stream(len: usize, truncate: usize) -> Vec<u8> {
     data.truncate(data.len() - truncate);
     let mut bytes = Vec::new();
     let mut writer = png::Encoder::new(&mut bytes, 1, 1).write_header().unwrap();
-    for chunk in data.chunks(5) {
-        writer.write_chunk(png::chunk::IDAT, chunk).unwrap();
-    }
+    let (first, last) = data.split_at(5);
+    writer.write_chunk(png::chunk::IDAT, first).unwrap();
+    writer
+        .write_chunk(png::chunk::IDAT, &[last, padding].concat())
+        .unwrap();
     writer.finish().unwrap();
     bytes
 }
@@ -558,6 +607,8 @@ fn marketplace_png_requires_complete_zlib_and_exact_filtered_size() {
     .unwrap();
     let file = project.join("marketplace/media/icon.png");
     std::fs::write(&file, png_stream(2, 0)).unwrap();
+    preflight(&project, &config, 0);
+    std::fs::write(&file, png_with_padding(2, 0, &[0; 16])).unwrap();
     preflight(&project, &config, 0);
     for bytes in [png_stream(2, 4), png_stream(1024 * 1024, 0)] {
         std::fs::write(&file, bytes).unwrap();
