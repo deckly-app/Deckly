@@ -1100,13 +1100,16 @@ version = "0.0.2"
 dependencies = [
  "crossterm",
  "deckly-plugin-protocol",
+ "flate2",
  "lexopt",
  "notify",
  "png",
  "semver",
  "serde",
  "serde_json",
+ "tempfile",
  "unicode-width",
+ "url",
  "zip",
 ]
 

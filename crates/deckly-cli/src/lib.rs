@@ -66,7 +66,7 @@ fn run(command: Command) -> Result<(), String> {
             Ok(())
         }
         Command::MarketplaceInit(c) => {
-            marketplace::init(&project::Project::find(c.package.as_deref())?.dir)
+            marketplace::init(&project::Project::find(c.package.as_deref())?)
         }
         Command::Create(a) => create::run(a),
         Command::Build(c) => {

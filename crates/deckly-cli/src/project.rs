@@ -15,6 +15,7 @@ pub fn cargo() -> OsString {
 pub struct Project {
     /// The folder holding the package's `Cargo.toml`.
     pub dir: PathBuf,
+    pub workspace_root: PathBuf,
     pub manifest_path: PathBuf,
     /// The program's binary target.
     pub bin: String,
@@ -120,8 +121,13 @@ fn pick(meta: &Value, here: &Path, package: Option<&str>) -> Result<Project, Str
         .map(PathBuf::from)
         .ok_or("cargo metadata has no manifest path")?;
     let dir = dir_of(chosen).ok_or("cargo metadata has no manifest path")?;
+    let workspace_root = meta["workspace_root"]
+        .as_str()
+        .map(PathBuf::from)
+        .ok_or("cargo metadata has no workspace root")?;
     Ok(Project {
         dir,
+        workspace_root,
         manifest_path,
         bin,
         target_dir,
@@ -147,6 +153,7 @@ mod tests {
 
     fn meta() -> Value {
         json!({
+            "workspace_root": "/w",
             "target_directory": "/w/target",
             "packages": [
                 {

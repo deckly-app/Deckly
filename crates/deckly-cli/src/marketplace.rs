@@ -55,28 +55,54 @@ fn directory(path: &Path) -> Result<(), String> {
     }
 }
 
-pub fn init(project: &Path) -> Result<(), String> {
-    let dir = project.join("marketplace");
-    for path in [&dir, &dir.join("media")] {
-        if let Err(e) = fs::create_dir(path)
+fn exists(path: &Path) -> Result<bool, String> {
+    match unlinked(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("cannot inspect {}: {e}", path.display())),
+    }
+}
+
+pub fn init(project: &crate::project::Project) -> Result<(), String> {
+    let workspace = project
+        .workspace_root
+        .canonicalize()
+        .map_err(|e| format!("cannot resolve workspace: {e}"))?;
+    let package = project
+        .dir
+        .canonicalize()
+        .map_err(|e| format!("cannot resolve package: {e}"))?;
+    if !package.starts_with(workspace) {
+        return Err("refusing to create a listing outside the Cargo workspace".into());
+    }
+    let dir = package.join("marketplace");
+    let media = dir.join("media");
+    let path = dir.join("listing.json");
+    // Check every existing entry before making even a missing directory.
+    if exists(&dir)? {
+        directory(&dir)?;
+    }
+    let keep = exists(&path)?;
+    if keep {
+        read_listing(&path)
+            .map_err(|e| format!("{e}; repair the existing draft before retrying"))?;
+    }
+    if exists(&media)? {
+        directory(&media)?;
+    }
+    for folder in [&dir, &media] {
+        if let Err(e) = fs::create_dir(folder)
             && e.kind() != std::io::ErrorKind::AlreadyExists
         {
-            return Err(format!("cannot create {}: {e}", path.display()));
+            return Err(format!("cannot create {}: {e}", folder.display()));
         }
-        directory(path)?;
+        directory(folder)?;
     }
-    let path = dir.join("listing.json");
-    match fs::File::create_new(&path) {
-        Ok(mut f) => f
-            .write_all(DRAFT.as_bytes())
-            .map_err(|e| format!("cannot write marketplace/listing.json: {e}"))?,
-        Err(e)
-            if unlinked(&path).is_ok_and(|m| m.is_file())
-                && e.kind() == std::io::ErrorKind::AlreadyExists =>
-        {
-            println!("Kept existing marketplace/listing.json.")
-        }
-        Err(e) => return Err(format!("cannot create marketplace/listing.json: {e}")),
+    if keep {
+        println!("Kept existing marketplace/listing.json.");
+    } else {
+        install_draft(&dir, &path)
+            .map_err(|e| format!("cannot create marketplace/listing.json: {e}"))?;
     }
     println!(
         "Edit marketplace/listing.json, add PNGs to marketplace/media/, then run `deckly-cli validate --marketplace`."
@@ -138,7 +164,7 @@ fn list<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
     })
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Listing {
     summary: String,
@@ -159,45 +185,55 @@ struct Listing {
     media: Media,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Range {
     min: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     below: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Access {
     what: String,
     why: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Package {
     #[serde(deserialize_with = "targets")]
     targets: Vec<Target>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Target {
     target: String,
-    #[serde(default, deserialize_with = "sessions")]
+    #[serde(
+        default,
+        deserialize_with = "sessions",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     sessions: Vec<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Media {
     icon: Image,
-    #[serde(default, deserialize_with = "screenshots")]
+    #[serde(
+        default,
+        deserialize_with = "screenshots",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     screenshots: Vec<Image>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     banner: Option<Image>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Image {
     file: String,
@@ -219,29 +255,43 @@ fn read_file(path: &Path, max: u64) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-pub fn validate(project: &Path, manifest: &Manifest) -> Result<(), String> {
-    println!(
-        "Not checked (requires a published release): publisher identity, v<version> tag, source revision, package hashes, sizes and target coverage."
-    );
-    let dir = project.join("marketplace");
-    let bytes = directory(&dir)
-        .and_then(|()| read_file(&dir.join("listing.json"), 256 * 1024))
-        .map_err(|e| format!(
-            "error: marketplace/listing.json: {e}; run `deckly-cli marketplace init` for a new listing"
-        ))?;
-    let listing: Listing = serde_json::from_slice(&bytes).map_err(|e| {
+fn install_draft(dir: &Path, path: &Path) -> std::io::Result<()> {
+    let mut staged = tempfile::NamedTempFile::new_in(dir)?;
+    staged.write_all(DRAFT.as_bytes())?;
+    staged.as_file().sync_all()?;
+    staged.persist_noclobber(path)?;
+    Ok(())
+}
+
+const RECORD_LIMIT: u64 = 256 * 1024;
+
+fn read_listing(path: &Path) -> Result<Listing, String> {
+    let bytes =
+        read_file(path, RECORD_LIMIT).map_err(|e| format!("marketplace/listing.json: {e}"))?;
+    serde_json::from_slice(&bytes).map_err(|e| {
         let message: String = e
             .to_string()
             .chars()
             .take(300)
             .flat_map(char::escape_default)
             .collect();
-        format!("error: marketplace/listing.json: {message}")
-    })?;
+        format!("marketplace/listing.json: {message}")
+    })
+}
+
+pub fn validate(project: &Path, manifest: &Manifest) -> Result<(), String> {
+    println!(
+        "Not checked (requires a published release): publisher identity, v<version> tag, source revision, package hashes, sizes, target coverage and final release record size."
+    );
+    let dir = project.join("marketplace");
+    let listing = directory(&dir)
+        .and_then(|()| read_listing(&dir.join("listing.json")))
+        .map_err(|e| format!("error: {e}; run `deckly-cli marketplace init` for a new listing"))?;
     let mut report = Report::default();
     report.metadata(&listing, manifest);
-    report.targets(&listing.packages, manifest);
+    report.targets(&listing.packages);
     report.media(&dir.join("media"), &listing.media);
+    report.record_size(&listing, manifest)?;
     if listing.media.screenshots.is_empty() {
         eprintln!("warning: consider adding screenshots to show how the plugin works");
     }
@@ -258,9 +308,33 @@ pub fn validate(project: &Path, manifest: &Manifest) -> Result<(), String> {
 #[derive(Default)]
 struct Report {
     errors: usize,
+    image_fields: usize,
 }
 
 impl Report {
+    // Compact JSON is a lower bound. Ignore draft whitespace and count only
+    // registry fields (not the whole SDK manifest). Source and package
+    // details, review state and formatting still need a final size check.
+    fn record_size(&mut self, listing: &Listing, manifest: &Manifest) -> Result<(), String> {
+        use serde_json::json;
+        let actions: Vec<_> = manifest
+            .actions
+            .iter()
+            .map(|a| json!({"id":a.id,"name":a.name}))
+            .collect();
+        let identity = json!({
+            "id":manifest.id,"version":manifest.version,"name":manifest.name,
+            "license":manifest.license,"protocol":manifest.protocol,"actions":actions
+        });
+        let draft = serde_json::to_vec(listing).map_err(|e| format!("cannot size listing: {e}"))?;
+        // Joining two nonempty objects replaces '}{' with ','.
+        let bytes = draft.len() + identity.to_string().len() - 1 + self.image_fields;
+        if bytes as u64 > RECORD_LIMIT {
+            self.error(&format!("release record needs at least {bytes} bytes; shorten it to fit {RECORD_LIMIT} bytes"));
+        }
+        Ok(())
+    }
+
     fn error(&mut self, message: &str) {
         if self.errors < 100 {
             eprintln!("error: {message}");
@@ -310,12 +384,45 @@ impl Report {
             ));
             return;
         }
-        if let Err(e) = read_file(&dir.join(name), max).and_then(|bytes| check_png(&bytes)) {
+        let stem = name
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_uppercase();
+        if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || matches!(
+                stem.as_bytes(),
+                [b'C', b'O', b'M', b'1'..=b'9'] | [b'L', b'P', b'T', b'1'..=b'9']
+            )
+        {
+            self.error(&format!("{role}: {name} is reserved on Windows"));
+            return;
+        }
+        // Opening the path alone can silently accept a different case.
+        let exact = fs::read_dir(dir).is_ok_and(|mut entries| {
+            entries.any(|entry| entry.is_ok_and(|e| e.file_name() == name.as_str()))
+        });
+        if !exact {
+            self.error(&format!(
+                "{role}: cannot find media/{name}; check exact spelling and case"
+            ));
+            return;
+        }
+        let result = read_file(&dir.join(name), max).and_then(|bytes| {
+            let (width, height) = check_png(&bytes)?;
+            // Digest contents are not needed to count its fixed-width field.
+            let fields = serde_json::json!({
+                "width":width, "height":height, "bytes":bytes.len(), "sha256":"0".repeat(64)
+            });
+            self.image_fields += fields.to_string().len() - 1;
+            Ok(())
+        });
+        if let Err(e) = result {
             self.error(&format!("{role} media/{name}: {e}"));
         }
     }
 
-    fn targets(&mut self, packages: &[Package], manifest: &Manifest) {
+    fn targets(&mut self, packages: &[Package]) {
         if packages.is_empty() || packages.iter().any(|p| p.targets.is_empty()) {
             self.error("packages: declare targets for each package");
         }
@@ -361,16 +468,6 @@ impl Report {
             }
             if matches!(t.sessions.as_slice(), [a, b] if a == b) {
                 self.error(&format!("{field}: duplicate session"));
-            }
-        }
-
-        // A local build usually contains one program. Other declared targets
-        // can only be verified against the published archives.
-        for target in manifest.programs.keys() {
-            if !TARGETS.contains(&target.as_str()) {
-                self.error("manifest target is not accepted by the registry");
-            } else if !seen.contains(target) {
-                self.error(&format!("packages: missing manifest target {target}"));
             }
         }
     }
@@ -435,11 +532,12 @@ impl Report {
         let url = &l.support_url;
         if url.len() > 2048
             || !url.bytes().all(|b| b.is_ascii_graphic())
-            || !url
-                .strip_prefix("https://")
-                .is_some_and(|s| !s.is_empty() && !s.starts_with('/'))
+            || !url.starts_with("https://")
+            || url.starts_with("https:///")
+            || url.contains('\\')
+            || !url::Url::parse(url).is_ok_and(|parsed| parsed.has_host())
         {
-            self.error("support_url: supply an HTTPS address (at most 2048 bytes)");
+            self.error("support_url: supply an HTTPS address with a host (at most 2048 bytes)");
         }
     }
 }
@@ -452,7 +550,7 @@ fn stable(s: &str) -> Option<Version> {
 
 // Check dimensions before the decoder sizes its buffers. Decode rows rather
 // than allocating a full frame; skip embedded text and colour profiles.
-fn check_png(bytes: &[u8]) -> Result<(), String> {
+fn check_png(bytes: &[u8]) -> Result<(u32, u32), String> {
     let mut decoder = png::Decoder::new_with_limits(
         std::io::Cursor::new(bytes),
         png::Limits {
@@ -466,10 +564,59 @@ fn check_png(bytes: &[u8]) -> Result<(), String> {
     if !(1..=4096).contains(&header.width) || !(1..=4096).contains(&header.height) {
         return Err("PNG sides must be 1 to 4096 pixels".into());
     }
+    let dimensions = (header.width, header.height);
     let mut reader = decoder.read_info().map_err(invalid)?;
     if reader.info().animation_control.is_some() {
         return Err("use a static PNG".into());
     }
-    while reader.next_row().map_err(invalid)?.is_some() {}
-    reader.finish().map_err(invalid)
+    // Identity decoding preserves packed sample widths, even for Adam7
+    // passes. Each scanline also carries one filter byte.
+    let mut expected = 0;
+    while let Some(row) = reader.next_row().map_err(invalid)? {
+        expected += 1 + row.data().len() as u64;
+    }
+    reader.finish().map_err(invalid)?;
+    check_stream(bytes, expected).ok_or("invalid PNG image stream")?;
+    Ok(dimensions)
+}
+
+// The PNG reader can stop at the last requested row without validating the
+// zlib trailer or noticing extra pixels. Recheck just the IDAT stream, with
+// at most one more copy of the bounded compressed file and a fixed scratch
+// buffer. Stop on the first output block beyond the image.
+fn check_stream(bytes: &[u8], expected: u64) -> Option<()> {
+    use flate2::{Decompress, FlushDecompress, Status};
+    let mut chunks = bytes.get(8..)?;
+    let mut data = Vec::new();
+    loop {
+        let (len, rest) = chunks.split_first_chunk::<4>()?;
+        let (kind, rest) = rest.split_first_chunk::<4>()?;
+        let (body, rest) = rest.split_at_checked(u32::from_be_bytes(*len) as usize)?;
+        chunks = rest.get(4..)?; // CRC already checked by the PNG reader
+        if kind == b"IEND" {
+            if !chunks.is_empty() || !body.is_empty() {
+                return None;
+            }
+            break;
+        }
+        if kind == b"IDAT" {
+            data.extend_from_slice(body);
+        }
+    }
+    let mut stream = Decompress::new(true);
+    let mut scratch = [0; 8192];
+    loop {
+        let before = (stream.total_in(), stream.total_out());
+        let remaining = data.get(stream.total_in() as usize..)?;
+        let status = stream
+            .decompress(remaining, &mut scratch, FlushDecompress::None)
+            .ok()?;
+        if status == Status::StreamEnd {
+            return (stream.total_in() == data.len() as u64 && stream.total_out() == expected)
+                .then_some(());
+        }
+        if stream.total_out() > expected || before == (stream.total_in(), stream.total_out()) {
+            return None;
+        }
+    }
 }

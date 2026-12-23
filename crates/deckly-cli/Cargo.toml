@@ -27,6 +27,9 @@ serde_json.workspace = true
 serde.workspace = true
 semver = "1"
 png = "0.18"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+tempfile = "3"
+url = "2"
 # Arguments: seven commands do not need a bigger parser.
 lexopt = "0.3.2"
 # The wizard's prompts are drawn by this crate's own small layer (src/prompt.rs)

@@ -57,8 +57,11 @@ may not have it. Private projects need no listing. Neither `create`, ordinary
 
 In a new or existing plugin project, run `deckly-cli marketplace init`. It
 creates `marketplace/listing.json` and `marketplace/media/` without building,
-linking or replacing files. Repeating it preserves even an unfinished draft.
-Fill in the draft yourself: it makes no claims about compatibility or rights.
+linking or replacing files. It checks for conflicts first, then installs a
+complete draft without overwriting an existing one. Repeating it preserves
+your edits. If the file is malformed, repair it yourself and retry. A linked
+workspace member must resolve inside the workspace. Fill in the draft
+yourself: it makes no claims about compatibility or rights.
 
 For example, a clock packaged for two systems might use:
 
@@ -90,24 +93,31 @@ For example, a clock packaged for two systems might use:
   The built manifest supplies ID, name, stable version, author, licence,
   actions and protocol. An author name does not verify publisher identity.
   Leave out release URLs, hashes, sizes, image dimensions and review fields.
-- Use one to three categories, up to ten tags and an HTTPS support address.
+- Use one to three categories, up to ten tags and an HTTPS support address
+  with a host. Preflight checks syntax, not reachability.
   Declare access as entries like `{"what":"Network: example.org","why":"Load forecasts"}`.
   This describes behavior, not enforced permissions. List any paid services
   as strings. Use empty arrays only when none apply.
 - Give the minimum supported Deckly version and optionally an exclusive
   `below` version. Both use stable `x.y.z`. Group targets by planned package;
-  list each target once. Include every target in the built manifest's
-  `programs`. The CLI checks declarations for other builds but cannot
-  confirm their binaries are present. Linux needs `x11`, `wayland` or both.
-  Omit sessions elsewhere. Declare only systems you have tested.
+  list each target once. Declare only the systems you plan to ship and have
+  tested. You can leave out the computer running preflight. Linux needs
+  `x11`, `wayland` or both. Omit sessions elsewhere. Actual coverage must
+  be checked against the programs in the published packages.
 - Put static PNGs in `marketplace/media/`, not the plugin's `assets/`.
-  Use plain filenames ending in `.png`, not paths or links. Each side
-  must be 1–4096 pixels. The icon (512,000 bytes), up to five screenshots
+  Match the spelling and case on disk. Use plain filenames ending in
+  `.png`, not paths, links or Windows device names such as `CON.png`.
+  Each side must be 1–4096 pixels. The icon (512,000 bytes), up to five screenshots
   (3,000,000 bytes each) and optional banner (5,000,000 bytes) use the
   same fields. Set `redistributable` to true only with permission for the
   Marketplace to copy and display that image.
 
-Run `deckly-cli validate --marketplace` in a trusted checkout that isn’t changing.
+The draft and the registry release record each have a 256 KiB limit.
+Preflight counts the known fields, including manifest actions and image
+metadata. Leave room for release URLs, hashes and other fields: the final
+record size cannot be confirmed until the release exists.
+
+Run `deckly-cli validate --marketplace` in a trusted checkout that isn't changing.
 This runs ordinary validation first. Even with `--no-start`, it builds and
 runs the plugin for its manifest. Fix local errors (exit 1); recommendations
 are warnings and do not fail validation. Checks needing a published release,

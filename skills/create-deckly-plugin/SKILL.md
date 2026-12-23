@@ -106,10 +106,13 @@ stopped. `deckly-cli log` prints the plugin's log once.
 Only if the user requests a Marketplace listing, check
 `deckly-cli help validate` for `--marketplace` (development builds). If available, run
 `deckly-cli marketplace init` in the project. Preserve existing edits in
-`marketplace/listing.json`. Confirm declared access, costs, tested systems
-and image redistribution rights with the user. Run
-`deckly-cli validate --marketplace` and report errors, warnings and deferred release checks
-separately. Creating a plugin or preparing a listing does not authorize
+`marketplace/listing.json`. If init reports a damaged draft, help the user
+repair it in place. Confirm declared access, costs, tested release targets
+and image redistribution rights with the user. List only intended targets;
+the development machine need not be one. Run
+`deckly-cli validate --marketplace` and report errors, warnings and deferred
+checks (including package coverage and final record size) separately.
+Creating a plugin or preparing a listing does not authorize
 creating a public repository, releasing or submitting it.
 
 ## 6. Hand it over
