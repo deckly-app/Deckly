@@ -90,5 +90,10 @@ objc2 = { version = "0.6.5", default-features = false, features = ["std"] }
 # tree through eframe.
 winit = { version = "0.30.13", default-features = false }
 
+# PROTOTYPE, throwaway: Marketplace layouts to choose from.
+[[example]]
+name = "marketplace_prototype"
+test = true
+
 [lints]
 workspace = true
