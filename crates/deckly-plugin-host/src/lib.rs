@@ -27,7 +27,7 @@ pub use manifest::{Entry, Manifest};
 pub use protocol::{AppInfo, Command, DeviceInfo, Instance, TitleParameters};
 
 use server::{Server, ServerEvent};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -101,7 +101,7 @@ pub struct Plugin {
     /// The plugin id (`com.example.plugin`).
     pub id: String,
     pub dir: PathBuf,
-    /// `None` when the manifest cannot be read; the status says why.
+    /// `None` for an unreadable manifest or an unconfirmed replacement.
     pub manifest: Option<Arc<Manifest>>,
     pub status: Status,
     /// A development plugin's linked folder; `dir` is then the copy it runs
@@ -142,6 +142,9 @@ struct OpenInspector {
 #[derive(Default)]
 struct Shared {
     plugins: Vec<Plugin>,
+    /// The supervisor needs these manifests to launch the candidates, but
+    /// the editor must not see their actions or settings forms yet.
+    pending: HashSet<String>,
     /// Registration token of each running plugin.
     live: HashMap<String, String>,
     /// The input of each running Deckly plugin, with its launch token.
@@ -251,14 +254,27 @@ impl Host {
     }
 
     pub fn plugins(&self) -> Vec<Plugin> {
-        lock(&self.shared).plugins.clone()
+        let s = lock(&self.shared);
+        let mut plugins = s.plugins.clone();
+        for p in &mut plugins {
+            if s.pending.contains(&p.id) {
+                p.manifest = None;
+            }
+        }
+        plugins
+    }
+
+    /// The editor's catalog may still have the previous copy's forms.
+    pub fn replacement_pending(&self, id: &str) -> bool {
+        lock(&self.shared).pending.contains(id)
     }
 
     /// The plugin that owns an action.
     pub fn plugin_of(&self, action: &str) -> Option<String> {
-        lock(&self.shared)
-            .plugins
+        let s = lock(&self.shared);
+        s.plugins
             .iter()
+            .filter(|p| !s.pending.contains(&p.id))
             .find(|p| {
                 p.manifest
                     .as_ref()
@@ -818,6 +834,9 @@ impl Supervisor {
 
     fn set_status(&self, id: &str, status: Status) {
         let mut s = lock(&self.shared);
+        if status == Status::Running {
+            s.pending.remove(id);
+        }
         if let Some(p) = s.plugins.iter_mut().find(|p| p.id == id) {
             p.status = status;
         }
@@ -938,6 +957,11 @@ impl Supervisor {
                     p.status = old.status.clone();
                 }
             }
+            s.pending = found
+                .iter()
+                .filter(|p| p.source.is_none() && self.replacing.contains_key(&p.id))
+                .map(|p| p.id.clone())
+                .collect();
             s.plugins = found;
         }
         for id in start {
@@ -1447,6 +1471,11 @@ impl Supervisor {
 
     /// Stops a plugin's process without restarting it.
     fn stop(&mut self, id: &str) {
+        // Keep even empty entries: the download is still in flight, but
+        // its completion must not start a later copy with the same id.
+        for waiting in self.node_waiting.values_mut() {
+            waiting.retain(|plugin| plugin != id);
+        }
         if lock(&self.shared)
             .inspector
             .as_ref()
@@ -1878,6 +1907,63 @@ fn end_child(mut child: Child, input_closed: bool) {
     }
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[test]
+fn late_node_install_only_starts_current_waiters() {
+    // No runtime download: simulate a shared install already in flight.
+    let mut supervisor = Supervisor {
+        config: Config {
+            plugins_dir: PathBuf::new(),
+            logs_dir: PathBuf::new(),
+            web_helper: None,
+            node: None,
+            wine: None,
+            runtimes_dir: PathBuf::new(),
+            guard: None,
+            dev: None,
+            app: AppInfo {
+                language: "en".into(),
+                platform_version: String::new(),
+                font: String::new(),
+            },
+        },
+        server: Server::start(|_| {}).unwrap(),
+        shared: Default::default(),
+        events: channel().0,
+        ctl: channel().0,
+        slots: HashMap::new(),
+        replacing: HashMap::new(),
+        stuck: vec![],
+        inspector_child: None,
+        inspector_waiting: None,
+        inspector_place: None,
+        node_waiting: HashMap::from([(
+            "22".into(),
+            vec!["com.example.old".into(), "com.example.other".into()],
+        )]),
+        node_fallback: HashMap::new(),
+    };
+    supervisor.stop("com.example.old");
+    // A launch attempt would fail (no program). The new same-ID copy
+    // must keep its status; the other waiter should get its attempt.
+    for (id, status) in [
+        ("com.example.old", Status::Running),
+        ("com.example.other", Status::Installing("Node.js 22".into())),
+    ] {
+        let manifest = Manifest::parse(br#"{"Name":"Test"}"#, id).unwrap();
+        lock(&supervisor.shared).plugins.push(Plugin {
+            id: id.into(),
+            dir: PathBuf::new(),
+            manifest: Some(Arc::new(manifest)),
+            status,
+            source: None,
+        });
+    }
+    supervisor.node_installed("22", Ok(PathBuf::new()));
+    let shared = lock(&supervisor.shared);
+    assert_eq!(shared.plugins[0].status, Status::Running);
+    assert!(matches!(shared.plugins[1].status, Status::Failed(_)));
 }
 
 /// Console programs would open a window each on Windows.

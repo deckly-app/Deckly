@@ -524,11 +524,19 @@ pub fn remove(plugins_dir: &Path, uuid: &str) -> Result<(), InstallError> {
     if !crate::manifest::valid_uuid(uuid) {
         return Err(InstallError::NotAPlugin(format!("bad plugin id {uuid}")));
     }
-    // First, or an interruption would bring it back.
-    let mut kept = false;
+    // Until both moves succeed, reopening must recover the previous copy,
+    // never mistake the candidate for a confirmed installation.
+    let mut removed = false;
     for r in unfinished(plugins_dir).iter().filter(|r| r.id() == uuid) {
+        let target = r.target();
+        if exists(&target)? {
+            discard(plugins_dir, &target)?;
+        }
         r.confirm()?;
-        kept = true;
+        removed = true;
+    }
+    if removed {
+        return Ok(());
     }
     let stream_deck = plugins_dir.join(format!("{uuid}.sdPlugin"));
     let deckly = plugins_dir.join(uuid);
@@ -537,9 +545,6 @@ pub fn remove(plugins_dir: &Path, uuid: &str) -> Result<(), InstallError> {
     } else {
         stream_deck
     };
-    if kept && !exists(&dir)? {
-        return Ok(());
-    }
     Ok(discard(plugins_dir, &dir)?)
 }
 
@@ -569,8 +574,17 @@ pub fn clean(plugins_dir: &Path) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static DENY_MOVE: std::cell::RefCell<PathBuf> = std::cell::RefCell::default();
+}
+
 /// Renames within the plugins folder, flushing its directory where possible.
 fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if DENY_MOVE.with(|path| path.borrow().as_path() == from) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
     retry(|| std::fs::rename(from, to))?;
     if let Some(dir) = to.parent() {
         sync_dir(dir);
@@ -706,6 +720,29 @@ mod tests {
         let program = plugins.join("com.example.p.sdPlugin/bin/p.js");
         assert_eq!(std::fs::read(program).unwrap(), b"// v1");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interrupted_uninstall_recovers_the_working_copy() {
+        for (name, blocked) in [
+            ("deny-candidate", "com.example.p.sdPlugin"),
+            ("deny-previous", ".com.example.p.sdPlugin.previous"),
+        ] {
+            let (dir, plugins) = replaced(name);
+            DENY_MOVE.set(plugins.join(blocked));
+            let result = remove(&plugins, "com.example.p");
+            DENY_MOVE.take();
+            assert!(result.is_err());
+            // Reopen at either rename boundary.
+            for replacement in unfinished(&plugins) {
+                replacement.undo().unwrap();
+            }
+            assert_eq!(
+                std::fs::read(plugins.join("com.example.p.sdPlugin/bin/p.js")).unwrap(),
+                b"// v1"
+            );
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]

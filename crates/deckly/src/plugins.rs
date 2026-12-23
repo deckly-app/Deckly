@@ -1106,8 +1106,9 @@ pub fn store_global(plugin: &str, settings: &Value) -> Result<(), String> {
     std::fs::create_dir_all(dir)
         .and_then(|()| tempfile::NamedTempFile::new_in(dir))
         .and_then(|mut file| {
+            // The form saves on every edit. Write the entire temporary
+            // file before the atomic rename, without an fsync per keystroke.
             std::io::Write::write_all(&mut file, text.as_bytes())?;
-            file.as_file().sync_all()?;
             file.persist(&path).map_err(|e| e.error)
         })
         .map(drop)

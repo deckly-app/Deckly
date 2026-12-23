@@ -437,13 +437,43 @@ fn the_copy_to_go_back_to_is_the_last_one_that_started() {
     f.install_first();
     let deckly = f.start();
     deckly.runs(ID, "1");
-    let silent = f.package(ID, "2", SILENT);
+    deckly.runs(OTHER, "1");
+    let action = format!("{ID}.key");
+    let with_forms = |version, script| {
+        let dir = f.package(ID, version, script);
+        let path = dir.join("deckly-plugin.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let form = serde_json::json!({"fields":[{"kind":"text","key":"city","label":"City"}]});
+        manifest["form"] = form.clone();
+        manifest["actions"] = serde_json::json!([{"id":action,"name":"Key","form":form}]);
+        std::fs::write(path, manifest.to_string()).unwrap();
+        dir
+    };
+    let silent = with_forms("2", SILENT);
     let host = deckly.host.clone();
     let second = std::thread::spawn(move || host.install(&silent));
-    wait(
-        || deckly.state(ID) == Some(("2".into(), Status::Starting)),
-        || format!("{:?}", deckly.state(ID)),
-    );
+    loop {
+        if matches!(
+            deckly.events.recv_timeout(Duration::from_secs(5)).unwrap(),
+            HostEvent::Changed
+        ) && matches!(deckly.state(ID), Some((_, Status::Starting)))
+        {
+            break;
+        }
+    }
+    // The catalog (including an open settings window) reads this snapshot.
+    let pending = deckly
+        .host
+        .plugins()
+        .into_iter()
+        .find(|p| p.id == ID)
+        .unwrap();
+    assert!(pending.manifest.is_none());
+    assert!(deckly.host.replacement_pending(ID));
+    assert!(!deckly.host.replacement_pending(OTHER));
+    assert_eq!(deckly.host.plugin_of(&action), None);
+    assert_eq!(deckly.state(OTHER), Some(("1".into(), Status::Running)));
     deckly
         .host
         .install(&f.package(ID, "3", "exit 3"))
@@ -451,6 +481,20 @@ fn the_copy_to_go_back_to_is_the_last_one_that_started() {
     second.join().unwrap().unwrap_err();
     deckly.runs(ID, "1");
     assert_eq!(f.folders(), [OTHER, ID]);
+
+    deckly.host.install(&with_forms("4", WORKS)).unwrap();
+    assert!(!deckly.host.replacement_pending(ID));
+    assert_eq!(deckly.host.plugin_of(&action).as_deref(), Some(ID));
+    let plugin = deckly
+        .host
+        .plugins()
+        .into_iter()
+        .find(|p| p.id == ID)
+        .unwrap();
+    let manifest = plugin.manifest.unwrap();
+    let confirmed = manifest.deckly.as_ref().unwrap();
+    assert!(confirmed.form.is_some());
+    assert!(confirmed.action(&action).unwrap().form.is_some());
 }
 
 #[test]

@@ -2756,19 +2756,28 @@ impl App {
         let def = actions::find(&key.action);
         let (overlay, plugin) = {
             let s = runtime::lock(&self.state);
-            let plugin = s.catalog.action(&key.action).map(|(p, a)| PluginView {
-                id: p.id.clone(),
-                form: a.form.clone(),
-                name: p.name.clone(),
-                action: a.name.clone(),
-                tooltip: a.tooltip.clone(),
-                icon: a.icon.clone(),
-                status: p.status.clone(),
-                official_only: p.official_only,
-                has_inspector: a.has_inspector,
-                states: a.states.len(),
-                instance: s.instance(&context, key),
-            });
+            let plugin = s
+                .catalog
+                .action(&key.action)
+                .filter(|(p, _)| {
+                    !self
+                        .host
+                        .as_ref()
+                        .is_some_and(|host| host.replacement_pending(&p.id))
+                })
+                .map(|(p, a)| PluginView {
+                    id: p.id.clone(),
+                    form: a.form.clone(),
+                    name: p.name.clone(),
+                    action: a.name.clone(),
+                    tooltip: a.tooltip.clone(),
+                    icon: a.icon.clone(),
+                    status: p.status.clone(),
+                    official_only: p.official_only,
+                    has_inspector: a.has_inspector,
+                    states: a.states.len(),
+                    instance: s.instance(&context, key),
+                });
             (s.overlay(&context, key), plugin)
         };
         let mut remove = false;
@@ -3091,6 +3100,15 @@ impl App {
         let Some(open) = &mut self.plugin_settings else {
             return;
         };
+        // A Changed event may still be on its way to the catalog.
+        if self
+            .host
+            .as_ref()
+            .is_some_and(|host| host.replacement_pending(&open.plugin))
+        {
+            self.plugin_settings = None;
+            return;
+        }
         let (form, version) = {
             let s = runtime::lock(&self.state);
             let form = s
