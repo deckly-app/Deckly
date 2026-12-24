@@ -18,6 +18,12 @@
 //!
 //! So a `.<folder>.previous` found at a start means that a replacement did
 //! not get to its end, and [`Replacement::undo`] puts that copy back.
+//!
+//! When a Marketplace release replaces an earlier one, step 4 renames
+//! `.<folder>.previous` to `.<folder>.kept` instead ([`Replacement::keep`]).
+//! That is no unfinished replacement: the copy stays there until the user
+//! goes back to it, which installs a copy of it by the steps above, or until
+//! the next release takes its place.
 
 use crate::manifest::{Manifest, ManifestError};
 use std::fmt;
@@ -449,6 +455,28 @@ impl Replacement {
         Ok(())
     }
 
+    fn kept(&self) -> PathBuf {
+        kept_dir(&self.plugins_dir, &self.folder)
+    }
+
+    /// The manifest of the previous copy, if it can be read.
+    pub fn previous_manifest(&self) -> Option<(PathBuf, Manifest)> {
+        let dir = self.previous();
+        let manifest = check_copy(&dir, &self.folder).ok()?;
+        Some((dir, manifest))
+    }
+
+    /// Keeps the new copy, and the previous one next to it to go back to,
+    /// in place of one kept earlier.
+    pub fn keep(&self) -> io::Result<()> {
+        let kept = self.kept();
+        if exists(&kept)? {
+            check_owned(&kept, &self.folder)?;
+            discard(&self.plugins_dir, &kept)?;
+        }
+        rename(&self.previous(), &kept)
+    }
+
     /// Puts the previous copy back and deletes the new one. Interrupted or
     /// failed, it can be done again.
     pub fn undo(&self) -> io::Result<()> {
@@ -560,6 +588,21 @@ fn has_program(dir: &Path, candidate: &Manifest) -> bool {
 
 fn plugin_id(folder: &str) -> &str {
     folder.strip_suffix(".sdPlugin").unwrap_or(folder)
+}
+
+/// Where the release before the installed one waits to be gone back to.
+pub(crate) fn kept_dir(plugins_dir: &Path, folder: &str) -> PathBuf {
+    plugins_dir.join(format!(".{folder}.kept"))
+}
+
+/// Deletes the kept copy of a Deckly plugin, if there is one. Something else
+/// in its place stays.
+pub(crate) fn drop_kept(plugins_dir: &Path, id: &str) -> io::Result<()> {
+    let kept = kept_dir(plugins_dir, id);
+    if exists(&kept)? && check_owned(&kept, id).is_ok() {
+        discard(plugins_dir, &kept)?;
+    }
+    Ok(())
 }
 
 /// Whether there is something at `path`, a broken link included.
@@ -726,6 +769,7 @@ pub fn clean(plugins_dir: &Path) {
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if !name.ends_with(".previous")
+            && !name.ends_with(".kept")
             && (name.starts_with(".staging-") || name.starts_with(".trash-"))
         {
             let _ = std::fs::remove_dir_all(entry.path());

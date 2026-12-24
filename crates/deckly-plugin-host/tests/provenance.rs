@@ -245,6 +245,7 @@ impl Fixture {
             version: version.into(),
             sha256: hash.iter().map(|b| format!("{b:02x}")).collect(),
             size: bytes.len() as u64,
+            declared: None,
         }
     }
 }

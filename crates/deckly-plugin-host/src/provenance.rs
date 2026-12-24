@@ -55,6 +55,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 /// Version of the record files.
@@ -167,16 +168,44 @@ pub struct Release {
     pub sha256: String,
     /// Size of the package file in bytes.
     pub size: u64,
+    /// What the release says about itself, to compare a later one with.
+    /// `None`: a later one counts as unlike it.
+    pub declared: Option<Declared>,
+}
+
+/// What a Marketplace release said about itself when it was installed.
+/// Kept with the copy, because a later catalog need not have that release
+/// any more. Texts are the publisher's, unchanged.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Declared {
+    /// The publisher's name; its id is the copy's [`Origin`].
+    pub publisher: String,
+    /// The badge the catalog gave it.
+    pub badge: String,
+    pub repository: String,
+    /// What it uses, and why.
+    pub access: Vec<(String, String)>,
+    pub paid_services: Vec<String>,
+    /// Id and name of each action.
+    pub actions: Vec<(String, String)>,
 }
 
 /// What Deckly recorded about an installed copy.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Provenance {
+    /// Names this one copy; another install of the same package has another.
+    /// Empty for a copy without a record.
+    pub copy: String,
     pub origin: Origin,
     pub version: String,
     /// SHA-256 of the package it was installed from, in hex; `None` for a
     /// folder, or a copy installed before Deckly kept records.
     pub package_sha256: Option<String>,
+    /// What the release declared; `None` for a copy that is not a release,
+    /// or was installed before Deckly kept this.
+    pub declared: Option<Arc<Declared>>,
+    /// The kept copy ([`Provenance::copy`]) this one was put back from.
+    pub came_back: Option<String>,
 }
 
 /// One file of a copy: path inside the plugin folder (`/` between parts),
@@ -197,6 +226,10 @@ pub(crate) struct Copy {
     manifest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     program: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared: Option<Declared>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub came_back: Option<String>,
     files: Vec<File>,
 }
 
@@ -212,9 +245,30 @@ impl Copy {
 
     pub fn provenance(&self) -> Option<Provenance> {
         Some(Provenance {
+            copy: self.id.clone(),
             origin: self.origin()?,
             version: self.version.clone(),
             package_sha256: self.package_sha256.clone(),
+            declared: self.declared.clone().map(Arc::new),
+            came_back: self.came_back.clone(),
+        })
+    }
+
+    /// Whether this is an earlier release of the same publisher as `newer`:
+    /// what is worth keeping when `newer` takes its place.
+    pub fn precedes(&self, newer: &Copy) -> bool {
+        let release = matches!(self.origin(), Some(Origin::Marketplace { .. }));
+        release && self.origin == newer.origin && self.version != newer.version
+    }
+
+    /// The record of `dir`, a fresh copy of the folder this one is kept in.
+    /// An error when its files are not the recorded ones any more.
+    pub fn put_back(&self, dir: &Path, manifest: &Manifest) -> Result<Copy, String> {
+        let same = compare(dir, manifest, self)?;
+        Ok(Copy {
+            id: new_id(),
+            came_back: Some(self.id.clone()),
+            ..same.unwrap_or_else(|| self.clone())
         })
     }
 }
@@ -224,6 +278,14 @@ struct Record {
     format: u32,
     plugin: String,
     copies: Vec<Copy>,
+    /// The release before the installed one, kept to go back to. Never what
+    /// the installed folder is compared with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kept: Option<Copy>,
+}
+
+fn new_id() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
 }
 
 /// The manifest file of a plugin folder, as the folder names it.
@@ -507,7 +569,9 @@ pub(crate) fn record(
         .take(MAX_VERSION_BYTES / 4)
         .collect();
     Ok(Copy {
-        id: uuid::Uuid::new_v4().simple().to_string(),
+        id: new_id(),
+        declared: None,
+        came_back: None,
         origin: origin.key(),
         version,
         package_sha256: package_sha256.filter(|h| is_sha256(h)),
@@ -575,10 +639,29 @@ impl Store {
     /// The recorded copies of a plugin, oldest first; none when there is no
     /// record.
     pub fn read(&self, id: &str) -> Result<Vec<Copy>, String> {
+        Ok(self.load(id)?.map(|r| r.copies).unwrap_or_default())
+    }
+
+    /// The release kept to go back to.
+    pub fn kept(&self, id: &str) -> Result<Option<Copy>, String> {
+        Ok(self.load(id)?.and_then(|r| r.kept))
+    }
+
+    pub fn set_kept(&self, id: &str, kept: Option<Copy>) -> Result<(), String> {
+        let Some(record) = self.load(id)? else {
+            return Ok(());
+        };
+        if record.kept == kept {
+            return Ok(());
+        }
+        self.save(id, record.copies, kept)
+    }
+
+    fn load(&self, id: &str) -> Result<Option<Record>, String> {
         let path = self.path(id).ok_or("not a plugin id")?;
         let file = match std::fs::File::open(&path) {
             Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(format!("cannot read its install record: {e}")),
         };
         let mut bytes = Vec::new();
@@ -593,12 +676,19 @@ impl Store {
         if record.format != FORMAT || record.plugin != id {
             return Err("its install record is not one this Deckly can read".into());
         }
-        Ok(record.copies)
+        Ok(Some(record))
     }
 
-    /// Replaces a plugin's record, through a temporary file so a reader
-    /// never sees half of it.
+    /// Replaces the recorded copies of a plugin; the kept one stays.
     pub fn write(&self, id: &str, copies: &[Copy]) -> Result<(), String> {
+        // A damaged record names no copy that could be used.
+        let kept = self.kept(id).unwrap_or_default();
+        self.save(id, copies.to_vec(), kept)
+    }
+
+    /// Writes a record through a temporary file, so a reader never sees half
+    /// of it.
+    fn save(&self, id: &str, copies: Vec<Copy>, kept: Option<Copy>) -> Result<(), String> {
         let path = self.path(id).ok_or("not a plugin id")?;
         let fail = |e: &dyn fmt::Display| format!("cannot write its install record: {e}");
         if copies.is_empty() {
@@ -607,7 +697,8 @@ impl Store {
         let record = Record {
             format: FORMAT,
             plugin: id.to_owned(),
-            copies: copies.to_vec(),
+            copies,
+            kept,
         };
         let text = serde_json::to_vec(&record).map_err(|e| fail(&e))?;
         if text.len() as u64 > MAX_RECORD_BYTES {
@@ -713,7 +804,11 @@ impl Store {
 /// Whether the copy in `dir` is `copy`: `Ok(None)` when it is,
 /// `Ok(Some(updated))` when it is but some times changed, and why not
 /// otherwise.
-fn compare(dir: &Path, manifest: &Manifest, copy: &Copy) -> Result<Option<Copy>, String> {
+pub(crate) fn compare(
+    dir: &Path,
+    manifest: &Manifest,
+    copy: &Copy,
+) -> Result<Option<Copy>, String> {
     if manifest_file(dir, manifest).as_ref() != Some(&copy.manifest) {
         return Err("it is another kind of plugin".into());
     }
@@ -824,9 +919,12 @@ mod tests {
         assert_eq!(
             copy.provenance().unwrap(),
             Provenance {
+                copy: copy.id.clone(),
                 origin,
                 version: "1.0".into(),
                 package_sha256: Some("ab".repeat(32)),
+                declared: None,
+                came_back: None,
             }
         );
 
