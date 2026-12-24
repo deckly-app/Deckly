@@ -226,8 +226,9 @@ pub fn package(
         protocol: proto::PROTOCOL,
         sdk: String::new(),
     };
+    // The shell stays, and with it the pipe that says the plugin runs.
     let script = format!(
-        "#!/bin/sh\necho '{id} {version}' >> ../../started.txt\ncat ready\nexec cat >/dev/null\n"
+        "#!/bin/sh\necho '{id} {version}' >> ../../started.txt\ncat ready\ncat >/dev/null\n"
     );
     let mut files = vec![
         (proto::MANIFEST_FILE, manifest.to_string().into_bytes()),

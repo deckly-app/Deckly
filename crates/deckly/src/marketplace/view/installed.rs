@@ -252,7 +252,9 @@ impl Window {
                         open = r.clicked();
                     }
                 });
-                ui.with_layout(Layout::right_to_left(Align::TOP), |ui| match task {
+                let room = vec2(ui.available_width(), 28.0);
+                let layout = Layout::right_to_left(Align::Center);
+                ui.allocate_ui_with_layout(room, layout, |ui| match task {
                     Some(task) => {
                         ui.label(text(step_text(task), 12.0, TEXT_DIM));
                         ui.add(egui::Spinner::new().size(14.0).color(TEXT_DIM));

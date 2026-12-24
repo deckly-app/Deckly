@@ -1167,22 +1167,27 @@ fn badge_look(badge: Badge) -> (&'static str, &'static str, Color32, Color32, &'
     }
 }
 
-/// Paints the badge and returns its size.
-fn paint_badge(ui: &Ui, at: egui::Pos2, badge: Badge) -> Vec2 {
-    let (glyph, label, color, fill, _) = badge_look(badge);
+const BADGE_ROOM: Vec2 = vec2(14.0, 5.0);
+
+fn badge_galley(ui: &Ui, badge: Badge) -> Arc<egui::Galley> {
+    let (glyph, label, color, ..) = badge_look(badge);
     let content = format!("{glyph} {label}");
-    let galley = ui.painter().layout_no_wrap(content, font(11.0), color);
-    let size = galley.size() + vec2(14.0, 5.0);
-    let rect = Rect::from_min_size(at, size);
+    ui.painter().layout_no_wrap(content, font(11.0), color)
+}
+
+fn paint_badge(ui: &Ui, at: egui::Pos2, badge: Badge) {
+    let (_, _, color, fill, _) = badge_look(badge);
+    let galley = badge_galley(ui, badge);
+    let rect = Rect::from_min_size(at, galley.size() + BADGE_ROOM);
     ui.painter().rect_filled(rect, CornerRadius::same(5), fill);
-    ui.painter().galley(at + vec2(7.0, 2.5), galley, color);
-    size
+    ui.painter().galley(at + BADGE_ROOM / 2.0, galley, color);
 }
 
 fn badge(ui: &mut Ui, badge: Badge) {
     let (_, label, _, _, hover) = badge_look(badge);
-    let size = paint_badge(ui, ui.cursor().min, badge);
-    let (_, r) = ui.allocate_exact_size(size, Sense::hover());
+    let size = badge_galley(ui, badge).size() + BADGE_ROOM;
+    let (rect, r) = ui.allocate_exact_size(size, Sense::hover());
+    paint_badge(ui, rect.min, badge);
     r.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, format!("{label}. {hover}")));
     r.on_hover_text(hover);
 }
