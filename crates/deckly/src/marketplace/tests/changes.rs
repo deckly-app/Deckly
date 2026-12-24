@@ -36,7 +36,53 @@ struct Rig {
     host: Host,
     state: Shared,
     root: tempfile::TempDir,
+    /// Of the catalog that is served.
+    generation: u64,
     _one: MutexGuard<'static, ()>,
+}
+
+/// Deckly's own plugin host for this folder, with what handles its events.
+fn start_host(root: &std::path::Path, state: &Shared) -> Host {
+    let (tx, events) = std::sync::mpsc::channel();
+    let config = Config {
+        plugins_dir: root.join("plugins"),
+        logs_dir: root.join("logs"),
+        web_helper: None,
+        node: None,
+        wine: None,
+        runtimes_dir: root.join("runtimes"),
+        provenance_dir: root.join("installs"),
+        guard: None,
+        app: AppInfo {
+            language: "en".into(),
+            platform_version: String::new(),
+            font: String::new(),
+        },
+        dev: Some(DevConfig {
+            links: root.join("dev-plugins.json"),
+            run_dir: root.join("dev"),
+        }),
+    };
+    let host = Host::start(config, tx).unwrap();
+    let (runtime, _) = std::sync::mpsc::channel();
+    plugins::start(
+        state.clone(),
+        runtime,
+        host.clone(),
+        events,
+        Arc::new(|| {}),
+    );
+    host
+}
+
+fn open_window(market: &TestHost, host: &Host, state: &Shared) -> Screen {
+    let source = market.source_at(clock);
+    let updates = Updates::with_clock(Some(source.clone()), state.clone(), Arc::new(|| {}), clock);
+    let manager = Manager::new(Some(host.clone()), state.clone(), updates);
+    let mut screen = Screen::with(Some(source), manager);
+    screen.size = vec2(1180.0, 1400.0);
+    screen.settle();
+    screen
 }
 
 #[track_caller]
@@ -57,56 +103,46 @@ impl Rig {
         let one = one_at_a_time();
         AHEAD.store(0, Ordering::Relaxed);
         let root = tempfile::tempdir().unwrap();
-        let (tx, events) = std::sync::mpsc::channel();
-        let config = Config {
-            plugins_dir: root.path().join("plugins"),
-            logs_dir: root.path().join("logs"),
-            web_helper: None,
-            node: None,
-            wine: None,
-            runtimes_dir: root.path().join("runtimes"),
-            provenance_dir: root.path().join("installs"),
-            guard: None,
-            app: AppInfo {
-                language: "en".into(),
-                platform_version: String::new(),
-                font: String::new(),
-            },
-            dev: Some(DevConfig {
-                links: root.path().join("dev-plugins.json"),
-                run_dir: root.path().join("dev"),
-            }),
-        };
-        let host = Host::start(config, tx).unwrap();
         let mut profile = Profile::new("Test", deckly_core::DeviceKind::Mk2);
         let key = KeyConfig::new(format!("{COMMUNITY}.action0"), serde_json::json!({"a": 1}));
         profile.pages[0].keys.insert(3, key);
         let mut state = State::new(vec![], Settings::default());
         state.profiles.push(profile);
         let state: Shared = Arc::new(Mutex::new(state));
-        let (runtime, _) = std::sync::mpsc::channel();
-        plugins::start(
-            state.clone(),
-            runtime,
-            host.clone(),
-            events,
-            Arc::new(|| {}),
-        );
-        let source = market.source_at(clock);
-        let updates =
-            Updates::with_clock(Some(source.clone()), state.clone(), Arc::new(|| {}), clock);
-        let manager = Manager::new(Some(host.clone()), state.clone(), updates);
-        let mut screen = Screen::with(Some(source), manager);
-        screen.size = vec2(1180.0, 1400.0);
-        screen.settle();
+        let host = start_host(root.path(), &state);
+        let screen = open_window(&market, &host, &state);
         Self {
             screen,
             market,
             host,
             state,
             root,
+            generation: 1,
             _one: one,
         }
+    }
+
+    /// Deckly ends and starts again.
+    fn restart(&mut self) {
+        self.host.shutdown();
+        self.host = start_host(self.root.path(), &self.state);
+        self.screen = open_window(&self.market, &self.host, &self.state);
+    }
+
+    /// Serves the fixture's catalog as it is now. The window does not know.
+    fn publish(&mut self) {
+        self.generation += 1;
+        let generation = self.generation;
+        let fixture = &self.market.fixture;
+        let files = fixture.publish(&self.market.authority, |edition| {
+            edition.generation = generation;
+            edition.revision = generation;
+            edition.expires += Duration::from_secs(28 * 24 * 60 * 60);
+        });
+        for (path, bytes) in &fixture.packages {
+            self.market.packages.put(path, Serve::File(bytes.clone()));
+        }
+        *self.market.served.lock().unwrap() = Some(files);
     }
 
     /// Presses the button or switch with this text, the one in front.
@@ -602,3 +638,6 @@ fn not_answering_the_question_removes_nothing() {
     assert!(rig.screen.window.manager.all_tasks().is_empty());
     assert_eq!(rig.status(COMMUNITY), Some(Status::Running));
 }
+
+#[path = "updating.rs"]
+mod updating;

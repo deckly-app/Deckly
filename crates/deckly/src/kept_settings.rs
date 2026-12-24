@@ -98,7 +98,7 @@ pub fn save(
 
 /// Only references to secrets are ever in the settings. Should a value have
 /// got in there all the same, it goes no further.
-fn without_secrets(settings: &mut Value, form: Option<&Form>) {
+pub(crate) fn without_secrets(settings: &mut Value, form: Option<&Form>) {
     let Some((form, map)) = form.zip(settings.as_object_mut()) else {
         return;
     };

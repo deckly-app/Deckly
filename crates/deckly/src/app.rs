@@ -1245,11 +1245,17 @@ impl App {
                 }
             } else if ui.button(format!("{}  Uninstall", icon::TRASH)).clicked() {
                 let host = host.clone();
+                let updates = self.background.plugin_updates.clone();
                 let state = self.state.clone();
                 let (id, name) = (p.id.clone(), p.name.clone());
                 std::thread::spawn(move || {
                     let text = match host.remove(&id) {
-                        Ok(()) => format!("{name} was uninstalled"),
+                        Ok(()) => {
+                            // They belong to a version that is gone too.
+                            crate::kept_settings::forget(&id);
+                            updates.forget_left(&id);
+                            format!("{name} was uninstalled")
+                        }
                         Err(e) => format!("Cannot uninstall {name}: {e}"),
                     };
                     runtime::lock(&state).notify(text);

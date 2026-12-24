@@ -2,8 +2,6 @@
 
 #[cfg(unix)]
 mod changes;
-#[cfg(unix)]
-mod updating;
 
 use super::source::tests::TestHost;
 use super::*;
