@@ -251,8 +251,10 @@ pub fn package(
     zip.finish().map(|out| out.into_inner()).unwrap_or_default()
 }
 
-/// What a [`Server`] answers for a path.
+/// What a [`Server`] answers for a path. The example that serves a catalog
+/// uses only the first ones.
 #[derive(Clone)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub enum Serve {
     File(Vec<u8>),
     /// Slowly: this many bytes a second.
