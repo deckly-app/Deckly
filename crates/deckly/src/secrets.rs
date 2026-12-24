@@ -12,6 +12,21 @@
 //! the way to the plugin, and [`keep`] takes them out of settings a plugin
 //! sends back.
 //!
+//! Secrets belong to a plugin as one [`Origin`] provides it ([`Owner`]): a
+//! Marketplace publisher, a copy installed by hand, or a development link.
+//! Each origin keeps its values under names of its own, and only one origin
+//! of a plugin may use secrets at a time: the first to ask, then whichever
+//! the user allows ([`Vault::allow`]). A copy from another origin gets no
+//! values, and cannot store any, until the user allows it; then it starts
+//! with none of its own and never sees the other origin's, which stay kept
+//! for that origin. Which origin may use a plugin's secrets is kept in
+//! `secret-access.json` next to the fallback file.
+//!
+//! Secrets stored before origins were told apart keep their old names and
+//! belong to the copy installed by hand, or to the development link of a
+//! plugin that was linked when this Deckly first ran, so the copy that used
+//! them goes on using them.
+//!
 //! The editor never waits for the store: [`Vault::peek`] answers from the
 //! cache and reads a missing value on the secrets thread, and
 //! [`Vault::set_later`] puts a new value into the cache at once and writes it
@@ -19,10 +34,12 @@
 //! and leaves a message for the form ([`Vault::take_write_error`]).
 
 use crate::os::secrets::{self as system, Name};
+pub use deckly_plugin_host::Origin;
 use deckly_plugin_host::manifest::valid_uuid;
 use deckly_plugin_host::proto::Form;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -32,6 +49,10 @@ use std::time::{Duration, Instant};
 pub const MARK: &str = "deckly_secret";
 /// The fallback file's name in the data folder.
 const FILE: &str = "secrets.json";
+/// Which origin of each plugin may use its secrets, in the data folder.
+const ACCESS_FILE: &str = "secret-access.json";
+/// An access file larger than this is not read.
+const MAX_ACCESS_BYTES: u64 = 1024 * 1024;
 /// A fallback file larger than this is not read.
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
 /// A secret longer than this is refused.
@@ -89,9 +110,216 @@ pub enum Peek {
     Failed(String),
     /// Being read; ask again on a later frame.
     Loading,
+    /// Kept from this copy of the plugin, and why.
+    Withheld(String),
 }
 
+/// Whose secrets: a plugin, as the copy from `origin` provides it. `None`
+/// while the origin of the running copy is not known; such an owner gets
+/// no secrets.
+#[derive(Clone, Copy, Debug)]
+pub struct Owner<'a> {
+    pub plugin: &'a str,
+    pub origin: Option<&'a Origin>,
+}
+
+impl<'a> Owner<'a> {
+    pub fn new(plugin: &'a str, origin: Option<&'a Origin>) -> Self {
+        Self { plugin, origin }
+    }
+}
+
+/// The plugin and the name a secret is stored under.
 type Slot = (String, String);
+
+/// The names an origin's secrets are stored under start with this, but for
+/// the origin that owns the names from before origins were told apart.
+fn scope(origin: &Origin) -> String {
+    match origin {
+        Origin::Marketplace { publisher } => format!("marketplace.{publisher}"),
+        Origin::Manual => "manual".into(),
+        Origin::Development => "development".into(),
+    }
+}
+
+/// A name a secret is stored under: `<id>`, or `<scope>/<id>`.
+fn valid_stored(name: &str) -> bool {
+    match name.split_once('/') {
+        Some((scope, id)) => valid_uuid(scope) && valid_id(id),
+        None => valid_id(name),
+    }
+}
+
+/// Which origin of a plugin may use its secrets.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+struct Grant {
+    /// [`Origin::key`] of the origin allowed; none before any asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    allowed: Option<String>,
+    /// The origin whose secrets have names without a scope; none for the
+    /// copy installed by hand.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    legacy: Option<String>,
+}
+
+impl Grant {
+    fn legacy(&self) -> &str {
+        self.legacy.as_deref().unwrap_or("manual")
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct AccessFile {
+    format: u32,
+    plugins: BTreeMap<String, Grant>,
+}
+
+/// The grants of every plugin, and where they are kept.
+struct Access {
+    /// `None`: nowhere, so nothing is allowed that would have to be
+    /// remembered.
+    file: Option<PathBuf>,
+    plugins: BTreeMap<String, Grant>,
+    /// Why the file cannot be used; then no secret is given out.
+    broken: Option<String>,
+}
+
+impl Access {
+    /// Reads the access file. Without one, Deckly ran without origins
+    /// before (or never ran): the secrets of plugins linked for development
+    /// now (`linked`) are theirs.
+    fn open(file: Option<PathBuf>, linked: impl FnOnce() -> Vec<String>) -> Self {
+        let mut access = Self {
+            file,
+            plugins: BTreeMap::new(),
+            broken: None,
+        };
+        let Some(path) = access.file.clone() else {
+            return access;
+        };
+        match read_access(&path) {
+            Ok(Some(plugins)) => access.plugins = plugins,
+            Ok(None) => {
+                for id in linked().into_iter().filter(|id| valid_uuid(id)) {
+                    let legacy = Some(Origin::Development.key());
+                    access.plugins.insert(
+                        id,
+                        Grant {
+                            allowed: None,
+                            legacy,
+                        },
+                    );
+                }
+                if let Err(e) = access.save() {
+                    access.broken = Some(e);
+                }
+            }
+            Err(e) => access.broken = Some(e),
+        }
+        access
+    }
+
+    fn save(&self) -> Result<(), String> {
+        let Some(file) = &self.file else {
+            return Ok(());
+        };
+        let all = AccessFile {
+            format: 1,
+            plugins: self.plugins.clone(),
+        };
+        let text = serde_json::to_string(&all).map_err(|e| e.to_string())?;
+        write_private(file, &text)
+    }
+
+    /// The scope of an owner's secrets: `Ok(None)` for names without one.
+    /// The first origin to ask is allowed.
+    fn scope(&mut self, owner: Owner<'_>, ask: bool) -> Result<Option<String>, String> {
+        if let Some(why) = &self.broken {
+            return Err(format!("Saved secrets are not available: {why}"));
+        }
+        let origin = owner
+            .origin
+            .ok_or("Saved secrets are given out once the plugin has started.")?;
+        let key = origin.key();
+        let remembered = self.file.is_some();
+        let grant = self.plugins.entry(owner.plugin.to_owned()).or_default();
+        let allowed = match &grant.allowed {
+            Some(allowed) => allowed.clone(),
+            // Nowhere to remember a choice: only what was always allowed.
+            None if !remembered => grant.legacy().to_owned(),
+            None if !ask => key.clone(),
+            None => {
+                grant.allowed = Some(key.clone());
+                if let Err(e) = self.save() {
+                    eprintln!("deckly: cannot remember which plugin copy may use secrets: {e}");
+                }
+                key.clone()
+            }
+        };
+        if allowed != key {
+            let owner = Origin::from_key(&allowed)
+                .map_or_else(|| "another copy".to_owned(), |o| o.to_string());
+            return Err(format!(
+                "Its saved secrets belong to {owner}, and this copy is {origin}. Deckly keeps \
+                 them, but gives this copy none until you allow it to use secrets of its own."
+            ));
+        }
+        let grant = self.plugins.get(owner.plugin);
+        let legacy = grant.map_or("manual", Grant::legacy);
+        Ok((legacy != key).then(|| scope(origin)))
+    }
+
+    fn allow(&mut self, owner: Owner<'_>) -> Result<(), String> {
+        if let Some(why) = &self.broken {
+            return Err(why.clone());
+        }
+        let origin = owner.origin.ok_or("the plugin has not started")?;
+        if self.file.is_none() {
+            return Err("Deckly has no data folder to remember this in".into());
+        }
+        let grant = self.plugins.entry(owner.plugin.to_owned()).or_default();
+        let before = grant.allowed.replace(origin.key());
+        self.save().inspect_err(|_| {
+            if let Some(g) = self.plugins.get_mut(owner.plugin) {
+                g.allowed = before;
+            }
+        })
+    }
+}
+
+fn read_access(file: &Path) -> Result<Option<BTreeMap<String, Grant>>, String> {
+    let text = match read_bounded(file, MAX_ACCESS_BYTES) {
+        Ok(Some(text)) => text,
+        Ok(None) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let all: AccessFile =
+        serde_json::from_str(&text).map_err(|_| format!("{} is not valid", file.display()))?;
+    let known = |key: &Option<String>| key.as_deref().is_none_or(|k| Origin::from_key(k).is_some());
+    let valid = all.format == 1
+        && all
+            .plugins
+            .iter()
+            .all(|(id, g)| valid_uuid(id) && known(&g.allowed) && known(&g.legacy));
+    if !valid {
+        return Err(format!("{} is not one Deckly wrote", file.display()));
+    }
+    Ok(Some(all.plugins))
+}
+
+/// The plugins linked for development, from the plugin tool's link file.
+fn linked_plugins() -> Vec<String> {
+    use deckly_plugin_host::proto::dev;
+    let Some(file) = crate::store::config_dir().map(|d| d.join(dev::LINKS_FILE)) else {
+        return Vec::new();
+    };
+    let Ok(Some(text)) = read_bounded(&file, dev::MAX_LINKS_BYTES as u64) else {
+        return Vec::new();
+    };
+    dev::Links::parse(text.as_bytes())
+        .map(|links| links.plugins.into_keys().collect())
+        .unwrap_or_default()
+}
 
 pub struct Vault {
     backend: Backend,
@@ -100,10 +328,13 @@ pub struct Vault {
     io: Mutex<()>,
     /// Why the system's store is not used; shown under secret fields.
     fallback: Option<String>,
-    /// Values read or written, by plugin and id; `None` is known missing.
-    cache: Mutex<HashMap<(String, String), Option<String>>>,
+    /// Which origin of each plugin may use its secrets.
+    access: Mutex<Access>,
+    /// Values read or written, by plugin and stored name; `None` is known
+    /// missing.
+    cache: Mutex<HashMap<Slot, Option<String>>>,
     /// Reads that failed, with when and why.
-    failed: Mutex<HashMap<(String, String), (Instant, String)>>,
+    failed: Mutex<HashMap<Slot, (Instant, String)>>,
     /// Slots being read or written on the secrets thread.
     busy: Mutex<HashMap<Slot, usize>>,
     /// Writes that failed, until a form shows them.
@@ -171,33 +402,36 @@ impl Vault {
     fn open() -> Self {
         let Some(file) = fallback_file() else {
             // No data folder: nothing can be kept but by the system.
-            return Self::with(Backend::System, None);
+            let access = Access::open(None, Vec::new);
+            return Self::with(Backend::System, None, access);
         };
+        let access = Access::open(Some(file.with_file_name(ACCESS_FILE)), linked_plugins);
         // Tests never touch the user's keyring.
         if cfg!(test) {
-            return Self::with(Backend::File(file), Some("tests".into()));
+            return Self::with(Backend::File(file), Some("tests".into()), access);
         }
         if std::env::var_os("DECKLY_SECRET_STORE").is_some_and(|v| v == "file") {
             let why = "DECKLY_SECRET_STORE is set to file".to_owned();
-            return Self::with(Backend::File(file), Some(why));
+            return Self::with(Backend::File(file), Some(why), access);
         }
         match system::probe() {
             Ok(()) => match migrate(&file) {
-                Ok(()) => Self::with(Backend::System, None),
+                Ok(()) => Self::with(Backend::System, None, access),
                 Err(e) => {
                     let why = format!("the secrets in {} could not be moved: {e}", file.display());
-                    Self::with(Backend::File(file), Some(why))
+                    Self::with(Backend::File(file), Some(why), access)
                 }
             },
-            Err(e) => Self::with(Backend::File(file), Some(e)),
+            Err(e) => Self::with(Backend::File(file), Some(e), access),
         }
     }
 
-    fn with(backend: Backend, fallback: Option<String>) -> Self {
+    fn with(backend: Backend, fallback: Option<String>, access: Access) -> Self {
         Self {
             backend,
             io: Mutex::new(()),
             fallback,
+            access: Mutex::new(access),
             cache: Mutex::new(HashMap::new()),
             failed: Mutex::new(HashMap::new()),
             busy: Mutex::new(HashMap::new()),
@@ -205,10 +439,19 @@ impl Vault {
         }
     }
 
-    /// A vault that keeps its secrets in `file`, for tests.
+    /// A vault that keeps its secrets in `file`, for tests, and which
+    /// origin may use them next to it; `linked` stands for the plugins
+    /// linked when there is no access file yet.
     #[cfg(test)]
     pub fn in_file(file: PathBuf) -> Self {
-        Self::with(Backend::File(file), Some("tests".into()))
+        Self::in_file_linked(file, &[])
+    }
+
+    #[cfg(test)]
+    fn in_file_linked(file: PathBuf, linked: &[&str]) -> Self {
+        let linked = linked.iter().map(|s| s.to_string()).collect();
+        let access = Access::open(Some(file.with_file_name(ACCESS_FILE)), || linked);
+        Self::with(Backend::File(file), Some("tests".into()), access)
     }
 
     /// Why secrets are kept in Deckly's own file rather than the system's
@@ -217,12 +460,40 @@ impl Vault {
         self.fallback.as_deref()
     }
 
-    /// A secret's value; `Ok(None)` when there is none.
-    pub fn get(&self, plugin: &str, id: &str) -> Result<Option<String>, String> {
-        if !valid_uuid(plugin) || !valid_id(id) {
+    /// Why a copy of a plugin gets none of the plugin's saved secrets;
+    /// `None` when it does (or will, as the first to ask).
+    pub fn withheld(&self, owner: Owner<'_>) -> Option<String> {
+        lock(&self.access).scope(owner, false).err()
+    }
+
+    /// Lets the copy `owner` use secrets of its own from now on; the other
+    /// origin's stay kept but out of its reach.
+    pub fn allow(&self, owner: Owner<'_>) -> Result<(), String> {
+        if !valid_uuid(owner.plugin) {
+            return Err("not a known plugin".into());
+        }
+        lock(&self.access).allow(owner)
+    }
+
+    /// Where an owner's secret is stored, or why the owner may not have it.
+    fn slot(&self, owner: Owner<'_>, id: &str) -> Result<Slot, String> {
+        if !valid_uuid(owner.plugin) || !valid_id(id) {
             return Err("not a secret of a known plugin".into());
         }
-        let slot = (plugin.to_owned(), id.to_owned());
+        let name = match lock(&self.access).scope(owner, true)? {
+            Some(scope) => format!("{scope}/{id}"),
+            None => id.to_owned(),
+        };
+        Ok((owner.plugin.to_owned(), name))
+    }
+
+    /// A secret's value; `Ok(None)` when there is none.
+    pub fn get(&self, owner: Owner<'_>, id: &str) -> Result<Option<String>, String> {
+        let slot = self.slot(owner, id)?;
+        self.read_slot(slot)
+    }
+
+    fn read_slot(&self, slot: Slot) -> Result<Option<String>, String> {
         if let Some(v) = lock(&self.cache).get(&slot) {
             return Ok(v.clone());
         }
@@ -231,6 +502,7 @@ impl Vault {
         {
             return Err(why.clone());
         }
+        let (plugin, id) = (&slot.0, &slot.1);
         let name = Name { plugin, id };
         let read = {
             let _io = lock(&self.io);
@@ -254,22 +526,20 @@ impl Vault {
     }
 
     /// Stores a value; an empty one removes the secret.
-    pub fn set(&self, plugin: &str, id: &str, value: &str) -> Result<(), String> {
+    pub fn set(&self, owner: Owner<'_>, id: &str, value: &str) -> Result<(), String> {
         if value.len() > MAX_SECRET_BYTES {
             return Err(format!("Use at most {MAX_SECRET_BYTES} bytes."));
         }
-        if !valid_uuid(plugin) || !valid_id(id) {
-            return Err("not a secret of a known plugin".into());
-        }
-        self.write(plugin, id, value)?;
-        let slot = (plugin.to_owned(), id.to_owned());
+        let slot = self.slot(owner, id)?;
+        self.write(&slot, value)?;
         lock(&self.failed).remove(&slot);
         lock(&self.cache).insert(slot, (!value.is_empty()).then(|| value.to_owned()));
         Ok(())
     }
 
     /// Writes to the store itself, without touching the cache.
-    fn write(&self, plugin: &str, id: &str, value: &str) -> Result<(), String> {
+    fn write(&self, slot: &Slot, value: &str) -> Result<(), String> {
+        let (plugin, id) = (&slot.0, &slot.1);
         let name = Name { plugin, id };
         let _io = lock(&self.io);
         match (&self.backend, value.is_empty()) {
@@ -281,8 +551,11 @@ impl Vault {
 
     /// A secret from the cache, never waiting: one not read yet is read on
     /// the secrets thread and is `Loading` until then.
-    pub fn peek(&'static self, plugin: &str, id: &str) -> Peek {
-        let slot = (plugin.to_owned(), id.to_owned());
+    pub fn peek(&'static self, owner: Owner<'_>, id: &str) -> Peek {
+        let slot = match self.slot(owner, id) {
+            Ok(slot) => slot,
+            Err(why) => return Peek::Withheld(why),
+        };
         if let Some(v) = lock(&self.cache).get(&slot) {
             return Peek::Ready(v.clone());
         }
@@ -297,7 +570,7 @@ impl Vault {
         let job_slot = slot.clone();
         self.start(slot.clone());
         let read = run_later(Box::new(move || {
-            let _ = self.get(&job_slot.0, &job_slot.1);
+            let _ = self.read_slot(job_slot.clone());
             self.finish(&job_slot);
         }));
         match read {
@@ -312,14 +585,11 @@ impl Vault {
     /// Stores a value without waiting: the cache has it at once, so the
     /// plugin and the form see it, and the store gets it on the secrets
     /// thread. An empty value removes the secret.
-    pub fn set_later(&'static self, plugin: &str, id: &str, value: &str) -> Result<(), String> {
+    pub fn set_later(&'static self, owner: Owner<'_>, id: &str, value: &str) -> Result<(), String> {
         if value.len() > MAX_SECRET_BYTES {
             return Err(format!("Use at most {MAX_SECRET_BYTES} bytes."));
         }
-        if !valid_uuid(plugin) || !valid_id(id) {
-            return Err("not a secret of a known plugin".into());
-        }
-        let slot: Slot = (plugin.to_owned(), id.to_owned());
+        let slot = self.slot(owner, id)?;
         let stored = (!value.is_empty()).then(|| value.to_owned());
         // Into the cache before the job can run, so a failed write finds it.
         let previous = lock(&self.cache).insert(slot.clone(), stored.clone());
@@ -327,8 +597,7 @@ impl Vault {
         let job_slot = slot.clone();
         let job_value = stored.clone();
         let queued = run_later(Box::new(move || {
-            let (plugin, id) = (&job_slot.0, &job_slot.1);
-            let written = self.write(plugin, id, job_value.as_deref().unwrap_or_default());
+            let written = self.write(&job_slot, job_value.as_deref().unwrap_or_default());
             match written {
                 Ok(()) => {
                     lock(&self.write_errors).remove(&job_slot);
@@ -360,8 +629,9 @@ impl Vault {
     }
 
     /// Why the last write of a secret failed, once.
-    pub fn take_write_error(&self, plugin: &str, id: &str) -> Option<String> {
-        lock(&self.write_errors).remove(&(plugin.to_owned(), id.to_owned()))
+    pub fn take_write_error(&self, owner: Owner<'_>, id: &str) -> Option<String> {
+        let slot = self.slot(owner, id).ok()?;
+        lock(&self.write_errors).remove(&slot)
     }
 
     /// Whether a read or write is still running on the secrets thread.
@@ -386,27 +656,35 @@ impl Vault {
 
 /// The fallback file: `{"plugin id": {"secret id": "value"}}`.
 fn read_file(file: &Path) -> Result<Map<String, Value>, String> {
+    let Some(text) = read_bounded(file, MAX_FILE_BYTES)? else {
+        return Ok(Map::new());
+    };
+    match serde_json::from_str::<Value>(&text) {
+        Ok(Value::Object(all)) => Ok(all),
+        _ => Err(format!("{} is not valid", file.display())),
+    }
+}
+
+/// A text file of at most `max` bytes; `None` when there is none.
+fn read_bounded(file: &Path, max: u64) -> Result<Option<String>, String> {
     let len = match std::fs::metadata(file) {
         Ok(m) => m.len(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("cannot read {}: {e}", file.display())),
     };
-    if len > MAX_FILE_BYTES {
+    if len > max {
         return Err(format!("{} is too large", file.display()));
     }
     // The file may grow after the size check.
     use std::io::Read;
     let mut text = String::new();
     std::fs::File::open(file)
-        .and_then(|f| f.take(MAX_FILE_BYTES + 1).read_to_string(&mut text))
+        .and_then(|f| f.take(max + 1).read_to_string(&mut text))
         .map_err(|e| format!("cannot read {}: {e}", file.display()))?;
-    if text.len() as u64 > MAX_FILE_BYTES {
+    if text.len() as u64 > max {
         return Err(format!("{} is too large", file.display()));
     }
-    match serde_json::from_str::<Value>(&text) {
-        Ok(Value::Object(all)) => Ok(all),
-        _ => Err(format!("{} is not valid", file.display())),
-    }
+    Ok(Some(text))
 }
 
 fn file_value(all: &Map<String, Value>, plugin: &str, id: &str) -> Option<String> {
@@ -466,7 +744,7 @@ fn migrate(file: &Path) -> Result<(), String> {
             .filter(|_| valid_uuid(plugin))
             .ok_or("it holds an entry Deckly did not write")?;
         for (id, value) in values {
-            if !valid_id(id) || value.as_str().is_none_or(|v| v.len() > MAX_SECRET_BYTES) {
+            if !valid_stored(id) || value.as_str().is_none_or(|v| v.len() > MAX_SECRET_BYTES) {
                 return Err("it holds an entry Deckly did not write".into());
             }
         }
@@ -487,13 +765,14 @@ fn migrate(file: &Path) -> Result<(), String> {
 /// Puts secret values in place of the references in a Deckly plugin's
 /// settings, on their way to the plugin. A secret that cannot be read
 /// reaches the plugin as an empty string.
-pub fn reveal(vault: &Vault, plugin: &str, settings: &mut Value) {
+/// A copy whose origin may not use the plugin's secrets gets empty strings.
+pub fn reveal(vault: &Vault, owner: Owner<'_>, settings: &mut Value) {
     let Some(map) = settings.as_object_mut() else {
         return;
     };
     for value in map.values_mut() {
         if let Some(id) = reference_id(value) {
-            let secret = vault.get(plugin, id).ok().flatten().unwrap_or_default();
+            let secret = vault.get(owner, id).ok().flatten().unwrap_or_default();
             *value = Value::String(secret);
         }
     }
@@ -503,11 +782,12 @@ pub fn reveal(vault: &Vault, plugin: &str, settings: &mut Value) {
 /// sent (`new`), stores them, and leaves references in their place. `old`
 /// is what Deckly held before, so a key keeps its reference. A value equal
 /// to the stored one, or one sent while the store could not be read, does
-/// not overwrite the store. `make_id` names a secret that has no reference
+/// not overwrite the store, and neither does one from a copy that may not
+/// use the plugin's secrets. `make_id` names a secret that has no reference
 /// yet.
 pub fn keep(
     vault: &Vault,
-    plugin: &str,
+    owner: Owner<'_>,
     form: &Form,
     old: &Value,
     new: &mut Value,
@@ -530,14 +810,15 @@ pub fn keep(
                     }
                     None => make_id(key),
                 };
-                match vault.get(plugin, &id) {
+                match vault.get(owner, &id) {
                     Ok(stored) if stored.as_deref().unwrap_or_default() == text => {}
                     Ok(_) => {
-                        if let Err(e) = vault.set(plugin, &id, &text) {
+                        if let Err(e) = vault.set(owner, &id, &text) {
                             result = Err(e);
                         }
                     }
-                    // What the plugin holds may be the empty stand-in.
+                    // What the plugin holds may be the empty stand-in, and
+                    // a copy that may not have the secret may not set it.
                     Err(_) => {}
                 }
                 map.insert(key.to_owned(), reference(&id));
@@ -561,7 +842,7 @@ pub fn keep(
 /// the settings. An empty value removes the secret but keeps the reference.
 pub fn store_typed(
     vault: &'static Vault,
-    plugin: &str,
+    owner: Owner<'_>,
     settings: &mut Value,
     key: &str,
     value: &str,
@@ -571,7 +852,7 @@ pub fn store_typed(
         .get(key)
         .and_then(reference_id)
         .map_or_else(|| make_id(key), str::to_owned);
-    vault.set_later(plugin, &id, value)?;
+    vault.set_later(owner, &id, value)?;
     if !settings.is_object() {
         *settings = Value::Object(Map::new());
     }
@@ -583,11 +864,11 @@ pub fn store_typed(
 
 /// The value of a secret field as the form shows it, without waiting;
 /// `Loading` while the vault itself is being set up.
-pub fn typed(vault: Option<&'static Vault>, plugin: &str, settings: &Value, key: &str) -> Peek {
+pub fn typed(vault: Option<&'static Vault>, owner: Owner<'_>, settings: &Value, key: &str) -> Peek {
     match (settings.get(key).and_then(reference_id), vault) {
         (None, _) => Peek::Ready(None),
         (Some(_), None) => Peek::Loading,
-        (Some(id), Some(vault)) => vault.peek(plugin, id),
+        (Some(id), Some(vault)) => vault.peek(owner, id),
     }
 }
 
@@ -596,6 +877,13 @@ mod tests {
     use super::*;
 
     const PLUGIN: &str = "com.example.obs";
+    static MANUAL: Origin = Origin::Manual;
+    static DEV: Origin = Origin::Development;
+    /// The copy installed by hand, which owns the names from before.
+    const OWNER: Owner<'static> = Owner {
+        plugin: PLUGIN,
+        origin: Some(&MANUAL),
+    };
 
     fn form() -> Form {
         serde_json::from_value(json!({"fields": [
@@ -627,14 +915,14 @@ mod tests {
     #[test]
     fn the_fallback_file_keeps_secrets_for_the_user_only() {
         let (vault, file) = temp_vault("file");
-        assert_eq!(vault.get(PLUGIN, "a").unwrap(), None);
-        vault.set(PLUGIN, "a", "hunter2").unwrap();
-        vault.set(PLUGIN, "b", "other").unwrap();
+        assert_eq!(vault.get(OWNER, "a").unwrap(), None);
+        vault.set(OWNER, "a", "hunter2").unwrap();
+        vault.set(OWNER, "b", "other").unwrap();
         // A fresh vault reads the same file.
         let again = Vault::in_file(file.clone());
-        assert_eq!(again.get(PLUGIN, "a").unwrap().as_deref(), Some("hunter2"));
-        again.set(PLUGIN, "a", "").unwrap();
-        assert_eq!(Vault::in_file(file.clone()).get(PLUGIN, "a").unwrap(), None);
+        assert_eq!(again.get(OWNER, "a").unwrap().as_deref(), Some("hunter2"));
+        again.set(OWNER, "a", "").unwrap();
+        assert_eq!(Vault::in_file(file.clone()).get(OWNER, "a").unwrap(), None);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -642,18 +930,22 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
         // Bad names and huge values are refused.
-        assert!(vault.set("../x", "a", "v").is_err());
-        assert!(vault.set(PLUGIN, "../a", "v").is_err());
         assert!(
             vault
-                .set(PLUGIN, "a", &"x".repeat(MAX_SECRET_BYTES + 1))
+                .set(Owner::new("../x", Some(&MANUAL)), "a", "v")
+                .is_err()
+        );
+        assert!(vault.set(OWNER, "../a", "v").is_err());
+        assert!(
+            vault
+                .set(OWNER, "a", &"x".repeat(MAX_SECRET_BYTES + 1))
                 .is_err()
         );
         // A broken file is an error, not a crash, and is not overwritten.
         std::fs::write(&file, "not json").unwrap();
         let broken = Vault::in_file(file.clone());
-        assert!(broken.get(PLUGIN, "z").is_err());
-        assert!(broken.set(PLUGIN, "z", "v").is_err());
+        assert!(broken.get(OWNER, "z").is_err());
+        assert!(broken.set(OWNER, "z", "v").is_err());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "not json");
     }
 
@@ -662,64 +954,68 @@ mod tests {
         let (vault, _) = temp_vault("refs");
         let ids = |_: &str| "id-1".to_owned();
         let mut settings = json!({"address": "localhost"});
-        store_typed(vault, PLUGIN, &mut settings, "password", "pw", &ids).unwrap();
+        store_typed(vault, OWNER, &mut settings, "password", "pw", &ids).unwrap();
         assert_eq!(
             settings,
             json!({"address": "localhost", "password": {MARK: "id-1"}})
         );
         assert!(!settings.to_string().contains("pw\""));
         assert_eq!(
-            typed(Some(vault), PLUGIN, &settings, "password"),
+            typed(Some(vault), OWNER, &settings, "password"),
             Peek::Ready(Some("pw".into()))
         );
         // The plugin sees the value...
         let mut shown = settings.clone();
-        reveal(vault, PLUGIN, &mut shown);
+        reveal(vault, OWNER, &mut shown);
         assert_eq!(shown, json!({"address": "localhost", "password": "pw"}));
         // ...and only the plugin it belongs to.
         let mut other = settings.clone();
-        reveal(vault, "com.example.other", &mut other);
+        reveal(
+            vault,
+            Owner::new("com.example.other", Some(&MANUAL)),
+            &mut other,
+        );
         assert_eq!(other["password"], "");
         // What the plugin sends back loses the value again.
         let mut back = json!({"address": "remote", "password": "pw"});
-        keep(vault, PLUGIN, &form(), &settings, &mut back, &ids).unwrap();
+        keep(vault, OWNER, &form(), &settings, &mut back, &ids).unwrap();
         assert_eq!(
             back,
             json!({"address": "remote", "password": {MARK: "id-1"}})
         );
         // A new value from the plugin is stored under the same reference.
         let mut changed = json!({"password": "new"});
-        keep(vault, PLUGIN, &form(), &settings, &mut changed, &ids).unwrap();
+        keep(vault, OWNER, &form(), &settings, &mut changed, &ids).unwrap();
         assert_eq!(changed["password"], json!({MARK: "id-1"}));
-        assert_eq!(vault.get(PLUGIN, "id-1").unwrap().as_deref(), Some("new"));
+        assert_eq!(vault.get(OWNER, "id-1").unwrap().as_deref(), Some("new"));
         // Settings that leave the secret out keep the reference.
         let mut without = json!({"address": "x"});
-        keep(vault, PLUGIN, &form(), &settings, &mut without, &ids).unwrap();
+        keep(vault, OWNER, &form(), &settings, &mut without, &ids).unwrap();
         assert_eq!(without["password"], json!({MARK: "id-1"}));
         // A secret first set by the plugin gets a reference of its own.
         let fresh = |_: &str| "id-2".to_owned();
         let mut first = json!({"password": "from plugin"});
-        keep(vault, PLUGIN, &form(), &json!({}), &mut first, &fresh).unwrap();
+        keep(vault, OWNER, &form(), &json!({}), &mut first, &fresh).unwrap();
         assert_eq!(first["password"], json!({MARK: "id-2"}));
         // Something that is not text never lands in the settings.
         let mut odd = json!({"password": 12});
-        keep(vault, PLUGIN, &form(), &json!({}), &mut odd, &fresh).unwrap();
+        keep(vault, OWNER, &form(), &json!({}), &mut odd, &fresh).unwrap();
         assert_eq!(odd, json!({}));
     }
 
     #[test]
     fn a_store_that_cannot_be_read_is_not_overwritten_by_the_stand_in() {
         let (vault, file) = temp_vault("unreadable");
-        vault.set(PLUGIN, "id-1", "real").unwrap();
+        vault.set(OWNER, "id-1", "real").unwrap();
         std::fs::write(&file, "broken").unwrap();
         let broken = Vault::in_file(file.clone());
         let settings = json!({"password": {MARK: "id-1"}});
         let mut shown = settings.clone();
-        reveal(&broken, PLUGIN, &mut shown);
+        reveal(&broken, OWNER, &mut shown);
         assert_eq!(shown["password"], "");
         // The plugin echoes the empty stand-in back.
         let mut echoed = shown.clone();
-        keep(&broken, PLUGIN, &form(), &settings, &mut echoed, &|_| {
+        keep(&broken, OWNER, &form(), &settings, &mut echoed, &|_| {
             "x".into()
         })
         .unwrap();
@@ -739,20 +1035,20 @@ mod tests {
     #[test]
     fn the_editor_reads_without_waiting() {
         let (vault, file) = temp_vault("peek");
-        vault.set(PLUGIN, "a", "hunter2").unwrap();
+        vault.set(OWNER, "a", "hunter2").unwrap();
         // A fresh vault has nothing cached: the first look starts a read.
         let fresh: &'static Vault = Box::leak(Box::new(Vault::in_file(file)));
-        assert_eq!(fresh.peek(PLUGIN, "a"), Peek::Loading);
+        assert_eq!(fresh.peek(OWNER, "a"), Peek::Loading);
         settle(fresh);
-        assert_eq!(fresh.peek(PLUGIN, "a"), Peek::Ready(Some("hunter2".into())));
-        assert_eq!(fresh.peek(PLUGIN, "none"), Peek::Loading);
+        assert_eq!(fresh.peek(OWNER, "a"), Peek::Ready(Some("hunter2".into())));
+        assert_eq!(fresh.peek(OWNER, "none"), Peek::Loading);
         settle(fresh);
-        assert_eq!(fresh.peek(PLUGIN, "none"), Peek::Ready(None));
+        assert_eq!(fresh.peek(OWNER, "none"), Peek::Ready(None));
         // No vault yet: loading, not a wait.
         let settings = json!({"password": {MARK: "a"}});
-        assert_eq!(typed(None, PLUGIN, &settings, "password"), Peek::Loading);
+        assert_eq!(typed(None, OWNER, &settings, "password"), Peek::Loading);
         assert_eq!(
-            typed(None, PLUGIN, &json!({}), "password"),
+            typed(None, OWNER, &json!({}), "password"),
             Peek::Ready(None)
         );
     }
@@ -760,19 +1056,23 @@ mod tests {
     #[test]
     fn a_secret_set_later_is_seen_at_once_and_stored_after() {
         let (vault, file) = temp_vault("later");
-        vault.set_later(PLUGIN, "a", "new").unwrap();
+        vault.set_later(OWNER, "a", "new").unwrap();
         // The plugin's settings filter sees the new value right away.
-        assert_eq!(vault.get(PLUGIN, "a").unwrap().as_deref(), Some("new"));
-        assert_eq!(vault.peek(PLUGIN, "a"), Peek::Ready(Some("new".into())));
+        assert_eq!(vault.get(OWNER, "a").unwrap().as_deref(), Some("new"));
+        assert_eq!(vault.peek(OWNER, "a"), Peek::Ready(Some("new".into())));
         settle(vault);
         let again = Vault::in_file(file);
-        assert_eq!(again.get(PLUGIN, "a").unwrap().as_deref(), Some("new"));
-        assert_eq!(vault.take_write_error(PLUGIN, "a"), None);
+        assert_eq!(again.get(OWNER, "a").unwrap().as_deref(), Some("new"));
+        assert_eq!(vault.take_write_error(OWNER, "a"), None);
         // Bad names and huge values are refused before anything is queued.
-        assert!(vault.set_later("../x", "a", "v").is_err());
         assert!(
             vault
-                .set_later(PLUGIN, "a", &"x".repeat(MAX_SECRET_BYTES + 1))
+                .set_later(Owner::new("../x", Some(&MANUAL)), "a", "v")
+                .is_err()
+        );
+        assert!(
+            vault
+                .set_later(OWNER, "a", &"x".repeat(MAX_SECRET_BYTES + 1))
                 .is_err()
         );
     }
@@ -780,15 +1080,15 @@ mod tests {
     #[test]
     fn a_failed_write_takes_its_value_back_and_says_why() {
         let (vault, file) = temp_vault("failed-write");
-        vault.set(PLUGIN, "a", "old").unwrap();
+        vault.set(OWNER, "a", "old").unwrap();
         std::fs::write(&file, "broken").unwrap();
-        vault.set_later(PLUGIN, "a", "new").unwrap();
+        vault.set_later(OWNER, "a", "new").unwrap();
         settle(vault);
-        assert!(vault.take_write_error(PLUGIN, "a").is_some());
+        assert!(vault.take_write_error(OWNER, "a").is_some());
         // Shown once, then gone.
-        assert_eq!(vault.take_write_error(PLUGIN, "a"), None);
+        assert_eq!(vault.take_write_error(OWNER, "a"), None);
         // The value that was not stored is not shown or sent as if it were.
-        assert_ne!(vault.peek(PLUGIN, "a"), Peek::Ready(Some("new".into())));
+        assert_ne!(vault.peek(OWNER, "a"), Peek::Ready(Some("new".into())));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "broken");
     }
 
@@ -813,6 +1113,134 @@ mod tests {
             assert!(migrate(&file).is_err(), "{bad}");
             assert!(file.exists());
         }
+    }
+
+    #[test]
+    fn another_origin_gets_none_of_the_secrets_until_allowed_and_then_only_its_own() {
+        let (vault, file) = temp_vault("origins");
+        let acme = Origin::marketplace("acme").unwrap();
+        let new = Owner::new(PLUGIN, Some(&acme));
+        let settings = json!({"password": {MARK: "id-1"}});
+        // The copy installed by hand stores a password.
+        vault.set(OWNER, "id-1", "hunter2").unwrap();
+        // A Marketplace copy with the same id gets none of it...
+        assert!(vault.withheld(new).is_some());
+        let mut shown = settings.clone();
+        reveal(vault, new, &mut shown);
+        assert_eq!(shown["password"], "");
+        assert!(matches!(vault.peek(new, "id-1"), Peek::Withheld(_)));
+        assert!(vault.get(new, "id-1").is_err());
+        // ...and stores nothing, neither through the form nor by itself.
+        assert!(vault.set_later(new, "id-1", "x").is_err());
+        assert!(vault.set(new, "id-1", "x").is_err());
+        let mut sent = json!({"password": "from the new copy"});
+        keep(vault, new, &form(), &settings, &mut sent, &|_| "x".into()).unwrap();
+        assert_eq!(sent, settings);
+        assert_eq!(
+            vault.get(OWNER, "id-1").unwrap().as_deref(),
+            Some("hunter2")
+        );
+
+        // Allowed, it starts with no secrets of its own.
+        vault.allow(new).unwrap();
+        assert_eq!(vault.withheld(new), None);
+        assert_eq!(vault.get(new, "id-1").unwrap(), None);
+        let mut shown = settings.clone();
+        reveal(vault, new, &mut shown);
+        assert_eq!(shown["password"], "");
+        vault.set(new, "id-1", "fresh").unwrap();
+        // The first copy's value is kept, out of reach of both.
+        assert!(vault.get(OWNER, "id-1").is_err());
+        let all = read_file(&file).unwrap();
+        assert_eq!(all[PLUGIN]["id-1"], "hunter2");
+        assert_eq!(all[PLUGIN]["marketplace.acme/id-1"], "fresh");
+
+        // Remembered after a restart; going back asks again, and then the
+        // first copy finds its own value.
+        let again = Vault::in_file(file.clone());
+        assert!(again.withheld(OWNER).is_some());
+        assert_eq!(again.get(new, "id-1").unwrap().as_deref(), Some("fresh"));
+        again.allow(OWNER).unwrap();
+        assert_eq!(
+            again.get(OWNER, "id-1").unwrap().as_deref(),
+            Some("hunter2")
+        );
+        assert!(again.get(new, "id-1").is_err());
+    }
+
+    #[test]
+    fn the_first_origin_to_ask_may_use_secrets_and_an_unknown_one_never() {
+        let (vault, _) = temp_vault("first");
+        let dev = Owner::new(PLUGIN, Some(&DEV));
+        assert!(vault.get(Owner::new(PLUGIN, None), "a").is_err());
+        assert_eq!(vault.withheld(dev), None);
+        vault.set(dev, "a", "v").unwrap();
+        assert!(vault.withheld(OWNER).is_some());
+        assert!(vault.allow(Owner::new(PLUGIN, None)).is_err());
+    }
+
+    #[test]
+    fn secrets_from_before_origins_stay_with_the_copy_that_used_them() {
+        let (_, file) = temp_vault("upgrade");
+        // As left by a Deckly that kept no access file.
+        std::fs::remove_file(file.with_file_name(ACCESS_FILE)).unwrap();
+        // Stored by plugin id alone, as before.
+        let before = json!({
+            PLUGIN: {"a": "by hand"},
+            "com.example.dev": {"a": "linked"},
+            "com.example.gone": {"a": "old"},
+        });
+        std::fs::write(&file, before.to_string()).unwrap();
+        let vault = Vault::in_file_linked(file.clone(), &["com.example.dev"]);
+        assert_eq!(vault.get(OWNER, "a").unwrap().as_deref(), Some("by hand"));
+        let linked = Owner::new("com.example.dev", Some(&DEV));
+        assert_eq!(vault.get(linked, "a").unwrap().as_deref(), Some("linked"));
+        // Decided once: a plugin linked later does not take them over.
+        let later = Vault::in_file_linked(file.clone(), &[PLUGIN]);
+        let dev = Owner::new(PLUGIN, Some(&DEV));
+        assert!(later.withheld(dev).is_some());
+        // A Marketplace copy of a plugin not installed then gets none of
+        // what is left of it; a copy installed by hand gets it back once
+        // the user allows it.
+        let acme = Origin::marketplace("acme").unwrap();
+        let fresh = Owner::new("com.example.gone", Some(&acme));
+        assert_eq!(later.get(fresh, "a").unwrap(), None);
+        let by_hand = Owner::new("com.example.gone", Some(&MANUAL));
+        assert!(later.get(by_hand, "a").is_err());
+        later.allow(by_hand).unwrap();
+        assert_eq!(later.get(by_hand, "a").unwrap().as_deref(), Some("old"));
+    }
+
+    #[test]
+    fn a_damaged_access_file_gives_out_nothing_and_is_kept() {
+        let (vault, file) = temp_vault("access-damaged");
+        vault.set(OWNER, "a", "v").unwrap();
+        let access = file.with_file_name(ACCESS_FILE);
+        for damaged in [
+            "{".to_owned(),
+            json!({"format": 1, "plugins": {PLUGIN: {"allowed": "someone"}}}).to_string(),
+            json!({"format": 1, "plugins": {"../x": {}}}).to_string(),
+        ] {
+            std::fs::write(&access, &damaged).unwrap();
+            let broken = Vault::in_file(file.clone());
+            assert!(broken.get(OWNER, "a").is_err());
+            assert!(broken.withheld(OWNER).is_some());
+            assert!(broken.allow(OWNER).is_err());
+            assert_eq!(std::fs::read_to_string(&access).unwrap(), damaged);
+        }
+    }
+
+    #[test]
+    fn stored_names_are_an_id_or_a_scope_and_an_id() {
+        assert!(valid_stored("a"));
+        assert!(valid_stored("marketplace.acme/a"));
+        assert!(!valid_stored("a/b/c"));
+        assert!(!valid_stored("../a"));
+        assert!(!valid_stored("/a"));
+        assert_eq!(
+            scope(&Origin::marketplace("Acme").unwrap()),
+            "marketplace.acme"
+        );
     }
 
     #[test]

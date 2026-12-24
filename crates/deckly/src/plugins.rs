@@ -17,7 +17,9 @@ use deckly_core::{DeviceKind, FeedbackMarks, KeyConfig, MarkStyle, Page};
 use deckly_device::ConnectedDevice;
 use deckly_plugin_host::manifest::{image_file, safe_join};
 use deckly_plugin_host::proto::Form;
-use deckly_plugin_host::{Command, Face, Host, HostEvent, ImageFormat, Instance, Status, protocol};
+use deckly_plugin_host::{
+    Command, Face, Host, HostEvent, ImageFormat, Instance, Origin, Status, protocol,
+};
 use image::RgbaImage;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -500,14 +502,16 @@ impl Worker {
                 let _ = self.runtime.send(Msg::PluginStarted(id));
             }
             HostEvent::Command {
-                plugin, command, ..
-            } => self.command(&plugin, command),
+                plugin,
+                origin,
+                command,
+            } => self.command(&plugin, origin.as_ref(), command),
             HostEvent::InspectorCommand {
                 plugin,
+                origin,
                 instance,
                 command,
-                ..
-            } => self.inspector_command(&plugin, &instance, command),
+            } => self.inspector_command(&plugin, origin.as_ref(), &instance, command),
         }
     }
 
@@ -616,7 +620,9 @@ impl Worker {
         self.redraw();
     }
 
-    fn command(&mut self, plugin: &str, command: Command) {
+    /// `origin` is that of the copy that sent the command: the secrets in
+    /// what it sends are that copy's.
+    fn command(&mut self, plugin: &str, origin: Option<&Origin>, command: Command) {
         match command {
             Command::SetTitle {
                 context,
@@ -731,7 +737,7 @@ impl Worker {
             Command::ShowAlert { context } => self.mark(plugin, &context, Mark::Alert),
             Command::ShowOk { context } => self.mark(plugin, &context, Mark::Ok),
             Command::SetSettings { context, settings } => {
-                if let Some(instance) = self.store_settings(plugin, &context, settings) {
+                if let Some(instance) = self.store_settings(plugin, origin, &context, settings) {
                     self.host
                         .send_to_inspector(&context, instance.event("didReceiveSettings"));
                 }
@@ -745,7 +751,8 @@ impl Worker {
                 }
             }
             Command::SetGlobalSettings { mut settings } => {
-                if let Err(e) = keep_global_secrets(&self.state, plugin, &mut settings) {
+                let owner = secrets::Owner::new(plugin, origin);
+                if let Err(e) = keep_global_secrets(&self.state, owner, &mut settings) {
                     self.log(plugin, &format!("a secret was not stored: {e}"));
                 }
                 self.save_global(plugin, &settings);
@@ -855,11 +862,17 @@ impl Worker {
         Ok(())
     }
 
-    fn inspector_command(&mut self, plugin: &str, instance: &Instance, command: Command) {
+    fn inspector_command(
+        &mut self,
+        plugin: &str,
+        origin: Option<&Origin>,
+        instance: &Instance,
+        command: Command,
+    ) {
         let context = &instance.context;
         match command {
             Command::SetSettings { settings, .. } => {
-                if let Some(updated) = self.store_settings(plugin, context, settings) {
+                if let Some(updated) = self.store_settings(plugin, origin, context, settings) {
                     self.host.send(plugin, updated.event("didReceiveSettings"));
                 }
             }
@@ -935,7 +948,13 @@ impl Worker {
 
     /// Saves new settings into the key's profile; returns the updated key
     /// as its plugin sees it.
-    fn store_settings(&self, plugin: &str, context: &str, mut settings: Value) -> Option<Instance> {
+    fn store_settings(
+        &self,
+        plugin: &str,
+        origin: Option<&Origin>,
+        context: &str,
+        mut settings: Value,
+    ) -> Option<Instance> {
         let s = runtime::lock(&self.state);
         let own = s.own_key(plugin, context)?;
         let form = s
@@ -949,7 +968,7 @@ impl Worker {
         if let Some(form) = form.filter(|f| f.secrets().next().is_some())
             && let Err(e) = secrets::keep(
                 secrets::vault(),
-                plugin,
+                secrets::Owner::new(plugin, origin),
                 &form,
                 &own.settings,
                 &mut settings,
@@ -1076,7 +1095,12 @@ fn set_for_states<T: Clone>(slots: &mut [Option<T>], state: Option<usize>, value
 
 /// Takes the secrets out of global settings a Deckly plugin sent, keeping
 /// references in the file instead.
-fn keep_global_secrets(state: &Shared, plugin: &str, settings: &mut Value) -> Result<(), String> {
+fn keep_global_secrets(
+    state: &Shared,
+    owner: secrets::Owner<'_>,
+    settings: &mut Value,
+) -> Result<(), String> {
+    let plugin = owner.plugin;
     let form = runtime::lock(state)
         .catalog
         .plugins
@@ -1086,7 +1110,7 @@ fn keep_global_secrets(state: &Shared, plugin: &str, settings: &mut Value) -> Re
     match form.filter(|f| f.secrets().next().is_some()) {
         Some(form) => secrets::keep(
             secrets::vault(),
-            plugin,
+            owner,
             &form,
             &load_global(plugin),
             settings,

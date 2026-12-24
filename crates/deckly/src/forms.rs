@@ -107,6 +107,8 @@ pub struct FormState {
     /// The settings as the last frame left them, to tell which fields
     /// someone else (the plugin, undo) changed since.
     seen: Option<Value>,
+    /// Why letting this copy use secrets failed.
+    allow_error: Option<String>,
 }
 
 /// What the form needs from around it.
@@ -116,6 +118,14 @@ pub struct Place<'a> {
     /// The key the form belongs to; none for the plugin-wide form.
     pub instance: Option<&'a Instance>,
     pub state: &'a crate::runtime::Shared,
+}
+
+impl Place<'_> {
+    /// Where the running copy of the plugin came from: its secrets are
+    /// that copy's.
+    fn origin(&self) -> Option<secrets::Origin> {
+        self.host.and_then(|h| h.origin(self.plugin))
+    }
 }
 
 /// What happened in one frame.
@@ -206,6 +216,9 @@ impl FormState {
         if !settings.is_object() {
             *settings = Value::Object(Map::new());
         }
+        if form.secrets().next().is_some() {
+            self.withheld(ui, place, &mut outcome);
+        }
         for (index, field) in form.fields.iter().enumerate() {
             if !form.is_visible(index, settings) {
                 continue;
@@ -253,6 +266,51 @@ impl FormState {
         outcome
     }
 
+    /// A row saying why this copy of the plugin gets none of its saved
+    /// secrets, with a button that lets it use secrets of its own. The
+    /// other copy's secrets stay kept, and this copy never gets them.
+    fn withheld(&mut self, ui: &mut Ui, place: &Place<'_>, outcome: &mut Outcome) {
+        let Some(vault) = secrets::ready() else {
+            return;
+        };
+        let origin = place.origin();
+        let owner = secrets::Owner::new(place.plugin, origin.as_ref());
+        let Some(why) = vault.withheld(owner) else {
+            self.allow_error = None;
+            return;
+        };
+        ui.label("");
+        ui.vertical(|ui| {
+            ui.horizontal_top(|ui| {
+                ui.label(RichText::new(icon::LOCK_KEY).color(WARNING));
+                ui.add(egui::Label::new(RichText::new(why).color(WARNING)).wrap());
+            });
+            if origin.is_some()
+                && ui
+                    .button(format!("{}  Let This Copy Use New Secrets", icon::KEY))
+                    .on_hover_text(
+                        "This copy starts without secrets, and you enter them again. The \
+                         secrets saved for the other copy stay kept for that copy.",
+                    )
+                    .clicked()
+            {
+                match vault.allow(owner) {
+                    Ok(()) => {
+                        self.allow_error = None;
+                        self.secrets.clear();
+                        self.errors.clear();
+                        outcome.secret_changed = true;
+                    }
+                    Err(e) => self.allow_error = Some(e),
+                }
+            }
+            if let Some(e) = &self.allow_error {
+                ui.label(RichText::new(e.as_str()).size(11.0).color(WARNING));
+            }
+        });
+        ui.end_row();
+    }
+
     /// Drops input not saved yet for fields whose saved value someone else
     /// changed since the last frame; the rest of the user's input stays.
     fn forget_overwritten(&mut self, settings: &Value) {
@@ -280,7 +338,9 @@ impl FormState {
                 .cloned()
                 .map(Value::String)
                 .or_else(|| {
-                    match secrets::typed(secrets::ready(), place.plugin, settings, &field.key) {
+                    let origin = place.origin();
+                    let owner = secrets::Owner::new(place.plugin, origin.as_ref());
+                    match secrets::typed(secrets::ready(), owner, settings, &field.key) {
                         secrets::Peek::Ready(v) => Some(Value::String(v.unwrap_or_default())),
                         _ => None,
                     }
@@ -498,14 +558,19 @@ impl FormState {
     ) {
         let key = field.key.as_str();
         let vault = secrets::ready();
+        let origin = place.origin();
+        let owner = secrets::Owner::new(place.plugin, origin.as_ref());
         if let (Some(vault), Some(id)) = (vault, settings.get(key).and_then(secrets::reference_id))
-            && let Some(why) = vault.take_write_error(place.plugin, id)
+            && let Some(why) = vault.take_write_error(owner, id)
         {
             self.errors
                 .insert(key.to_owned(), format!("The secret was not stored: {why}"));
         }
-        let stored = secrets::typed(vault, place.plugin, settings, key);
+        let stored = secrets::typed(vault, owner, settings, key);
         let loading = stored == secrets::Peek::Loading;
+        // Said once, above the fields.
+        let withheld = matches!(stored, secrets::Peek::Withheld(_))
+            || vault.is_some_and(|v| v.withheld(owner).is_some());
         let mut text = match (self.secrets.get(key), &stored) {
             (Some(t), _) => t.clone(),
             (None, secrets::Peek::Ready(t)) => t.clone().unwrap_or_default(),
@@ -514,7 +579,7 @@ impl FormState {
         let resp = ui
             .horizontal(|ui| {
                 let resp = ui.add_enabled(
-                    !loading,
+                    !loading && !withheld,
                     egui::TextEdit::singleline(&mut text)
                         .password(true)
                         .hint_text(RichText::new(&field.placeholder).color(TEXT_FAINT))
@@ -560,7 +625,7 @@ impl FormState {
         };
         // Returns at once: the store is written on the secrets thread, and
         // a write that fails comes back to this field.
-        match secrets::store_typed(vault, place.plugin, settings, key, &text, &id) {
+        match secrets::store_typed(vault, owner, settings, key, &text, &id) {
             Ok(()) => {
                 self.secrets.remove(key);
                 self.errors.remove(key);

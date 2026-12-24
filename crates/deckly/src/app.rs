@@ -1105,6 +1105,27 @@ impl App {
                 host.restart(&p.id);
                 ui.close();
             }
+            if host.copy_changed(&p.id)
+                && ui
+                    .button(format!("{}  Keep Changed Copy", icon::SEAL_CHECK))
+                    .on_hover_text(
+                        "Run its files as they are now, as a copy installed by hand. \
+                         Secrets saved for the copy Deckly installed are not given to it \
+                         unless you allow it.",
+                    )
+                    .clicked()
+            {
+                // Its files are read in full.
+                let host = host.clone();
+                let state = self.state.clone();
+                let (id, name) = (p.id.clone(), p.name.clone());
+                std::thread::spawn(move || {
+                    if let Err(e) = host.keep_copy(&id) {
+                        runtime::lock(&state).notify(format!("{name} was not kept: {e}"));
+                    }
+                });
+                ui.close();
+            }
             if ui
                 .button(format!("{}  Open Log", icon::FILE_TEXT))
                 .clicked()
