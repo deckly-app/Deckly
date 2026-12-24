@@ -1,22 +1,30 @@
 //! The Marketplace window: browse, search and inspect the plugins of the
-//! verified catalog, also without a network. It installs nothing yet.
+//! verified catalog, also without a network, install them, and turn off or
+//! remove what is installed.
 //!
 //! `source` loads and verifies on its own threads, `listing` decides what
-//! to show, `view` draws it. This module holds the window's state.
+//! to show, `view` draws it. `manage` changes what is installed, with
+//! packages from `download`; that goes on when the window closes. This
+//! module holds the window's state.
 
 #[cfg(all(feature = "test-marketplace", not(debug_assertions)))]
 compile_error!("`test-marketplace` trusts test keys and must not be in a release build");
 
+mod download;
 #[cfg(test)]
 mod fixtures;
 mod listing;
+mod manage;
 mod source;
 mod view;
 
 use crate::logo;
-use deckly_catalog::Details;
+use crate::runtime::Shared;
+use deckly_catalog::{Badge, Details};
+use deckly_plugin_host::Host;
 use eframe::egui::{self, Color32, TextureHandle, TextureOptions};
 use listing::{Found, Index, Listed};
+use manage::{Also, Copy, Manager};
 use source::{Done, Files, Job, Problem, Source, Update};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -33,20 +41,27 @@ const MAX_ICONS: usize = 160;
 /// A catalog this old that could not be refreshed may well be out of date.
 const OLD: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
-/// The Marketplace window, open or closed. Closing it stops its threads and
-/// frees its images; the saved catalog makes the next opening quick.
+/// The Marketplace window, open or closed. Closing it stops loading and
+/// frees its images; the saved catalog makes the next opening quick. Installs
+/// and removals that run go on.
 #[derive(Default)]
 pub struct Marketplace {
     window: Option<Window>,
+    /// From the first opening on.
+    manager: Option<Manager>,
 }
 
 impl Marketplace {
-    /// Opens the window, or brings it to the front.
-    pub fn open(&mut self, ctx: &egui::Context) {
+    /// Opens the window, or brings it to the front. `host` and `state` are
+    /// Deckly's own, to manage its plugins with.
+    pub fn open(&mut self, ctx: &egui::Context, host: &Option<Host>, state: &Shared) {
         if self.window.is_some() {
             ctx.send_viewport_cmd_to(viewport_id(), egui::ViewportCommand::Focus);
         } else {
-            self.window = Some(Window::new(ctx, Source::configured()));
+            let manager = self
+                .manager
+                .get_or_insert_with(|| Manager::new(host.clone(), state.clone()));
+            self.window = Some(Window::new(ctx, Source::configured(), manager.clone()));
         }
     }
 
@@ -112,7 +127,26 @@ struct IconSlot {
     used: u64,
 }
 
+/// The lists of the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum View {
+    Discover,
+    Installed,
+}
+
 struct Window {
+    manager: Manager,
+    /// What is installed, as of this frame.
+    copies: Vec<Copy>,
+    view: View,
+    /// A Community plugin waiting for the user's consent.
+    consent: Option<Arc<Listed>>,
+    /// A plugin the user is asked about before it is removed, with how many
+    /// keys use it.
+    removal: Option<(Copy, Also, usize)>,
+    /// Icons of installed plugins, by picture.
+    copy_icons: HashMap<u64, TextureHandle>,
+
     source: Option<Source>,
     index: Option<Arc<Index>>,
     issued: Option<SystemTime>,
@@ -143,8 +177,14 @@ struct Window {
 }
 
 impl Window {
-    fn new(ctx: &egui::Context, source: Option<Source>) -> Self {
+    fn new(ctx: &egui::Context, source: Option<Source>, manager: Manager) -> Self {
         let mut window = Self {
+            manager,
+            copies: Vec::new(),
+            view: View::Discover,
+            consent: None,
+            removal: None,
+            copy_icons: HashMap::new(),
             source,
             index: None,
             issued: None,
@@ -262,6 +302,11 @@ impl Window {
             .selected
             .take()
             .and_then(|s| loaded.index.get(&s.id).cloned());
+        // Nobody agrees to a release that the page no longer shows.
+        self.consent = self.consent.take().filter(|asked| {
+            let now = loaded.index.get(&asked.id);
+            now.is_some_and(|now| now.same_offer(asked))
+        });
         let known = |key: &String| loaded.index.categories(true).any(|c| c.key == *key);
         self.category = self.category.take().filter(known);
         self.issued = Some(loaded.issued);
@@ -329,6 +374,7 @@ impl Window {
         if now.duration_since(issued).is_ok_and(|age| age > OLD) {
             text.push_str(" It is old: plugins may have been updated or removed since.");
         }
+        text.push_str(" Nothing can be installed from a saved catalog.");
         Some(text)
     }
 
@@ -343,6 +389,44 @@ impl Window {
         self.found.get_or_insert_with(find).clone()
     }
 
+    /// The copy with the plugin's ID on this computer.
+    fn copy_of(&self, plugin: &Listed) -> Option<&Copy> {
+        let same = |c: &&Copy| c.id.eq_ignore_ascii_case(&plugin.id);
+        self.copies.iter().find(same)
+    }
+
+    /// Why nothing can be installed right now.
+    fn blocked(&self) -> Option<&'static str> {
+        match &self.problem {
+            _ if self.updates.is_some() => Some("Deckly is checking that the catalog is current."),
+            Some(Problem::Offline(_)) => Some(
+                "The Marketplace can't be reached, and Deckly installs only from a catalog that \
+                 it has just checked.",
+            ),
+            Some(Problem::Refused(_)) => Some(
+                "The current catalog could not be verified, and Deckly installs only from one \
+                 that was.",
+            ),
+            None => None,
+        }
+    }
+
+    /// The user pressed Install. A Community plugin needs their consent
+    /// first.
+    fn ask_to_install(&mut self, ctx: &egui::Context, plugin: &Arc<Listed>) {
+        match plugin.badge {
+            Badge::Deckly => self.install(ctx, plugin),
+            Badge::Community => self.consent = Some(plugin.clone()),
+        }
+    }
+
+    fn install(&self, ctx: &egui::Context, plugin: &Arc<Listed>) {
+        let ready = plugin.available() && self.blocked().is_none();
+        if let Some(source) = self.source.as_ref().filter(|_| ready) {
+            self.manager.install(ctx, source, plugin);
+        }
+    }
+
     fn select(&mut self, plugin: Option<Arc<Listed>>) {
         self.selected = plugin;
         // Pictures are large; the ones still loading are dropped on arrival.
@@ -353,6 +437,7 @@ impl Window {
 
     fn show_category(&mut self, category: Option<String>) {
         self.select(None);
+        self.view = View::Discover;
         self.category = category;
         self.found = None;
     }

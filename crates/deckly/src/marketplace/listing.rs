@@ -145,6 +145,18 @@ impl Listed {
         }
     }
 
+    /// Whether agreeing to install one is agreeing to the other: the same
+    /// package of the same release, publisher and badge.
+    pub fn same_offer(&self, other: &Self) -> bool {
+        let (a, b) = (self.files(), other.files());
+        self.id == other.id
+            && self.badge == other.badge
+            && a.listing.publisher == b.listing.publisher
+            && a.listing.repository == b.listing.repository
+            && a.release == b.release
+            && a.package == b.package
+    }
+
     /// The action that makes this a match when its name does not.
     pub fn matching_action(&self, query: &str) -> Option<&str> {
         let words = words(query);

@@ -4,7 +4,7 @@
 
 use super::listing::{Listed, clean, explain};
 use super::source::Problem;
-use super::{Phase, Slot, Window, date};
+use super::{Phase, Slot, View, Window, date};
 use crate::logo;
 use crate::theme::{
     ACCENT, KEY_BORDER, LIST, LIST_HEADER, POPUP, PREF_FIELD, PREF_STRIP, SUCCESS, TEXT, TEXT_DIM,
@@ -19,6 +19,8 @@ use eframe::egui::{
 use egui_phosphor::regular as icon;
 use std::sync::Arc;
 use std::time::SystemTime;
+
+mod installed;
 
 const SIDE: f32 = 208.0;
 const CARD: Color32 = LIST_HEADER;
@@ -36,6 +38,7 @@ const MAX_QUERY_CHARS: usize = 200;
 
 impl Window {
     pub(super) fn contents(&mut self, ui: &mut Ui) {
+        self.refresh_copies();
         self.shortcuts(ui);
         egui::Panel::left("marketplace-side")
             .exact_size(SIDE)
@@ -51,20 +54,27 @@ impl Window {
             .frame(Frame::new().fill(LIST))
             .show(ui, |ui| match self.selected.clone() {
                 Some(plugin) => self.page(ui, &plugin),
+                None if self.view == View::Installed => self.installed(ui),
                 None => self.discover(ui),
             });
         self.enlarged_picture(ui);
+        self.questions(ui);
     }
 
     fn shortcuts(&mut self, ui: &Ui) {
         let (find, back) = ui.ctx().input_mut(|i| {
             let find = i.consume_key(Modifiers::COMMAND, Key::F);
-            // Escape closes an enlarged picture first.
-            let page = self.selected.is_some() && self.enlarged.is_none();
+            // Escape closes what is in front of the page first.
+            let front = self.enlarged.is_some() || self.consent.is_some() || self.removal.is_some();
+            let page = self.selected.is_some() && !front;
+            let find = find && !front;
             (find, page && i.consume_key(Modifiers::NONE, Key::Escape))
         });
         if find || back {
             self.select(None);
+            if find {
+                self.view = View::Discover;
+            }
             self.focus_search |= find;
         }
     }
@@ -93,23 +103,27 @@ impl Window {
         }
         ui.add_space(18.0);
         ui.spacing_mut().item_spacing.y = 3.0;
-        let everything = self.category.is_none();
-        let Some(index) = self.index.clone().filter(|i| !i.is_empty()) else {
-            side_row(ui, icon::STOREFRONT, "Discover", true);
-            return;
-        };
+        let discover = self.view == View::Discover;
+        let everything = discover && self.category.is_none();
         let mut pick = None;
+        if side_row(ui, icon::STOREFRONT, "Discover", everything) {
+            pick = Some(None);
+        }
+        let installed = self.view == View::Installed;
+        if side_row(ui, icon::PUZZLE_PIECE, "Installed", installed) {
+            self.select(None);
+            self.view = View::Installed;
+        }
+        let index = self.index.clone().filter(|i| !i.is_empty());
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            if side_row(ui, icon::STOREFRONT, "Discover", everything) {
-                pick = Some(None);
-            }
+            let Some(index) = index else { return };
             ui.add_space(14.0);
             ui.horizontal(|ui| {
                 ui.add_space(12.0);
                 ui.label(text("Categories", 12.0, TEXT_DIM));
             });
             for category in index.categories(self.unavailable) {
-                let on = self.category.as_ref() == Some(&category.key);
+                let on = discover && self.category.as_ref() == Some(&category.key);
                 if side_row(ui, "", &category.label, on) {
                     pick = Some(Some(category.key.clone()));
                 }
@@ -217,7 +231,10 @@ impl Window {
 
     fn card(&mut self, ui: &mut Ui, rect: Rect, plugin: &Arc<Listed>) {
         let mut spoken = format!("{} by {}", plugin.name, plugin.publisher);
-        if !plugin.available() {
+        let here = self.copy_of(plugin).is_some_and(|c| c.is_from(plugin));
+        if here {
+            spoken.push_str(", installed");
+        } else if !plugin.available() {
             spoken.push_str(", not available on this computer");
         }
         let r = area(ui, rect, Id::new(("card", &plugin.id)), &spoken, false);
@@ -282,7 +299,10 @@ impl Window {
         }
         paint_text(ui, row(150.0, 36.0), &plugin.summary, font(12.0), SOFT, 2);
         let foot = row(198.0, 16.0);
-        if plugin.available() {
+        if here {
+            let label = format!("{}  Installed", icon::CHECK_CIRCLE);
+            paint_text(ui, foot, &label, font(12.0), SUCCESS, 1);
+        } else if plugin.available() {
             let categories = plugin.categories.join(", ");
             paint_text(ui, foot, &categories, font(12.0), TEXT_DIM, 1);
         } else {
@@ -497,7 +517,11 @@ impl Window {
             .auto_shrink(false)
             .show(ui, |ui| {
                 page_frame().show(ui, |ui| {
-                    let back = button(ui, icon::ARROW_LEFT, "Back to Discover");
+                    let to = match self.view {
+                        View::Discover => "Back to Discover",
+                        View::Installed => "Back to Installed",
+                    };
+                    let back = button(ui, icon::ARROW_LEFT, to);
                     if std::mem::take(&mut self.focus_back) {
                         back.request_focus();
                     }
@@ -508,6 +532,7 @@ impl Window {
                     ui.add_space(12.0);
                     self.page_head(ui, plugin);
                     ui.add_space(14.0);
+                    self.install_controls(ui, plugin);
                     if !plugin.available() {
                         let why = format!(
                             "Not available on this computer. {}",
@@ -1142,22 +1167,27 @@ fn badge_look(badge: Badge) -> (&'static str, &'static str, Color32, Color32, &'
     }
 }
 
-/// Paints the badge and returns its size.
-fn paint_badge(ui: &Ui, at: egui::Pos2, badge: Badge) -> Vec2 {
-    let (glyph, label, color, fill, _) = badge_look(badge);
+const BADGE_ROOM: Vec2 = vec2(14.0, 5.0);
+
+fn badge_galley(ui: &Ui, badge: Badge) -> Arc<egui::Galley> {
+    let (glyph, label, color, ..) = badge_look(badge);
     let content = format!("{glyph} {label}");
-    let galley = ui.painter().layout_no_wrap(content, font(11.0), color);
-    let size = galley.size() + vec2(14.0, 5.0);
-    let rect = Rect::from_min_size(at, size);
+    ui.painter().layout_no_wrap(content, font(11.0), color)
+}
+
+fn paint_badge(ui: &Ui, at: egui::Pos2, badge: Badge) {
+    let (_, _, color, fill, _) = badge_look(badge);
+    let galley = badge_galley(ui, badge);
+    let rect = Rect::from_min_size(at, galley.size() + BADGE_ROOM);
     ui.painter().rect_filled(rect, CornerRadius::same(5), fill);
-    ui.painter().galley(at + vec2(7.0, 2.5), galley, color);
-    size
+    ui.painter().galley(at + BADGE_ROOM / 2.0, galley, color);
 }
 
 fn badge(ui: &mut Ui, badge: Badge) {
     let (_, label, _, _, hover) = badge_look(badge);
-    let size = paint_badge(ui, ui.cursor().min, badge);
-    let (_, r) = ui.allocate_exact_size(size, Sense::hover());
+    let size = badge_galley(ui, badge).size() + BADGE_ROOM;
+    let (rect, r) = ui.allocate_exact_size(size, Sense::hover());
+    paint_badge(ui, rect.min, badge);
     r.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, format!("{label}. {hover}")));
     r.on_hover_text(hover);
 }

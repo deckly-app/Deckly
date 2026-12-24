@@ -956,12 +956,12 @@ impl App {
             let label = format!("{}  Marketplace…", icon::STOREFRONT);
             let button = ui
                 .button(label)
-                .on_hover_text("Find plugins for Deckly in a window of its own");
+                .on_hover_text("Find, install and manage plugins in a window of its own");
             button.widget_info(|| {
                 egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Marketplace")
             });
             if button.clicked() {
-                self.marketplace.open(ui.ctx());
+                self.marketplace.open(ui.ctx(), &self.host, &self.state);
             }
         });
         ui.horizontal(|ui| {
@@ -1136,6 +1136,28 @@ impl App {
                 .clicked()
             {
                 host.restart(&p.id);
+                ui.close();
+            }
+            let off = p.status == Status::Disabled;
+            let (glyph, label) = if off {
+                (icon::PLAY, "Turn On")
+            } else {
+                (icon::POWER, "Turn Off")
+            };
+            if p.dev_source.is_none()
+                && ui
+                    .button(format!("{glyph}  {label}"))
+                    .on_hover_text("A plugin that is turned off does not run. Its keys stay.")
+                    .clicked()
+            {
+                let host = host.clone();
+                let state = self.state.clone();
+                let (id, name) = (p.id.clone(), p.name.clone());
+                std::thread::spawn(move || {
+                    if let Err(e) = host.set_enabled(&id, off) {
+                        runtime::lock(&state).notify(format!("{name} was not changed: {e}"));
+                    }
+                });
                 ui.close();
             }
             if withheld.is_some()
@@ -1328,7 +1350,9 @@ impl App {
                 }
                 // Plugin actions, one category per plugin.
                 let catalog = runtime::lock(&self.state).catalog.plugins.clone();
-                for plugin in catalog {
+                // Those of a plugin that is turned off would do nothing.
+                let on = |p: &Arc<plugins::CatalogPlugin>| p.status != Status::Disabled;
+                for plugin in catalog.into_iter().filter(on) {
                     let items: Vec<&plugins::CatalogAction> = plugin
                         .actions
                         .iter()
@@ -4728,12 +4752,13 @@ const OFFICIAL_ONLY_WHY: &str = "This plugin checks that the official, signed St
     app started it, and turns itself off otherwise. Deckly does not work around that \
     check; only the plugin's author can change it.";
 
-fn status_text(status: &Status) -> (String, Color32) {
+pub(crate) fn status_text(status: &Status) -> (String, Color32) {
     match status {
         Status::Running => ("Running".into(), TEXT_DIM),
         Status::Starting => ("Starting…".into(), TEXT_DIM),
         Status::Restarting(why) => (format!("Restarting: {why}"), WARNING),
         Status::Installing(what) => (format!("Installing {what}…"), TEXT_DIM),
+        Status::Disabled => ("Turned off".into(), WARNING),
         Status::Failed(why) => (format!("Not running: {why}"), WARNING),
     }
 }
@@ -5446,7 +5471,7 @@ mod tray_tests {
         let ctx = egui::Context::default();
         let mut app = tray_editor(false);
         app.prefs.open(&ctx, None);
-        app.marketplace.open(&ctx);
+        app.marketplace.open(&ctx, &None, &app.state);
         let commands = pass(&mut app, &ctx, true);
         assert!(!app.marketplace.is_open());
         assert!(commands.contains(&ViewportCommand::CancelClose));

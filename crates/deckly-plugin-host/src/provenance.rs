@@ -543,6 +543,35 @@ impl Store {
         valid_uuid(id).then(|| self.dir.join(format!("{id}.json")))
     }
 
+    /// There while the user keeps the plugin from running. Its name is no
+    /// record's: those end in `.json`.
+    fn off_mark(&self, id: &str) -> Option<PathBuf> {
+        valid_uuid(id).then(|| self.dir.join(format!("{id}.disabled")))
+    }
+
+    /// Whether the user lets the plugin run. When that cannot be told, it
+    /// stays off.
+    pub fn enabled(&self, id: &str) -> bool {
+        self.off_mark(id).is_some_and(
+            |mark| matches!(mark.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound),
+        )
+    }
+
+    pub fn set_enabled(&self, id: &str, enabled: bool) -> Result<(), String> {
+        let mark = self.off_mark(id).ok_or("not a plugin id")?;
+        let done = if enabled {
+            match std::fs::remove_file(&mark) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                other => other,
+            }
+        } else {
+            std::fs::create_dir_all(&self.dir)
+                .and_then(|()| std::fs::File::create(&mark))
+                .and_then(|file| file.sync_all())
+        };
+        done.map_err(|e| format!("cannot write {}: {e}", mark.display()))
+    }
+
     /// The recorded copies of a plugin, oldest first; none when there is no
     /// record.
     pub fn read(&self, id: &str) -> Result<Vec<Copy>, String> {

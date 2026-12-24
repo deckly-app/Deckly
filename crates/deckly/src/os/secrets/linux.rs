@@ -194,6 +194,31 @@ pub fn delete(name: Name<'_>) -> Result<(), String> {
     result
 }
 
+pub fn list(plugin: &str) -> Result<Vec<String>, String> {
+    let session = open()?;
+    let result = (|| {
+        let wanted = HashMap::from([("xdg:schema", SCHEMA), ("deckly-plugin", plugin)]);
+        let (unlocked, locked): (Vec<OwnedObjectPath>, Vec<OwnedObjectPath>) = session
+            .proxy(SERVICE_PATH, SERVICE)?
+            .call("SearchItems", &(wanted,))
+            .map_err(err)?;
+        if !locked.is_empty() {
+            return Err(LOCKED.to_owned());
+        }
+        let mut ids = Vec::new();
+        for item in unlocked {
+            let mut attributes: HashMap<String, String> = session
+                .proxy(item.as_str(), ITEM)?
+                .get_property("Attributes")
+                .map_err(err)?;
+            ids.extend(attributes.remove("deckly-secret"));
+        }
+        Ok(ids)
+    })();
+    session.close();
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -221,6 +246,15 @@ mod tests {
         assert_eq!(read(name).unwrap(), None);
         write(name, "first").unwrap();
         write(name, "pässwörd").unwrap();
+        let other = Name {
+            plugin: "com.deckly.test2",
+            id: "manual/other",
+        };
+        write(other, "stays").unwrap();
+        assert_eq!(list(name.plugin).unwrap(), ["round-trip"]);
+        assert_eq!(list(other.plugin).unwrap(), ["manual/other"]);
+        delete(other).unwrap();
+        assert!(list(other.plugin).unwrap().is_empty());
         assert_eq!(read(name).unwrap().as_deref(), Some("pässwörd"));
         delete(name).unwrap();
         assert_eq!(read(name).unwrap(), None);

@@ -99,6 +99,8 @@ pub enum Status {
     Restarting(String),
     /// Waiting for what it needs to run (the Node.js it asks for).
     Installing(String),
+    /// Turned off by the user ([`Host::set_enabled`]).
+    Disabled,
     /// Not running, with the reason.
     Failed(String),
 }
@@ -117,6 +119,13 @@ pub struct Plugin {
     /// Where the copy that runs came from; `None` until it passed the check
     /// before its start, and for a copy that did not.
     pub provenance: Option<Provenance>,
+    /// What the install record says about the installed copy, also when it
+    /// was not started because its files differ from that record. To show,
+    /// and to find what the copy saved; it is no proof of what is on disk.
+    pub recorded: Option<Provenance>,
+    /// Whether the user lets the installed copy run. A development plugin
+    /// always is: its link decides.
+    pub enabled: bool,
 }
 
 impl Plugin {
@@ -226,6 +235,17 @@ pub type SettingsFilter = Arc<dyn Fn(&str, &Origin, &mut serde_json::Value) + Se
 /// settings.
 pub type SettingsGate = Arc<dyn Fn(&str, &Origin) -> bool + Send + Sync>;
 
+/// Asked on the host's own thread, right before the first change to what is
+/// installed. An error stops the install. Every plugin waits for it, so it
+/// must answer quickly.
+pub type Approve = Box<dyn FnOnce() -> Result<(), String> + Send>;
+
+/// What has to hold right before a Marketplace release is put in place.
+struct Terms {
+    origin: Origin,
+    approve: Approve,
+}
+
 enum Ctl {
     Server(ServerEvent),
     Rescan,
@@ -233,9 +253,10 @@ enum Ctl {
     Reload(String, Sender<Result<String, String>>),
     Unlink(String, Sender<Result<(), String>>),
     Install(
-        Box<(install::Staged, provenance::Copy)>,
+        Box<(install::Staged, provenance::Copy, Option<Terms>)>,
         Sender<Result<String, String>>,
     ),
+    SetEnabled(String, bool, Sender<Result<(), String>>),
     KeepCopy(String, Sender<Result<(), String>>),
     Remove(String, Sender<Result<(), String>>),
     OpenInspector(Instance),
@@ -628,16 +649,26 @@ impl Host {
             let staged = install::stage_archive_file(file, &self.plugins_dir);
             (staged.map_err(|e| e.to_string())?, Some(hash))
         };
-        self.install_staged(staged, &Origin::Manual, package)
+        self.install_staged(staged, &Origin::Manual, package, None)
     }
 
     /// Installs a Marketplace release from its downloaded package. The
     /// package must be the one `release` describes (size and SHA-256), and
-    /// hold that plugin at that version; otherwise nothing is installed and
-    /// the installed copy, if any, keeps running. The copy is recorded as
-    /// the publisher's ([`Origin::Marketplace`]). Blocks like
-    /// [`Host::install`].
-    pub fn install_release(&self, package: &Path, release: &Release) -> Result<String, String> {
+    /// hold that plugin at that version, for this system; otherwise nothing
+    /// is installed and the installed copy, if any, keeps running. The copy
+    /// is recorded as the publisher's ([`Origin::Marketplace`]).
+    ///
+    /// A copy that is there already is replaced only when it is recorded as
+    /// the same publisher's: never one added by hand, kept after a change,
+    /// from another publisher or linked for development. That is decided on
+    /// the host's thread together with `approve`, so nothing can come in
+    /// between. Blocks like [`Host::install`].
+    pub fn install_release(
+        &self,
+        mut package: File,
+        release: &Release,
+        approve: Approve,
+    ) -> Result<String, String> {
         let origin = Origin::marketplace(&release.publisher)
             .ok_or("the release names no valid publisher")?;
         if !manifest::valid_uuid(&release.plugin) {
@@ -646,18 +677,16 @@ impl Host {
         if !provenance::is_sha256(&release.sha256) {
             return Err("the release has no valid SHA-256".into());
         }
-        let mut file = File::open(package).map_err(|e| e.to_string())?;
-        let size = file.metadata().map_err(|e| e.to_string())?.len();
+        let size = package.metadata().map_err(|e| e.to_string())?.len();
         if size != release.size {
             return Err("the package is not the size the catalog lists".into());
         }
-        let hash =
-            provenance::sha256_reader((&mut file).take(release.size)).map_err(|e| e.to_string())?;
+        let hash = hash_from_start(&mut package, release.size).map_err(|e| e.to_string())?;
         if !hash.eq_ignore_ascii_case(&release.sha256) {
             return Err("the package is not the one the catalog lists".into());
         }
         let staged =
-            install::stage_archive_file(file, &self.plugins_dir).map_err(|e| e.to_string())?;
+            install::stage_archive_file(package, &self.plugins_dir).map_err(|e| e.to_string())?;
         let found = &staged.manifest;
         if found.uuid != release.plugin {
             return Err(format!(
@@ -671,7 +700,17 @@ impl Host {
                 found.version, release.version
             ));
         }
-        self.install_staged(staged, &origin, Some(hash))
+        // The catalog lists Deckly plugins only, each with its systems.
+        let deckly = found
+            .deckly
+            .as_ref()
+            .ok_or("the package does not hold a Deckly plugin")?;
+        pipe::program(&staged.dir, deckly).map_err(|why| format!("the plugin {why}"))?;
+        let terms = Terms {
+            origin: origin.clone(),
+            approve,
+        };
+        self.install_staged(staged, &origin, Some(hash), Some(terms))
     }
 
     fn install_staged(
@@ -679,10 +718,13 @@ impl Host {
         staged: install::Staged,
         origin: &Origin,
         package: Option<String>,
+        terms: Option<Terms>,
     ) -> Result<String, String> {
         let copy = provenance::record(&staged.dir, &staged.manifest, origin, package)?;
         let (tx, rx) = channel();
-        let _ = self.ctl.send(Ctl::Install(Box::new((staged, copy)), tx));
+        let _ = self
+            .ctl
+            .send(Ctl::Install(Box::new((staged, copy, terms)), tx));
         rx.recv()
             .unwrap_or_else(|_| Err("the plugin host stopped".into()))
     }
@@ -719,6 +761,18 @@ impl Host {
     pub fn keep_copy(&self, plugin: &str) -> Result<(), String> {
         let (tx, rx) = channel();
         let _ = self.ctl.send(Ctl::KeepCopy(plugin.to_owned(), tx));
+        rx.recv()
+            .unwrap_or_else(|_| Err("the plugin host stopped".into()))
+    }
+
+    /// Lets an installed plugin run, or stops it and keeps it from starting,
+    /// also after a restart of Deckly. Its keys and what it saved stay.
+    /// Blocks until it was stopped or started (not until it runs).
+    pub fn set_enabled(&self, plugin: &str, enabled: bool) -> Result<(), String> {
+        let (tx, rx) = channel();
+        let _ = self
+            .ctl
+            .send(Ctl::SetEnabled(plugin.to_owned(), enabled, tx));
         rx.recv()
             .unwrap_or_else(|_| Err("the plugin host stopped".into()))
     }
@@ -820,8 +874,11 @@ impl Supervisor {
                     let _ = reply.send(self.unlink(&id));
                 }
                 Some(Ctl::Install(staged, reply)) => {
-                    let (staged, copy) = *staged;
-                    self.install(staged, copy, reply);
+                    let (staged, copy, terms) = *staged;
+                    self.install(staged, copy, terms, reply);
+                }
+                Some(Ctl::SetEnabled(id, enabled, reply)) => {
+                    let _ = reply.send(self.set_enabled(&id, enabled));
                 }
                 Some(Ctl::KeepCopy(id, reply)) => {
                     let _ = reply.send(self.keep_copy(&id));
@@ -842,6 +899,9 @@ impl Supervisor {
                         && let Err(e) = self.provenance.remove(&id)
                     {
                         self.note(&id, &format!("cannot remove its install record: {e}"));
+                    }
+                    if result.is_ok() {
+                        let _ = self.provenance.set_enabled(&id, true);
                     }
                     lock(&self.shared).changed.remove(&id);
                     self.rescan();
@@ -886,13 +946,23 @@ impl Supervisor {
         &mut self,
         staged: install::Staged,
         copy: provenance::Copy,
+        terms: Option<Terms>,
         reply: Sender<Result<String, String>>,
     ) {
         let id = staged.manifest.uuid.clone();
         // Both protocols share one process slot and one settings namespace.
-        if let Err(e) = staged.check_destination(&self.config.plugins_dir) {
+        let ready = staged
+            .check_destination(&self.config.plugins_dir)
+            .map_err(|e| e.to_string())
+            .and_then(|()| match terms {
+                Some(terms) => self
+                    .check_replaceable(&id, &terms.origin)
+                    .and_then(|()| (terms.approve)()),
+                None => Ok(()),
+            });
+        if let Err(e) = ready {
             drop(staged);
-            let _ = reply.send(Err(e.to_string()));
+            let _ = reply.send(Err(e));
             return;
         }
         // Recorded before it is in place: a crash in between leaves an
@@ -929,6 +999,10 @@ impl Supervisor {
             Ok(None) => {
                 // Copies recorded earlier are gone from the disk.
                 let _ = self.provenance.keep_only(&id, &copy.id);
+                // So is what a copy removed without Deckly was set to.
+                if let Err(e) = self.provenance.set_enabled(&id, true) {
+                    self.note(&id, &format!("it stays turned off: {e}"));
+                }
                 lock(&self.shared).changed.remove(&id);
                 self.rescan();
                 let _ = reply.send(Ok(id));
@@ -939,6 +1013,56 @@ impl Supervisor {
                 let _ = reply.send(Err(e.to_string()));
             }
         }
+    }
+
+    /// Whether a Marketplace release from `origin` may take the place of
+    /// what is there under its id: nothing, or a copy of the same origin.
+    fn check_replaceable(&self, id: &str, origin: &Origin) -> Result<(), String> {
+        let links = self.config.dev.as_ref().map(|dev| read_links(&dev.links));
+        if self.is_linked(id) || links.is_some_and(|l| l.plugins.contains_key(id)) {
+            return Err("it is linked for development; unlink it first".into());
+        }
+        if self.replacing.contains_key(id) {
+            return Err("another copy of it is being installed".into());
+        }
+        // Ids that differ only in case share a folder on Windows and macOS.
+        let twin = |p: &&Plugin| p.id != id && p.id.eq_ignore_ascii_case(id);
+        if let Some(p) = lock(&self.shared).plugins.iter().find(twin) {
+            return Err(format!("the plugin {} has almost the same id", p.id));
+        }
+        if !install::is_installed(&self.config.plugins_dir, id) {
+            return Ok(());
+        }
+        let copies = self.provenance.read(id)?;
+        // No record: nothing says that it is the publisher's.
+        let other = match copies
+            .iter()
+            .map(provenance::Copy::origin)
+            .find(|o| o.as_ref() != Some(origin))
+        {
+            Some(other) => other.unwrap_or(Origin::Manual),
+            None if copies.is_empty() => Origin::Manual,
+            None => return Ok(()),
+        };
+        Err(format!("{other} is in its place; remove that first"))
+    }
+
+    fn set_enabled(&mut self, id: &str, enabled: bool) -> Result<(), String> {
+        if self.is_linked(id) {
+            return Err(format!("{id} runs from a development link"));
+        }
+        if self.replacing.contains_key(id) {
+            return Err("another copy of it is being installed".into());
+        }
+        if !lock(&self.shared).plugins.iter().any(|p| p.id == id) {
+            return Err(format!("Deckly has no plugin {id}"));
+        }
+        self.provenance.set_enabled(id, enabled)?;
+        self.note(id, if enabled { "turned on" } else { "turned off" });
+        self.stop(id);
+        self.slots.remove(id);
+        self.rescan();
+        Ok(())
     }
 
     /// Records an installed copy whose files changed as it is now, as one
@@ -983,6 +1107,11 @@ impl Supervisor {
                 package_sha256: None,
             });
         }
+        let set_recorded = |recorded: Option<Provenance>| {
+            if let Some(p) = lock(&self.shared).plugins.iter_mut().find(|p| p.id == id) {
+                p.recorded = recorded;
+            }
+        };
         let refused = match self.provenance.check(id, dir, manifest) {
             provenance::Verdict::Same(copy, count) => match copy.provenance() {
                 Some(found) => {
@@ -990,6 +1119,7 @@ impl Supervisor {
                         let _ = self.provenance.keep_only(id, &copy.id);
                     }
                     lock(&self.shared).changed.remove(id);
+                    set_recorded(Some(found.clone()));
                     return Some(found);
                 }
                 None => "its install record is damaged; install it again".to_owned(),
@@ -1009,9 +1139,14 @@ impl Supervisor {
                     Ok(()) => self.note(id, "recorded its files as a copy installed by hand"),
                     Err(e) => self.note(id, &format!("cannot record its files: {e}")),
                 }
+                set_recorded(Some(found.clone()));
                 return Some(found);
             }
-            provenance::Verdict::Changed(why) => why,
+            provenance::Verdict::Changed(why) => {
+                let copies = self.provenance.read(id).unwrap_or_default();
+                set_recorded(copies.last().and_then(provenance::Copy::provenance));
+                why
+            }
         };
         self.note(id, &format!("not started: {refused}"));
         {
@@ -1070,6 +1205,11 @@ impl Supervisor {
                 let s = lock(&self.shared);
                 match s.plugins.iter().find(|p| p.id == id).map(|p| &p.status) {
                     Some(Status::Failed(why)) => Some(why.clone()),
+                    // Never started only to see whether it would.
+                    Some(Status::Disabled) => {
+                        drop(s);
+                        self.confirm(&id).map(|()| self.installed(&id)).err()
+                    }
                     Some(_) => None,
                     None => Some("its files are gone".to_owned()),
                 }
@@ -1192,7 +1332,7 @@ impl Supervisor {
 
     fn set_status(&self, id: &str, status: Status) {
         let mut s = lock(&self.shared);
-        if status == Status::Running {
+        if matches!(status, Status::Running | Status::Disabled) {
             s.pending.remove(id);
         }
         if let Some(p) = s.plugins.iter_mut().find(|p| p.id == id) {
@@ -1238,13 +1378,16 @@ impl Supervisor {
                     ),
                     Err(e) => (None, Status::Failed(e)),
                 };
+                let id = folder_id.to_owned();
                 found.push(Plugin {
-                    id: folder_id.to_owned(),
+                    enabled: self.provenance.enabled(&id),
+                    id,
                     dir,
                     manifest,
                     status,
                     source: None,
                     provenance: None,
+                    recorded: None,
                 });
             }
         }
@@ -1258,6 +1401,8 @@ impl Supervisor {
                 status: Status::Failed(why.clone()),
                 source: None,
                 provenance: None,
+                recorded: None,
+                enabled: self.provenance.enabled(replacement.id()),
             });
         }
         if let Some(dev) = self.config.dev.clone() {
@@ -1316,6 +1461,7 @@ impl Supervisor {
                 {
                     p.status = old.status.clone();
                     p.provenance = old.provenance.clone();
+                    p.recorded = old.recorded.clone();
                     // The manifest that was checked, too: one put in its
                     // place on disk meanwhile is checked at the next start.
                     if old.manifest.is_some() {
@@ -1347,6 +1493,8 @@ impl Supervisor {
             status: Status::Starting,
             source: Some(source.to_owned()),
             provenance: None,
+            recorded: None,
+            enabled: true,
         };
         let same = lock(&self.shared)
             .plugins
@@ -1474,6 +1622,12 @@ impl Supervisor {
         let origin = provenance.origin.clone();
         if let Some(p) = lock(&self.shared).plugins.iter_mut().find(|p| p.id == id) {
             p.provenance = Some(provenance);
+        }
+        if !self.is_linked(id) && !self.provenance.enabled(id) {
+            // Without a slot, the next look at the folder checks it again.
+            self.slots.remove(id);
+            self.set_status(id, Status::Disabled);
+            return;
         }
         let gate = lock(&self.shared).gate.clone();
         let withheld = !may_have_settings(gate, id, Some(&origin));
@@ -2282,6 +2436,13 @@ fn make_executable(program: &Path) {
     let _ = program;
 }
 
+/// The SHA-256 of at most `max` bytes of a file, read from its start.
+fn hash_from_start(file: &mut File, max: u64) -> std::io::Result<String> {
+    use std::io::Seek;
+    file.rewind()?;
+    provenance::sha256_reader(file.take(max))
+}
+
 /// The link file; missing or damaged reads as no links (a damaged file is
 /// noted on standard error, and the tool writes it whole again).
 fn read_links(path: &Path) -> proto::dev::Links {
@@ -2428,6 +2589,8 @@ fn late_node_install_only_starts_current_waiters() {
             status,
             source: None,
             provenance: None,
+            recorded: None,
+            enabled: true,
         });
     }
     supervisor.node_installed("22", Ok(PathBuf::new()));
