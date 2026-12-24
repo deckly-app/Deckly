@@ -22,6 +22,14 @@ pub fn declared(plugin: &Listed, details: &Details) -> Declared {
     }
 }
 
+/// The badge that a release was installed with.
+pub fn badge_of(declared: &Declared) -> Badge {
+    match declared.badge == badge_name(Badge::Deckly) {
+        true => Badge::Deckly,
+        false => Badge::Community,
+    }
+}
+
 fn badge_name(badge: Badge) -> &'static str {
     match badge {
         Badge::Deckly => "deckly",

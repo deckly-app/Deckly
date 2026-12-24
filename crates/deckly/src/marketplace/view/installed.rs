@@ -372,8 +372,9 @@ impl Window {
         task: Option<&Task>,
         pressed: &mut Option<Pressed>,
     ) -> bool {
-        // The badge and the publisher's name come from the catalog, and only
-        // for the copy that came from there. A manifest can claim anything.
+        // The badge and the publisher's name are those the catalog had for
+        // the installed version, or else has now, and only for the copy that
+        // came from there. A manifest can claim anything.
         let listed = self.index.as_ref().and_then(|i| i.get(&copy.id));
         let listed = listed.filter(|plugin| copy.is_from(plugin)).cloned();
         let update = self.update_of(copy).cloned();
@@ -397,7 +398,8 @@ impl Window {
                     ui.spacing_mut().item_spacing.y = 3.0;
                     ui.horizontal(|ui| {
                         if let Some(plugin) = &listed {
-                            badge(ui, plugin.badge);
+                            let own = copy.declared().map(review::badge_of);
+                            badge(ui, own.unwrap_or(plugin.badge));
                         }
                         line(ui, strong(&copy.name, 14.0));
                     });
@@ -1001,11 +1003,12 @@ fn came_from(copy: &Copy, listed: Option<&Listed>) -> String {
             folder.display()
         );
     }
-    match (&copy.origin, listed) {
-        (Some(Origin::Marketplace { .. }), Some(plugin)) => format!(
-            "From the Marketplace, by {} ({})",
-            plugin.publisher, plugin.publisher_id
-        ),
+    let own = copy.declared().map(|d| clean(&d.publisher));
+    let name = own.or_else(|| listed.map(|plugin| plugin.publisher.clone()));
+    match (&copy.origin, name) {
+        (Some(Origin::Marketplace { publisher }), Some(name)) => {
+            format!("From the Marketplace, by {name} ({})", clean(publisher))
+        }
         (Some(Origin::Marketplace { publisher }), None) => {
             format!("From the Marketplace, publisher {}", clean(publisher))
         }

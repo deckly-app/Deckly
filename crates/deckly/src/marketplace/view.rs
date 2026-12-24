@@ -110,16 +110,12 @@ impl Window {
         let discover = self.view == View::Discover;
         let everything = discover && self.category.is_none();
         let mut pick = None;
-        if side_row(ui, icon::STOREFRONT, "Discover", everything) {
+        if side_row(ui, icon::STOREFRONT, "Discover", everything, 0) {
             pick = Some(None);
         }
         let installed = self.view == View::Installed;
-        let label = match self.updates_to_tell() {
-            0 => "Installed".to_owned(),
-            1 => "Installed (1 update)".to_owned(),
-            n => format!("Installed ({n} updates)"),
-        };
-        if side_row(ui, icon::PUZZLE_PIECE, &label, installed) {
+        let updates = self.updates_to_tell();
+        if side_row(ui, icon::PUZZLE_PIECE, "Installed", installed, updates) {
             self.select(None);
             self.view = View::Installed;
         }
@@ -133,7 +129,7 @@ impl Window {
             });
             for category in index.categories(self.unavailable) {
                 let on = discover && self.category.as_ref() == Some(&category.key);
-                if side_row(ui, "", &category.label, on) {
+                if side_row(ui, "", &category.label, on, 0) {
                     pick = Some(Some(category.key.clone()));
                 }
             }
@@ -1145,11 +1141,17 @@ fn switch(ui: &mut Ui, on: bool, label: &str) -> Response {
     r.on_hover_text(label)
 }
 
-fn side_row(ui: &mut Ui, glyph: &str, label: &str, on: bool) -> bool {
+/// `updates` are counted at its end, unless there are none.
+fn side_row(ui: &mut Ui, glyph: &str, label: &str, on: bool, updates: usize) -> bool {
     let size = vec2(ui.available_width(), 32.0);
     let (rect, r) = ui.allocate_exact_size(size, Sense::click());
     let r = r.on_hover_cursor(CursorIcon::PointingHand);
-    r.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, on, label));
+    let spoken = match updates {
+        0 => label.to_owned(),
+        1 => format!("{label}, 1 update"),
+        n => format!("{label}, {n} updates"),
+    };
+    r.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, on, &spoken));
     if ui.is_rect_visible(rect) {
         if on || r.hovered() {
             let fill = if on { PREF_FIELD } else { CARD };
@@ -1163,6 +1165,14 @@ fn side_row(ui: &mut Ui, glyph: &str, label: &str, on: bool) -> bool {
             ui.painter()
                 .text(at, Align2::CENTER_CENTER, glyph, font(17.0), color);
             inner.min.x += 27.0;
+        }
+        if updates > 0 {
+            let count = format!("{}  {updates}", icon::ARROW_CIRCLE_UP);
+            let at = pos2(inner.right(), rect.center().y);
+            let place = ui
+                .painter()
+                .text(at, Align2::RIGHT_CENTER, count, font(12.0), LINK);
+            inner.max.x = place.left() - 8.0;
         }
         inner.min.y = rect.center().y - 8.0;
         let id = if on { bold(13.0) } else { font(13.0) };

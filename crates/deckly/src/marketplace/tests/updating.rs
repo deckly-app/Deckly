@@ -8,6 +8,11 @@ use deckly_catalog::Action;
 use serde_json::{Value, json};
 
 const TIMER: &str = "com.example.timer";
+/// How the row of the installed plugins counts one.
+fn one_update() -> String {
+    format!("{}  1", egui_phosphor::regular::ARROW_CIRCLE_UP)
+}
+
 const DAY: u64 = 24 * 60 * 60;
 
 fn v(version: &str) -> semver::Version {
@@ -164,7 +169,7 @@ fn an_update_says_what_is_new_and_restarts_only_that_plugin() {
             "It replaces version 0.0.1",
             "The plugin restarts with it",
             "What is new in the made-up version 0.0.2.",
-            "Installed (1 update)",
+            &one_update(),
         ],
     );
     // Nothing happens by itself.
@@ -215,6 +220,11 @@ fn what_changes_who_or_what_a_plugin_is_needs_a_review() {
         assert_eq!(concerns.len(), 1, "{concerns:?}");
         assert_has(&rig.screen.settle(), &[wanted]);
         rig.click("Cancel");
+        // The list names who made the version that is installed.
+        rig.screen.window.view = View::Installed;
+        rig.screen.window.select(None);
+        assert_has(&rig.screen.settle(), &["by Sample Arcade (sample-arcade)"]);
+        rig.screen.open(COMMUNITY);
         assert!(rig.screen.window.reviewed.is_none());
         // Nor does it go past the review.
         let why = rig.update_past_the_window(COMMUNITY, Vec::new()).unwrap();
@@ -379,7 +389,7 @@ fn copies_from_elsewhere_and_older_versions_get_no_update() {
     rig.check_now();
     let texts = rig.screen.open(TIMER);
     assert!(!texts.contains("is available"), "{texts}");
-    assert!(!texts.contains("(1 update)"), "{texts}");
+    assert!(!texts.contains(&one_update()), "{texts}");
     assert_eq!(rig.count(), 0);
     let why = rig.update_past_the_window(TIMER, Vec::new()).unwrap();
     assert!(why.contains("added from a file or folder"), "{why}");
@@ -395,7 +405,7 @@ fn copies_from_elsewhere_and_older_versions_get_no_update() {
     rig.check_now();
     let texts = rig.screen.open(TIMER);
     assert!(!texts.contains("is available"), "{texts}");
-    assert!(!texts.contains("(1 update)"), "{texts}");
+    assert!(!texts.contains(&one_update()), "{texts}");
     assert_eq!(rig.count(), 0);
     let why = rig.update_past_the_window(TIMER, Vec::new()).unwrap();
     assert!(!why.is_empty());
@@ -549,7 +559,7 @@ fn going_back_restores_the_settings_and_leaves_the_keys_as_they_are() {
     assert_eq!(rig.count(), 0);
     let texts = rig.screen.open(COMMUNITY);
     assert_has(&texts, &["You went back from this version"]);
-    assert!(!texts.contains("(1 update)"), "{texts}");
+    assert!(!texts.contains(&one_update()), "{texts}");
     rig.restart();
     rig.check_now();
     assert_eq!(rig.count(), 0);

@@ -61,7 +61,8 @@ impl Copy {
             && updates::is_update(plugin, self.origin.as_ref(), &self.version)
     }
 
-    fn declared(&self) -> Option<&Declared> {
+    /// What the installed release said about itself, if that was kept.
+    pub fn declared(&self) -> Option<&Declared> {
         self.recorded.as_ref()?.declared.as_deref()
     }
 
