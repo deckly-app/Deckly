@@ -1,5 +1,5 @@
-//! Runs `git` and `gh` for `release` and `publish`. Neither may wait for an answer that
-//! nobody can give: they get no input, prompts are off, and each has a time
+//! Runs `git` and `gh` for `release` and `publish`. Neither program may wait for
+//! an answer that nobody can give: they get no input, prompts are off, and each has a time
 //! limit. Their logins are the author's own; this tool never sees a token.
 
 use std::fmt;
@@ -390,6 +390,15 @@ impl Gh {
         Err(format!("GitHub did not answer: {problem}"))
     }
 
+    /// The bytes of a file that is attached to a release.
+    pub fn download(&self, path: &str) -> Result<Vec<u8>, String> {
+        let out = self.run(&["api", "-H", "Accept: application/octet-stream", path])?;
+        if out.ok {
+            return Ok(out.stdout);
+        }
+        Err(format!("GitHub did not send the file: {}", out.problem()))
+    }
+
     /// Asks GitHub to make something. After an error it may still have done
     /// so: look before asking again.
     pub fn post(&self, path: &str, fields: &[&str]) -> Result<serde_json::Value, String> {
@@ -401,10 +410,12 @@ impl Gh {
         }
         let out = self.run(&args)?;
         if !out.ok {
-            return Err(format!("GitHub refused or did not answer: {}", out.problem()));
+            return Err(format!(
+                "GitHub refused or did not answer: {}",
+                out.problem()
+            ));
         }
-        serde_json::from_slice(&out.stdout)
-            .map_err(|e| format!("cannot read GitHub's answer: {e}"))
+        serde_json::from_slice(&out.stdout).map_err(|e| format!("cannot read GitHub's answer: {e}"))
     }
 }
 

@@ -378,12 +378,10 @@ impl Listing {
             .chain(&media.banner)
     }
 
-    /// The targets of each package.
-    pub fn targets(&self) -> Vec<BTreeSet<&str>> {
-        let targets = |p: &'_ Package| -> BTreeSet<&str> {
-            p.targets.iter().map(|t| t.target.as_str()).collect()
-        };
-        self.packages.iter().map(targets).collect()
+    /// Every target, of all packages.
+    pub fn targets(&self) -> BTreeSet<&str> {
+        let targets = self.packages.iter().flat_map(|p| &p.targets);
+        targets.map(|t| t.target.as_str()).collect()
     }
 
     /// The images of a listing that passed `check`: the icon, the
@@ -423,7 +421,7 @@ impl Listing {
             deckly: &'a Range,
             protocol: u32,
             source: Source<'a>,
-            packages: Vec<Released<'a>>,
+            packages: [Released<'a>; 1],
             changelog: &'a str,
             access: &'a [Access],
             paid_services: &'a [String],
@@ -445,7 +443,7 @@ impl Listing {
             url: &'a str,
             bytes: u64,
             sha256: &'a str,
-            targets: &'a [Target],
+            targets: Vec<&'a Target>,
         }
         #[derive(serde::Serialize)]
         struct Pictures<'a> {
@@ -502,16 +500,14 @@ impl Listing {
                 repository: facts.repository,
                 revision: facts.revision,
             },
-            packages: self
-                .packages
-                .iter()
-                .map(|p| Released {
-                    url: facts.url,
-                    bytes: facts.bytes,
-                    sha256: facts.sha256,
-                    targets: &p.targets,
-                })
-                .collect(),
+            // The shared build joins all systems into one file, however the
+            // listing groups them.
+            packages: [Released {
+                url: facts.url,
+                bytes: facts.bytes,
+                sha256: facts.sha256,
+                targets: self.packages.iter().flat_map(|p| &p.targets).collect(),
+            }],
             changelog: &self.changelog,
             access: &self.access,
             paid_services: &self.paid_services,

@@ -1069,7 +1069,9 @@ fn apply(git: &Git, gh: &Gh, plan: &Plan) -> Result<(), String> {
     let (state, tag, slug) = (&plan.state, &plan.tag, &plan.target.slug);
     // The approval was for what the preview showed.
     let now = self::state(git)?;
-    if now.head != state.head || now.branch != state.branch || known(git, &plan.target)? != plan.refs
+    if now.head != state.head
+        || now.branch != state.branch
+        || known(git, &plan.target)? != plan.refs
     {
         return Err(
             "the repository changed after the preview, so nothing was done; run this again".into(),

@@ -154,10 +154,7 @@ fn write_zip(out: &Path, id: &str, files: &BTreeMap<String, Entry>) -> Result<()
 }
 
 /// Reads a plugin file: its plugin id, manifest and files.
-fn read_file(
-    path: &Path,
-    max: u64,
-) -> Result<(String, Manifest, BTreeMap<String, Entry>), String> {
+fn read_file(path: &Path, max: u64) -> Result<(String, Manifest, BTreeMap<String, Entry>), String> {
     let name = path.display();
     let file = File::open(path).map_err(|e| format!("cannot open {name}: {e}"))?;
     let mut zip =

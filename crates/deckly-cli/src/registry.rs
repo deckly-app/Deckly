@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// The registry's repository. It accepts submissions once maintainers have
 /// put the registry itself there.
@@ -120,7 +121,7 @@ fn names(dir: &Path) -> Vec<String> {
 
 impl Registry {
     /// Gets the registry's history, but only the files that are needed here.
-    pub fn clone(mut git: Git, branch: String, id: &str) -> Result<Self, String> {
+    pub fn load(mut git: Git, branch: String, id: &str) -> Result<Self, String> {
         let slug = Slug::parse(REGISTRY).ok_or("the registry has no name")?;
         let url = address(&slug);
         git.network(&[
@@ -231,10 +232,10 @@ impl Repository {
 
 /// Who publishes the plugin, and what a maintainer has to do first.
 pub struct Publisher {
-    id: String,
-    name: String,
+    pub id: String,
+    pub name: String,
     /// The plugin is not in the registry yet.
-    new: bool,
+    pub new: bool,
     /// What to send to the maintainers when they have not confirmed it.
     pub ask: Option<String>,
 }
@@ -251,7 +252,7 @@ impl Registry {
     ) -> Result<Publisher, String> {
         let owner = &repository.owner;
         let known = self.plugins.iter().find(|p| p.id == id);
-        let reserved = id.to_ascii_lowercase().starts_with("com.deckly.");
+        let reserved = reserved(id);
         if let Some(known) = known {
             if known.repository != repository.url() {
                 return Err(format!(
@@ -285,9 +286,11 @@ impl Registry {
         let (publisher, name) = match known {
             Some(p) => (p.publisher.id.clone(), p.publisher.name.clone()),
             None => {
-                let mut of_owner = self.policy.publishers.iter().filter(|(_, p)| {
-                    p.account == owner.id && (!reserved || p.deckly)
-                });
+                let mut of_owner = self
+                    .policy
+                    .publishers
+                    .iter()
+                    .filter(|(_, p)| p.account == owner.id && (!reserved || p.deckly));
                 let first = of_owner.next().map(|(id, _)| id.clone());
                 if first.is_some() && of_owner.next().is_some() {
                     return Err(format!(
@@ -297,7 +300,15 @@ impl Registry {
                         issues()
                     ));
                 }
-                let publisher = first.unwrap_or_else(|| owner.login.to_ascii_lowercase());
+                let publisher = first.unwrap_or_else(|| {
+                    let login = owner.login.to_ascii_lowercase();
+                    // Somebody else may have had this name before.
+                    if self.policy.publishers.contains_key(&login) {
+                        format!("{login}-{}", owner.id)
+                    } else {
+                        login
+                    }
+                });
                 // A publisher has one name in all its plugins.
                 let name = self
                     .plugins
@@ -307,6 +318,7 @@ impl Registry {
                 (publisher, name.to_owned())
             }
         };
+        self.namespace(id, &publisher)?;
         let confirmed = self
             .policy
             .publishers
@@ -356,19 +368,45 @@ impl Registry {
         };
         Ok(Publisher {
             id: publisher,
-            name,
+            name: clean_line(&name),
             new: known.is_none(),
             ask,
         })
     }
 
-    /// Whether GitHub account `account` may submit for `publisher`.
-    fn may_submit(&self, publisher: &Publisher, account: u64) -> bool {
+    /// Whether an open pull request of `account` counts for the plugin. As
+    /// in the registry: a new ID is nobody's yet, so there any confirmed
+    /// publisher counts, but never a stranger.
+    fn counts(&self, publisher: &Publisher, account: u64) -> bool {
         self.policy
             .publishers
-            .get(&publisher.id)
-            .is_some_and(|p| p.has(account))
+            .iter()
+            .filter(|(id, _)| publisher.new || **id == publisher.id)
+            .any(|(_, p)| p.has(account))
     }
+
+    /// The registry keeps IDs inside another publisher's ID apart.
+    fn namespace(&self, id: &str, publisher: &str) -> Result<(), String> {
+        let id = id.to_ascii_lowercase();
+        let inside = |a: &str, b: &str| a.strip_prefix(b).is_some_and(|r| r.starts_with('.'));
+        let other = self.plugins.iter().find(|p| {
+            let other = p.id.to_ascii_lowercase();
+            p.publisher.id != publisher && (inside(&id, &other) || inside(&other, &id))
+        });
+        other.map_or(Ok(()), |p| {
+            Err(format!(
+                "the ID {id} shares a namespace with {} of another publisher; the plugin needs \
+                 another ID",
+                clean_line(&p.id)
+            ))
+        })
+    }
+}
+
+/// IDs of Deckly's own plugins.
+fn reserved(id: &str) -> bool {
+    let id = id.to_ascii_lowercase();
+    id == "com.deckly" || id.starts_with("com.deckly.")
 }
 
 fn issues() -> String {
@@ -396,21 +434,46 @@ pub struct Candidate {
     pub tree: String,
 }
 
+impl Publisher {
+    /// `plugin.json`, when the registry does not have it yet.
+    pub fn plugin_file(&self, id: &str, repository: &Repository) -> Result<Option<String>, String> {
+        if !self.new {
+            return Ok(None);
+        }
+        let badge = if reserved(id) { "deckly" } else { "community" };
+        let plugin = Plugin {
+            id: id.to_owned(),
+            badge: badge.to_owned(),
+            publisher: Owner {
+                id: self.id.clone(),
+                name: self.name.clone(),
+            },
+            repository: repository.url(),
+        };
+        let text = serde_json::to_string_pretty(&plugin).map_err(|e| e.to_string())?;
+        Ok(Some(text + "\n"))
+    }
+}
+
 impl Registry {
     /// Gives images that would replace another one a name of their own: the
     /// other one may belong to a published release.
     pub fn name_pictures(&self, id: &str, pictures: &mut [Picture]) -> Result<Kept, String> {
         let folder = format!("plugins/{id}/media/");
-        // Lowercase name to the name and its git object.
-        let mut taken: BTreeMap<String, (String, String)> = BTreeMap::new();
-        let list = self.git.text(&["ls-tree", "-r", &self.tip, "--", &folder])?;
+        // Lowercase name to the name and its git object: in the registry,
+        // and in this release.
+        let mut there: BTreeMap<String, (String, String)> = BTreeMap::new();
+        let mut ours = there.clone();
+        let list = self
+            .git
+            .text(&["ls-tree", "-r", &self.tip, "--", &folder])?;
         for line in list.lines() {
             // "<mode> <type> <object>\t<path>"
             if let Some((meta, path)) = line.split_once('\t')
                 && let Some(name) = path.strip_prefix(&folder)
                 && let Some(object) = meta.rsplit(' ').next()
             {
-                taken.insert(name.to_ascii_lowercase(), (name.into(), object.into()));
+                there.insert(name.to_ascii_lowercase(), (name.into(), object.into()));
             }
         }
         let mut kept = Kept::new();
@@ -419,24 +482,25 @@ impl Registry {
             let short: String = picture.sha256.chars().take(12).collect();
             let stem = picture.file.strip_suffix(".png").unwrap_or(&picture.file);
             let stem: String = stem.chars().take(100).collect();
-            for name in [picture.file.clone(), format!("{stem}-{short}.png")] {
-                let same = (name.clone(), object.clone());
-                match taken.get(&name.to_ascii_lowercase()) {
-                    Some(there) if *there != same => continue,
-                    Some(_) => {}
-                    None => {
-                        taken.insert(name.to_ascii_lowercase(), same);
-                        kept.remove(&name);
-                        picture.file = name;
-                        break;
-                    }
-                }
-                if list.contains(&object) {
-                    kept.insert(name.clone());
-                }
-                picture.file = name;
-                break;
+            let names = [picture.file.clone(), format!("{stem}-{short}.png")];
+            let free = names.into_iter().find(|name| {
+                let (key, this) = (name.to_ascii_lowercase(), (name.clone(), object.clone()));
+                [&there, &ours]
+                    .iter()
+                    .all(|taken| taken.get(&key).is_none_or(|other| *other == this))
+            });
+            let name = free.ok_or_else(|| {
+                format!(
+                    "the Marketplace has other images called {} already; rename it in the listing",
+                    picture.file
+                )
+            })?;
+            let key = name.to_ascii_lowercase();
+            if there.contains_key(&key) {
+                kept.insert(name.clone());
             }
+            ours.insert(key, (name.clone(), object));
+            picture.file = name;
         }
         Ok(kept)
     }
@@ -447,35 +511,20 @@ impl Registry {
         Ok(self.git.feed(&args, bytes.to_vec())?.text())
     }
 
+    /// `plugin` is the text of a new plugin's `plugin.json`.
     pub fn candidate(
         &self,
         id: &str,
         version: Version,
-        repository: &Repository,
-        publisher: &Publisher,
+        plugin: Option<String>,
         record: String,
         pictures: Vec<Picture>,
         kept: &Kept,
     ) -> Result<Candidate, String> {
         let folder = format!("plugins/{id}");
         let mut texts = Vec::new();
-        if publisher.new {
-            let badge = if id.to_ascii_lowercase().starts_with("com.deckly.") {
-                "deckly"
-            } else {
-                "community"
-            };
-            let plugin = Plugin {
-                id: id.to_owned(),
-                badge: badge.to_owned(),
-                publisher: Owner {
-                    id: publisher.id.clone(),
-                    name: publisher.name.clone(),
-                },
-                repository: repository.url(),
-            };
-            let text = serde_json::to_string_pretty(&plugin).map_err(|e| e.to_string())?;
-            texts.push((format!("{folder}/plugin.json"), text + "\n"));
+        if let Some(text) = plugin {
+            texts.push((format!("{folder}/plugin.json"), text));
         }
         texts.push((format!("{folder}/releases/{version}.json"), record));
         let mut images: Vec<(String, Picture)> = Vec::new();
@@ -535,6 +584,9 @@ pub struct Pull {
     pub url: String,
 }
 
+/// A fork that GitHub is still filling is not there for git at first.
+const FORK_WAIT: Duration = Duration::from_secs(120);
+
 /// The author's branch and pull request, as they are on GitHub.
 #[derive(Clone, PartialEq)]
 pub struct Place {
@@ -574,15 +626,19 @@ impl Registry {
         let mut before = None;
         for pull in self.open_pulls(gh, id)? {
             let url = clean_line(pull["html_url"].as_str().unwrap_or_default());
-            let by = clean_line(pull["user"]["login"].as_str().unwrap_or("a deleted account"));
+            let by = clean_line(
+                pull["user"]["login"]
+                    .as_str()
+                    .unwrap_or("a deleted account"),
+            );
             let by_id = pull["user"]["id"].as_u64().unwrap_or_default();
             if by_id != me.id {
-                if place.pull.is_none() && self.may_submit(publisher, by_id) {
+                if place.pull.is_none() && self.counts(publisher, by_id) {
                     before.get_or_insert_with(|| (by.clone(), url.clone()));
                 }
-                place
-                    .notes
-                    .push(format!("{by} also has an open pull request for {id}: {url}"));
+                place.notes.push(format!(
+                    "{by} also has an open pull request for {id}: {url}"
+                ));
                 continue;
             }
             if place.pull.is_some() {
@@ -609,12 +665,14 @@ impl Registry {
                 url,
             });
         }
-        if place.pull.is_none()
-            && let Some((by, url)) = before
-        {
+        if let Some((by, url)) = before {
+            let mine = place.pull.map_or_else(String::new, |p| {
+                format!(" Yours, {}, is newer and does not count.", p.url)
+            });
             return Err(format!(
                 "{by} has submitted {id} already, and a plugin has one submission at a time: \
-                 {url}. Replace the candidate there, or have it closed first. Nothing was changed"
+                 {url}.{mine} Replace the candidate there, or have it closed first. Nothing was \
+                 changed"
             ));
         }
         if place.fork.is_none() {
@@ -622,7 +680,7 @@ impl Registry {
         }
         if let Some(fork) = place.fork.clone() {
             place.head = self.head(&fork, &place.branch, id)?;
-            if place.pull.is_none() && place.head.is_some() {
+            if place.pull.is_none() {
                 place.notes.extend(self.closed(gh, me, &place.branch)?);
             }
         }
@@ -691,6 +749,34 @@ impl Registry {
         Ok((repo["fork"] == true && ours)
             .then(|| repo["full_name"].as_str().and_then(Slug::parse))
             .flatten())
+    }
+
+    /// Creates the author's fork, or finds the one they have under another
+    /// name, and waits until git can use it.
+    pub fn make_fork(&self, gh: &Gh, me: &Account) -> Result<Slug, String> {
+        let made = gh.post(
+            &format!("repos/{}/forks", self.slug),
+            &["default_branch_only=true"],
+        );
+        let named = match &made {
+            Ok(fork) => fork["full_name"].as_str().and_then(Slug::parse),
+            // The answer may be lost, and the fork made.
+            Err(_) => self.fork(gh, me)?,
+        };
+        let Some(fork) = named.filter(|f| f.owner.eq_ignore_ascii_case(&me.login)) else {
+            return Err(made.err().unwrap_or_else(|| {
+                "GitHub did not say what your fork of the registry is called".into()
+            }));
+        };
+        let began = Instant::now();
+        loop {
+            match release::refs(&self.git, &address(&fork)) {
+                Ok(refs) if !refs.heads.is_empty() => return Ok(fork),
+                _ if began.elapsed() < FORK_WAIT => std::thread::sleep(Duration::from_secs(2)),
+                Ok(_) => return Err(format!("GitHub is still copying the registry to {fork}")),
+                Err(e) => return Err(format!("{fork} is not ready: {e}")),
+            }
+        }
     }
 
     /// The commit of the fork's branch, loaded here. Fails when the branch
@@ -770,6 +856,70 @@ impl Registry {
         Ok(self.changes(&base, head)? == self.changes(&self.tip, &candidate.tree)?)
     }
 
+    /// How the record differs from the one of a published release.
+    pub fn record_changes(
+        &self,
+        id: &str,
+        last: &Known,
+        candidate: &Candidate,
+    ) -> Result<String, String> {
+        let record =
+            |tree: &str, version: &Version| format!("{tree}:plugins/{id}/releases/{version}.json");
+        let diff = self.git.text(&[
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--unified=0",
+            &record(&self.tip, &last.version),
+            &record(&candidate.tree, &candidate.version),
+        ])?;
+        // Without git's own lines about files and positions.
+        let lines = diff.lines().skip_while(|l| !l.starts_with("@@"));
+        let lines: Vec<&str> = lines.filter(|l| !l.starts_with("@@")).collect();
+        Ok(lines.join("\n"))
+    }
+
+    /// Opens the pull request, unless there is one by now.
+    pub fn open_pull(
+        &self,
+        gh: &Gh,
+        me: &Account,
+        fork: &Slug,
+        branch: &str,
+        id: &str,
+        publisher: &Publisher,
+    ) -> Result<String, String> {
+        // Neither names the version: a later candidate replaces this one in
+        // the same pull request.
+        let made = gh.post(
+            &format!("repos/{}/pulls", self.slug),
+            &[
+                &format!("title=Submit {id}"),
+                &format!("head={}:{branch}", fork.owner),
+                &format!("base={}", self.branch),
+                &format!(
+                    "body=Submits a release of {id} for review. The version, its source and its \
+                     package are in the release record.\n\nMade with deckly-cli publish."
+                ),
+                // Whoever pushes counts as a submitter.
+                "maintainer_can_modify=false",
+            ],
+        );
+        if let Ok(pull) = &made
+            && let Some(url) = pull["html_url"].as_str()
+        {
+            return Ok(clean_line(url));
+        }
+        // The answer may be lost, and the pull request open.
+        if let Some(pull) = self.place(gh, me, id, publisher)?.pull {
+            return Ok(pull.url);
+        }
+        Err(made
+            .err()
+            .unwrap_or_else(|| "GitHub did not say where the pull request is".into()))
+    }
+
     /// The versions that the branch proposes now.
     pub fn proposed(&self, head: &str, id: &str) -> Result<Vec<String>, String> {
         let base = self.git.text(&["merge-base", &self.tip, head])?;
@@ -795,10 +945,7 @@ impl Registry {
         me: &Account,
     ) -> Result<String, String> {
         let above = |a: &str, b: &str| -> Result<bool, String> {
-            Ok(self
-                .git
-                .try_run(&["merge-base", "--is-ancestor", a, b])?
-                .ok)
+            Ok(self.git.try_run(&["merge-base", "--is-ancestor", a, b])?.ok)
         };
         let tip = self.tip.as_str();
         let parents = match head {
