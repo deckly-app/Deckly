@@ -823,10 +823,7 @@ fn preview(git: &Git, plan: &Plan) -> Result<(), String> {
             format!("{e}\nSet git config user.name and user.email, then run this again")
         })?;
         let who = who.rsplitn(3, ' ').last().unwrap_or_default();
-        row(
-            "Made by",
-            format!("{} (public)", clean_line(who)),
-        );
+        row("Made by", format!("{} (public)", clean_line(who)));
     }
 
     changes(git, plan)?;

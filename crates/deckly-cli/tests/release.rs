@@ -777,10 +777,14 @@ fn a_commit_hook_cannot_slip_something_into_the_release() {
 fn in_terminal(w: &World, args: &str, answers: &[(&str, &str)]) -> Option<Ran> {
     use std::io::{Read, Write};
     let mut c = Command::new("script");
-    c.args(["-qec", &format!("stty cols 100 rows 40; '{CLI}' release {args}"), "/dev/null"])
-        .current_dir(&w.project)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped());
+    c.args([
+        "-qec",
+        &format!("stty cols 100 rows 40; '{CLI}' release {args}"),
+        "/dev/null",
+    ])
+    .current_dir(&w.project)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped());
     w.isolate(&mut c);
     c.env("TERM", "xterm")
         .env("NO_COLOR", "1")
@@ -827,15 +831,16 @@ fn cancelling_either_question_changes_nothing() {
     let w = World::new("cancel");
     let before = w.snapshot();
     let (first, second) = ("Create ada/clock?", "Release 0.0.2?");
-    let stops: [(&str, i32, &[(&str, &str)]); 5] = [
-        ("patch", 0, &[(first, "\r")]),
-        ("patch", 0, &[(first, "n")]),
-        ("patch", 1, &[(first, "\u{3}")]),
-        ("patch", 0, &[(first, "y"), (second, "\r")]),
-        ("patch", 1, &[(first, "y"), (second, "\u{1b}")]),
+    type Answers<'a> = &'a [(&'a str, &'a str)];
+    let stops: [(i32, Answers); 5] = [
+        (0, &[(first, "\r")]),
+        (0, &[(first, "n")]),
+        (1, &[(first, "\u{3}")]),
+        (0, &[(first, "y"), (second, "\r")]),
+        (1, &[(first, "y"), (second, "\u{1b}")]),
     ];
-    for (args, code, answers) in stops {
-        let Some(ran) = in_terminal(&w, args, answers) else {
+    for (code, answers) in stops {
+        let Some(ran) = in_terminal(&w, "patch", answers) else {
             return;
         };
         assert_eq!(ran.code, Some(code), "{answers:?}:\n{}", ran.text);
