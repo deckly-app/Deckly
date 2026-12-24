@@ -211,18 +211,180 @@ fn command_names(args: &[u8]) -> (Option<String>, Option<String>) {
     let program = args.next();
     let script = program
         .as_deref()
-        .is_some_and(is_interpreter)
-        .then(|| args.find(|arg| !arg.starts_with('-')))
-        .flatten();
+        .and_then(interpreter)
+        .and_then(|name| script(options(name), args));
     (program, script)
 }
 
-/// Also with a version at the end, as `python3.13`.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 fn is_interpreter(program: &str) -> bool {
+    interpreter(program).is_some()
+}
+
+/// The interpreter's name, also with a version at the end, as `python3.13`.
+#[cfg(any(target_os = "linux", test))]
+fn interpreter(program: &str) -> Option<&'static str> {
     let name = program.rsplit('/').next().unwrap_or(program);
     let name = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
-    INTERPRETERS.contains(&name)
+    INTERPRETERS.into_iter().find(|known| *known == name)
+}
+
+/// The options of an interpreter that decide which argument is its script.
+/// An option missing here is taken to stand alone; one that takes a value
+/// and is missing could make that value look like the script.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Default)]
+struct Options {
+    /// Take the next argument as their value.
+    value: &'static [&'static str],
+    /// Run code or a module from the command line: there is no script.
+    code: &'static [&'static str],
+    /// Name the script in the next argument.
+    script: &'static [&'static str],
+    /// Single letters may be written together, as `-ec`, and a value may
+    /// follow its letter, as `-Wignore`.
+    clusters: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn options(interpreter: &str) -> Options {
+    match interpreter {
+        "bash" | "dash" | "fish" | "ksh" | "sh" | "zsh" => Options {
+            value: &[
+                "-o",
+                "+o",
+                "-O",
+                "+O",
+                "--rcfile",
+                "--init-file",
+                "-C",
+                "--init-command",
+            ],
+            code: &["-c", "--command"],
+            clusters: true,
+            ..Options::default()
+        },
+        "python" => Options {
+            value: &["-W", "-X", "--check-hash-based-pycs"],
+            code: &["-c", "-m"],
+            clusters: true,
+            ..Options::default()
+        },
+        "node" | "bun" | "deno" => Options {
+            value: &[
+                "-r",
+                "--require",
+                "--import",
+                "--loader",
+                "--experimental-loader",
+                "-C",
+                "--conditions",
+                "--env-file",
+                "--title",
+                "--input-type",
+                "--preload",
+            ],
+            code: &["-e", "--eval", "-p", "--print"],
+            ..Options::default()
+        },
+        "perl" => Options {
+            value: &["-I"],
+            code: &["-e", "-E"],
+            clusters: true,
+            ..Options::default()
+        },
+        "ruby" => Options {
+            value: &["-I", "-r", "-C", "-E"],
+            code: &["-e"],
+            clusters: true,
+            ..Options::default()
+        },
+        "php" => Options {
+            value: &["-c", "-d", "-z"],
+            code: &["-r", "-a"],
+            script: &["-f"],
+            clusters: true,
+        },
+        "lua" | "luajit" => Options {
+            value: &["-l"],
+            code: &["-e"],
+            clusters: true,
+            ..Options::default()
+        },
+        "java" => Options {
+            value: &[
+                "-cp",
+                "-classpath",
+                "--class-path",
+                "-p",
+                "--module-path",
+                "--upgrade-module-path",
+                "--add-modules",
+                "--add-opens",
+                "--add-exports",
+                "--add-reads",
+                "--limit-modules",
+            ],
+            code: &["-m", "--module"],
+            script: &["-jar"],
+            ..Options::default()
+        },
+        "gjs" => Options {
+            value: &["-I", "--include-path"],
+            code: &["-c", "--command"],
+            ..Options::default()
+        },
+        _ => Options::default(),
+    }
+}
+
+/// The script an interpreter runs, from the arguments after its name.
+#[cfg(any(target_os = "linux", test))]
+fn script(options: Options, mut args: impl Iterator<Item = String>) -> Option<String> {
+    while let Some(arg) = args.next() {
+        let arg = arg.as_str();
+        if arg == "--" || options.script.contains(&arg) {
+            return args.next();
+        }
+        if arg == "-" || options.code.contains(&arg) {
+            return None;
+        }
+        if options.value.contains(&arg) {
+            args.next();
+            continue;
+        }
+        let Some(letters) = arg.strip_prefix('-') else {
+            return Some(arg.to_owned());
+        };
+        if !options.clusters || letters.starts_with('-') {
+            continue;
+        }
+        let mut letters = letters.chars();
+        while let Some(letter) = letters.next() {
+            let is = |list: &[&str]| {
+                list.iter()
+                    .any(|o| o.strip_prefix('-') == Some(&*letter.to_string()))
+            };
+            if is(options.code) {
+                return None;
+            }
+            let last = letters.as_str().is_empty();
+            if is(options.script) {
+                return if last {
+                    args.next()
+                } else {
+                    Some(letters.as_str().to_owned())
+                };
+            }
+            if is(options.value) {
+                if last {
+                    args.next();
+                }
+                break;
+            }
+        }
+    }
+    None
 }
 
 /// Windows names a program with its `.exe`; people often leave it out.
@@ -420,6 +582,51 @@ mod tests {
             b"tail\0-f\0run.py\0",
         ] {
             assert_eq!(command_names(args).1, None);
+        }
+    }
+
+    /// `node --require preload.js main.js` was once taken for `preload.js`,
+    /// so closing `preload.js` would have ended `main.js`.
+    #[test]
+    fn the_value_of_an_option_is_not_the_script() {
+        let script = |args: &[u8]| command_names(args).1;
+        let is = |name: &str| Some(name.to_owned());
+        for (args, expected) in [
+            (
+                b"node\0--require\0/tmp/preload.js\0/tmp/main.js\0".as_slice(),
+                is("/tmp/main.js"),
+            ),
+            (
+                b"node\0-r\0pre.js\0--import\0x.mjs\0main.js\0",
+                is("main.js"),
+            ),
+            (b"node\0--require=pre.js\0main.js\0", is("main.js")),
+            (b"node\0--\0-odd.js\0", is("-odd.js")),
+            (b"bash\0-e\0script.sh\0", is("script.sh")),
+            (b"bash\0-o\0pipefail\0script.sh\0", is("script.sh")),
+            (b"bash\0-eo\0pipefail\0script.sh\0", is("script.sh")),
+            (b"python3\0-W\0ignore\0-u\0run.py\0", is("run.py")),
+            (b"python3\0-Wignore\0run.py\0", is("run.py")),
+            (b"java\0-cp\0lib.jar\0Main\0", is("Main")),
+            (b"java\0-jar\0app.jar\0", is("app.jar")),
+            (b"ruby\0-I\0lib\0-r\0json\0app.rb\0", is("app.rb")),
+            (b"php\0-c\0php.ini\0index.php\0", is("index.php")),
+            (b"php\0-f\0index.php\0", is("index.php")),
+            (b"lua\0-l\0socket\0main.lua\0", is("main.lua")),
+            // Code on the command line is no script.
+            (b"sh\0-c\0exec run.sh\0", None),
+            (b"bash\0-ec\0run.sh\0", None),
+            (b"python3\0-c\0import run\0", None),
+            (b"python3\0-m\0http.server\0", None),
+            (b"node\0-e\0main.js\0", None),
+            (b"node\0--eval\0main.js\0", None),
+            (b"perl\0-ne\0print\0file.txt\0", None),
+            (b"ruby\0-e\0puts 1\0", None),
+            (b"php\0-r\0echo 1;\0", None),
+            (b"java\0-m\0app/Main\0", None),
+            (b"node\0--require\0", None),
+        ] {
+            assert_eq!(script(args), expected, "{}", String::from_utf8_lossy(args));
         }
     }
 
