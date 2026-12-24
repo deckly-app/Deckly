@@ -24,6 +24,7 @@ pub use deckly_plugin_protocol as proto;
 pub use deckly_plugin_protocol::{Color, Face, HostMessage, ImageFormat};
 pub use guard::{GUARD_ARG, run_guard};
 pub use manifest::{Entry, Manifest};
+pub use pipe::session;
 pub use protocol::{AppInfo, Command, DeviceInfo, Instance, TitleParameters};
 
 use protocol::{REGISTER_INSPECTOR, REGISTER_PLUGIN};

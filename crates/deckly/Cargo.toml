@@ -6,10 +6,17 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+# Development only: browse a catalog signed with disposable test keys (see
+# src/marketplace/source.rs). A release build with it does not compile.
+test-marketplace = ["deckly-trust/test-trust"]
+
 [dependencies]
+deckly-catalog.workspace = true
 deckly-core.workspace = true
 deckly-device.workspace = true
 deckly-plugin-host.workspace = true
+deckly-trust.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 eframe = { version = "0.36.2", default-features = false, features = ["accesskit", "default_fonts", "wayland", "wgpu", "x11"] }
@@ -89,6 +96,11 @@ objc2 = { version = "0.6.5", default-features = false, features = ["std"] }
 # Keeps a start in the tray from taking the focus at login; already in the
 # tree through eframe.
 winit = { version = "0.30.13", default-features = false }
+
+[dev-dependencies]
+# Tests sign their own catalogs. Cargo does not turn this feature on for the
+# program itself.
+deckly-trust = { workspace = true, features = ["test-trust"] }
 
 [lints]
 workspace = true

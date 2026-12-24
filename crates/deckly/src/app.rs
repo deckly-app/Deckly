@@ -364,6 +364,7 @@ pub struct App {
     image_editor: Option<crate::image_editor::Editor>,
     /// Finds FFmpeg for video import, and offers to set it up.
     video_setup: crate::video_setup::VideoSetup,
+    marketplace: crate::marketplace::Marketplace,
     wallpaper_editor: Option<WallpaperEditor>,
     clipboard: Option<KeyClipboard>,
     pending_paste: Option<PendingPaste>,
@@ -442,6 +443,7 @@ impl App {
             open_monitors: Default::default(),
             image_editor: None,
             video_setup: Default::default(),
+            marketplace: Default::default(),
             wallpaper_editor: None,
             clipboard: None,
             pending_paste: None,
@@ -510,6 +512,7 @@ impl App {
     fn hide(&mut self, ctx: &egui::Context) {
         self.save_pending(true);
         self.prefs.close();
+        self.marketplace.close();
         self.prefs_after_show = false;
         if let Some(host) = &self.host {
             host.close_inspector();
@@ -948,6 +951,19 @@ impl App {
             runtime::lock(&self.state).catalog.plugins.clone();
         let query = self.search.trim().to_lowercase();
         ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.add_space(17.0);
+            let label = format!("{}  Marketplace…", icon::STOREFRONT);
+            let button = ui
+                .button(label)
+                .on_hover_text("Find plugins for Deckly in a window of its own");
+            button.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Marketplace")
+            });
+            if button.clicked() {
+                self.marketplace.open(ui.ctx());
+            }
+        });
         ui.horizontal(|ui| {
             ui.add_space(17.0);
             if ui
@@ -4425,6 +4441,11 @@ impl eframe::App for App {
             profile.device,
         );
         self.video_setup(&ctx);
+        if let Some(url) = self.marketplace.show(&ctx)
+            && let Err(e) = crate::os::open_url(&url)
+        {
+            runtime::lock(&self.state).notify(e);
+        }
         self.plugin_settings_window(&ctx);
         self.rename_window(&ctx);
         self.update_banner(&ctx);
@@ -5328,7 +5349,9 @@ mod tray_tests {
         let ctx = egui::Context::default();
         let mut app = tray_editor(false);
         app.prefs.open(&ctx, None);
+        app.marketplace.open(&ctx);
         let commands = pass(&mut app, &ctx, true);
+        assert!(!app.marketplace.is_open());
         assert!(commands.contains(&ViewportCommand::CancelClose));
         assert!(commands.contains(&ViewportCommand::Visible(false)));
         assert!(app.background.hidden.load(Ordering::Relaxed));
@@ -6001,6 +6024,7 @@ mod clipboard_tests {
             open_monitors: Default::default(),
             image_editor: None,
             video_setup: Default::default(),
+            marketplace: Default::default(),
             wallpaper_editor: None,
             clipboard: None,
             pending_paste: None,

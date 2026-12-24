@@ -288,8 +288,9 @@ fn device(d: &crate::DeviceInfo) -> Device {
     }
 }
 
-/// The Linux desktop session: `wayland`, `x11` or empty.
-fn session() -> &'static str {
+/// The Linux desktop session: `wayland`, `x11` or empty. Plugins are told
+/// this one, so it also decides which plugins work here.
+pub fn session() -> &'static str {
     if !cfg!(target_os = "linux") {
         return "";
     }
