@@ -10,7 +10,7 @@ use crate::args::{Bump, ReleaseArgs};
 use crate::exposure::{self, Exposure};
 use crate::project::{Project, cargo};
 use crate::repo::{Answer, Gh, Git, Slug, clean, clean_line};
-use crate::{build, bump, prompt, term, validate};
+use crate::{build, bump, prompt, secrets, term, validate};
 use semver::Version;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -56,6 +56,8 @@ struct Plan {
     tag: String,
     /// The tag is there already, from an interrupted release.
     tagged: bool,
+    /// What that tag says, which is pushed with it.
+    tag_text: String,
     checked: Checked,
     exposure: Exposure,
 }
@@ -108,6 +110,11 @@ pub fn command(args: &ReleaseArgs) -> Result<(), String> {
             .collect();
         exposure::check(&git, &state.head, &known)
     })?;
+    let tag_text = if tagged {
+        tag_text(&git, &tag)?
+    } else {
+        String::new()
+    };
     let checked = check_copy(&git, &project, args, &state, &old, &new)?;
     own_versions(choice, checked.id.starts_with("com.deckly."))?;
     if tagged && !checked.paths.is_empty() {
@@ -126,6 +133,7 @@ pub fn command(args: &ReleaseArgs) -> Result<(), String> {
         new,
         tag,
         tagged,
+        tag_text,
         checked,
         exposure,
     };
@@ -371,6 +379,29 @@ fn local_tag(git: &Git, tag: &str) -> Result<Option<String>, String> {
     let name = format!("refs/tags/{tag}^{{commit}}");
     let out = git.try_run(&["rev-parse", "-q", "--verify", &name])?;
     Ok(out.ok.then(|| out.text()))
+}
+
+/// The tagger and message of a tag that is here already: the author may have
+/// written it by hand, and it becomes public too. Empty for a plain tag.
+fn tag_text(git: &Git, tag: &str) -> Result<String, String> {
+    let name = format!("refs/tags/{tag}");
+    if git.text(&["cat-file", "-t", &name])? != "tag" {
+        return Ok(String::new());
+    }
+    let object = git.run(&["cat-file", "tag", &name])?;
+    if let Some(found) = secrets::scan(&object.stdout).first() {
+        return Err(format!(
+            "the message of the tag {tag} looks like it has a secret ({}; the value is not \
+             shown) and would become public. Nothing was changed or published. Delete the tag \
+             with `git tag -d {tag}`, then run this again",
+            found.rule
+        ));
+    }
+    git.text(&[
+        "for-each-ref",
+        "--format=%(taggername) %(taggeremail)%0a%(contents)",
+        &name,
+    ])
 }
 
 /// Which version to make, from the flags or by asking.
@@ -824,6 +855,13 @@ fn preview(git: &Git, plan: &Plan) -> Result<(), String> {
         })?;
         let who = who.rsplitn(3, ' ').last().unwrap_or_default();
         row("Made by", format!("{} (public)", clean_line(who)));
+    }
+
+    if !plan.tag_text.is_empty() {
+        println!("\nThe tag is here already and becomes public with this text:");
+        for line in plan.tag_text.lines() {
+            println!("  {}", clean_line(line));
+        }
     }
 
     changes(git, plan)?;

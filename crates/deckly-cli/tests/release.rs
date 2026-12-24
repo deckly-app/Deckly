@@ -750,6 +750,40 @@ fn an_interrupted_release_is_finished_and_not_repeated() {
     assert_eq!(created, 2);
 }
 
+/// A tag made by hand is pushed as it is, with whatever its author wrote.
+#[test]
+fn the_text_of_a_tag_that_is_here_already_is_shown_and_scanned() {
+    let w = World::new("own-tag").with_remote();
+    // The workflow of an earlier release, so that the tag can stay.
+    w.release(&["patch", "--approve-release", "0.0.2"])
+        .says(0, &["v0.0.2 is on GitHub"]);
+    let toml = w.read("Cargo.toml").replace("0.0.2", "0.0.3");
+    let lock = w.read("Cargo.lock").replace("0.0.2", "0.0.3");
+    w.write("Cargo.toml", &toml);
+    w.write("Cargo.lock", &lock);
+    w.commit("Raise the version");
+    w.git(&[
+        "tag",
+        "-a",
+        "-m",
+        &format!("password = \"{RANDOM}\""),
+        "v0.0.3",
+    ]);
+    let go = ["current", "--approve-release", "0.0.3"];
+    w.refuses(&go, &["the message of the tag v0.0.3", "git tag -d v0.0.3"]);
+    w.git(&["tag", "-d", "v0.0.3"]);
+    w.git(&["tag", "-a", "-m", "Thanks to Grace", "v0.0.3"]);
+    w.release(&go).says(
+        0,
+        &[
+            "becomes public with this text",
+            "Ada <ada@example.org>",
+            "Thanks to Grace",
+            "v0.0.3 is on GitHub",
+        ],
+    );
+}
+
 #[test]
 fn a_commit_hook_cannot_slip_something_into_the_release() {
     let go = ["patch", "--approve-release", "0.0.2"];
