@@ -1069,6 +1069,17 @@ impl App {
         } else {
             status_text(&p.status)
         };
+        // Why it gets no settings, once it is known where it came from.
+        let origin = host.origin(&p.id);
+        let owner = crate::secrets::Owner::new(&p.id, origin.as_ref());
+        let withheld = origin
+            .is_some()
+            .then(|| crate::secrets::withheld(owner))
+            .flatten();
+        let color = if withheld.is_some() { WARNING } else { color };
+        if withheld.is_some() {
+            status.push_str(" · without its settings");
+        }
         if p.dev_source.is_some() {
             status = format!("Development · {status}");
         }
@@ -1090,6 +1101,12 @@ impl App {
                 "\n\nDevelopment plugin, linked from\n{}\nIt restarts from a fresh copy \
                  after each build of deckly-cli dev.",
                 source.display()
+            ));
+        }
+        if let Some(why) = &withheld {
+            hover.push_str(&format!(
+                "\n\n{why} To allow it, right-click and choose \"{}\".",
+                crate::secrets::ALLOW
             ));
         }
         let resp = resp.on_hover_text(hover);
@@ -1119,6 +1136,42 @@ impl App {
                 .clicked()
             {
                 host.restart(&p.id);
+                ui.close();
+            }
+            if withheld.is_some()
+                && ui
+                    .button(format!("{}  {}", icon::KEY, crate::secrets::ALLOW))
+                    .on_hover_text(crate::secrets::ALLOW_WHY)
+                    .clicked()
+            {
+                crate::forms::allow(owner, Some(host), &self.state);
+                ui.close();
+            }
+            if host.copy_changed(&p.id)
+                && ui
+                    .button(format!("{}  Keep Changed Copy", icon::SEAL_CHECK))
+                    .on_hover_text(
+                        "Run its files as they are now. It gets no settings and no secrets \
+                         until you allow that too, and then only the settings of its keys: \
+                         the secrets saved so far stay with the copy they were saved for.",
+                    )
+                    .clicked()
+            {
+                // Its files are read in full.
+                let host = host.clone();
+                let state = self.state.clone();
+                let (id, name) = (p.id.clone(), p.name.clone());
+                std::thread::spawn(move || {
+                    let text = match host.keep_copy(&id) {
+                        Ok(()) => format!(
+                            "{name} was kept. It has no settings until you choose \"{}\" in \
+                             its menu",
+                            crate::secrets::ALLOW
+                        ),
+                        Err(e) => format!("{name} was not kept: {e}"),
+                    };
+                    runtime::lock(&state).notify(text);
+                });
                 ui.close();
             }
             if ui
@@ -1182,10 +1235,14 @@ impl App {
 
     /// Opens a Deckly plugin's settings window with its stored settings.
     fn open_plugin_settings(&mut self, plugin: &str) {
+        let origin = self.host.as_ref().and_then(|h| h.origin(plugin));
+        let owner = crate::secrets::Owner::new(plugin, origin.as_ref());
         self.plugin_settings = Some(PluginSettings {
             plugin: plugin.to_owned(),
             version: runtime::lock(&self.state).globals_version,
-            settings: plugins::load_global(plugin),
+            settings: plugins::load_global(owner),
+            withheld: crate::secrets::withheld(owner).is_some(),
+            origin,
             form: crate::forms::FormState::default(),
         });
     }
@@ -3026,11 +3083,26 @@ impl App {
         }
     }
 
+    /// Where the running copy of a plugin came from and why it gets no
+    /// settings; `None` when it does.
+    fn withheld(&self, plugin: &str) -> Option<(crate::secrets::Origin, String)> {
+        let origin = self.host.as_ref()?.origin(plugin)?;
+        let owner = crate::secrets::Owner::new(plugin, Some(&origin));
+        let why = crate::secrets::withheld(owner)?;
+        Some((origin, why))
+    }
+
     /// The inspector row of a plugin action. Its settings page, a web page
     /// of the plugin's, shows below the form where the editor can place it
     /// (`plugin_page`); elsewhere it opens in a window of its own.
     fn plugin_form(&mut self, ui: &mut Ui, p: &PluginView) {
         ui.label(RichText::new("Settings").color(TEXT_DIM));
+        if let Some((origin, why)) = self.withheld(&p.id) {
+            let owner = crate::secrets::Owner::new(&p.id, Some(&origin));
+            crate::forms::withheld_row(ui, &why, owner, self.host.as_ref(), &self.state);
+            ui.end_row();
+            return;
+        }
         ui.vertical(|ui| {
             if p.has_inspector && INLINE_PLUGIN_PAGES {
                 ui.horizontal(|ui| {
@@ -3062,6 +3134,14 @@ impl App {
                     } else {
                         host.open_inspector(p.instance.clone());
                     }
+                }
+                let error = self
+                    .host
+                    .as_ref()
+                    .and_then(|h| h.inspector_error(&p.instance.context));
+                if let Some(why) = error {
+                    let why = format!("The settings page was not opened: {why}");
+                    ui.add(egui::Label::new(RichText::new(why).color(WARNING)).wrap());
                 }
             } else {
                 ui.label(RichText::new("This action has no settings.").color(TEXT_DIM));
@@ -3135,10 +3215,16 @@ impl App {
                 .and_then(|p| Some((p.name.clone(), p.form.clone()?)));
             (form, s.globals_version)
         };
-        // The plugin stored settings of its own: show those.
-        if open.version != version {
-            open.settings = plugins::load_global(&open.plugin);
+        // The plugin stored settings of its own, or another copy runs now
+        // or was allowed: show those.
+        let origin = self.host.as_ref().and_then(|h| h.origin(&open.plugin));
+        let owner = crate::secrets::Owner::new(&open.plugin, origin.as_ref());
+        let withheld = crate::secrets::withheld(owner).is_some();
+        if (open.version, &open.origin, open.withheld) != (version, &origin, withheld) {
+            open.settings = plugins::load_global(owner);
             open.version = version;
+            open.origin.clone_from(&origin);
+            open.withheld = withheld;
         }
         let Some((name, form)) = form else {
             self.plugin_settings = None;
@@ -3171,8 +3257,10 @@ impl App {
                         changed = outcome.secret_changed || open.settings != before;
                     });
             });
-        if changed {
-            match plugins::store_global(&open.plugin, &open.settings) {
+        // Nothing of a copy without settings is stored; one allowed just now
+        // shows its own from the next frame on.
+        if changed && !withheld {
+            match plugins::store_global(owner, &open.settings) {
                 Ok(()) => {
                     if let Some(host) = &self.host {
                         let msg = deckly_plugin_host::protocol::did_receive_global_settings(
@@ -3202,6 +3290,11 @@ impl App {
         let Some(host) = self.host.clone() else {
             return;
         };
+        // The form says why, and how to allow it.
+        if self.withheld(&p.id).is_some() {
+            self.plugin_page_requested = None;
+            return;
+        }
         let requested = (p.instance.context.clone(), p.instance.action.clone());
         let open = host
             .inspector()
@@ -3216,13 +3309,14 @@ impl App {
         if open {
             self.plugin_page_area = Some(area);
         } else {
-            painter.text(
-                area.center(),
-                Align2::CENTER_CENTER,
-                "Loading the plugin's settings page…",
-                font(12.0),
-                TEXT_DIM,
-            );
+            let (text, color) = match host.inspector_error(&p.instance.context) {
+                Some(why) => (format!("The settings page was not opened: {why}"), WARNING),
+                None => ("Loading the plugin's settings page…".to_owned(), TEXT_DIM),
+            };
+            let text = painter.layout(text, font(12.0), color, (area.width() - 24.0).max(0.0));
+            // Above the button, however many lines it takes.
+            let at = area.center() - vec2(text.size().x / 2.0, text.size().y - 8.0);
+            painter.galley(at, text, color);
             let retry = Rect::from_center_size(area.center() + vec2(0.0, 26.0), vec2(120.0, 24.0));
             if area.contains_rect(retry)
                 && ui.put(retry, egui::Button::new("Retry settings")).clicked()
@@ -4623,6 +4717,9 @@ struct PluginSettings {
     /// `globals_version` when the settings were read.
     version: u64,
     settings: serde_json::Value,
+    /// The copy they were read for, and whether it may not have them.
+    origin: Option<crate::secrets::Origin>,
+    withheld: bool,
     form: crate::forms::FormState,
 }
 

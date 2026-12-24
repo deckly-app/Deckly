@@ -16,6 +16,7 @@ pub mod manifest;
 mod node;
 mod pipe;
 pub mod protocol;
+mod provenance;
 mod server;
 mod wine;
 
@@ -26,13 +27,14 @@ pub use guard::{GUARD_ARG, run_guard};
 pub use manifest::{Entry, Manifest};
 pub use pipe::session;
 pub use protocol::{AppInfo, Command, DeviceInfo, Instance, TitleParameters};
+pub use provenance::{Origin, Provenance, Release};
 
 use protocol::{REGISTER_INSPECTOR, REGISTER_PLUGIN};
 use server::{Server, ServerEvent};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -66,6 +68,9 @@ pub struct Config {
     pub wine: Option<PathBuf>,
     /// Where Node.js builds downloaded for plugins are kept.
     pub runtimes_dir: PathBuf,
+    /// Where each installed plugin came from and which files it came with
+    /// (see `provenance`); outside the plugins folder.
+    pub provenance_dir: PathBuf,
     /// A program that runs `<guard> --plugin-guard <plugin command>` (see
     /// [`run_guard`]); Deckly passes itself. Without one, plugins run
     /// directly and may outlive a host that crashed.
@@ -109,6 +114,9 @@ pub struct Plugin {
     /// A development plugin's linked folder; `dir` is then the copy it runs
     /// from.
     pub source: Option<PathBuf>,
+    /// Where the copy that runs came from; `None` until it passed the check
+    /// before its start, and for a copy that did not.
+    pub provenance: Option<Provenance>,
 }
 
 impl Plugin {
@@ -121,13 +129,22 @@ impl Plugin {
 pub enum HostEvent {
     /// A plugin registered: tell it about the devices and its visible keys.
     Started(String),
+    /// `origin` is that of the copy that sent it, which may no longer run
+    /// by the time the event is handled. `withheld` when the process that
+    /// sent it was started without the plugin's settings: what it saves
+    /// comes from empty ones, even if the copy was allowed them since.
     Command {
         plugin: String,
+        origin: Option<Origin>,
+        withheld: bool,
         command: Command,
     },
     /// From the open property inspector, which belongs to `instance`.
+    /// `withheld` when it, or its plugin, was started without settings.
     InspectorCommand {
         plugin: String,
+        origin: Option<Origin>,
+        withheld: bool,
         instance: Instance,
         command: Command,
     },
@@ -137,6 +154,9 @@ pub enum HostEvent {
 
 struct OpenInspector {
     plugin: String,
+    origin: Option<Origin>,
+    /// Opened without the key's settings.
+    withheld: bool,
     instance: Instance,
     token: String,
 }
@@ -147,8 +167,9 @@ struct Shared {
     /// The supervisor needs these manifests to launch the candidates, but
     /// the editor must not see their actions or settings forms yet.
     pending: HashSet<String>,
-    /// Registration token of each running plugin.
-    live: HashMap<String, String>,
+    /// Registration token of each running plugin, and where its copy came
+    /// from.
+    live: HashMap<String, (String, Option<Origin>)>,
     /// The input of each running Deckly plugin, with its launch token.
     pipes: HashMap<String, (String, pipe::Pipe)>,
     devices: Vec<DeviceInfo>,
@@ -157,12 +178,53 @@ struct Shared {
     owner: Option<i64>,
     /// Sees settings on their way to a Deckly plugin.
     filter: Option<SettingsFilter>,
+    /// Installed plugins not started because their files changed. One that
+    /// is linked meanwhile runs from its link, and is refused again once
+    /// unlinked.
+    changed: HashSet<String>,
+    /// Whether a copy may have the settings Deckly keeps for the plugin.
+    gate: Option<SettingsGate>,
+    /// The key whose property inspector could not be opened, and why.
+    inspector_error: Option<(String, String)>,
+}
+
+impl Shared {
+    /// Whether nothing of this copy may reach the app: a replacement that
+    /// has not started, or a copy refused for changed files, also while a
+    /// rescan reads its manifest again.
+    fn hidden(&self, p: &Plugin) -> bool {
+        self.pending.contains(&p.id) || (p.source.is_none() && self.changed.contains(&p.id))
+    }
+}
+
+/// Whether the copy of `plugin` from `origin` may have its settings. Asked
+/// without the host's lock: the gate may read or write a file.
+fn may_have_settings(gate: Option<SettingsGate>, plugin: &str, origin: Option<&Origin>) -> bool {
+    gate.is_none_or(|gate| origin.is_some_and(|origin| gate(plugin, origin)))
+}
+
+/// `text`, an event for a plugin or its property inspector, without the
+/// settings in it.
+fn without_settings(text: &str) -> String {
+    let Ok(mut event) = serde_json::from_str::<serde_json::Value>(text) else {
+        return "{}".into();
+    };
+    if let Some(settings) = event.pointer_mut("/payload/settings") {
+        *settings = serde_json::json!({});
+    }
+    event.to_string()
 }
 
 /// Changes the settings in a message on its way to a Deckly plugin, given
-/// the plugin id. The app uses it to put secrets back in, which the profile
-/// holds only as references.
-pub type SettingsFilter = Arc<dyn Fn(&str, &mut serde_json::Value) + Send + Sync>;
+/// the plugin id and the origin of the running copy the message goes to.
+/// The app uses it to put secrets back in, which the profile holds only as
+/// references.
+pub type SettingsFilter = Arc<dyn Fn(&str, &Origin, &mut serde_json::Value) + Send + Sync>;
+
+/// Whether the copy of a plugin from an origin may have the settings Deckly
+/// keeps for the plugin. One that may not is told of its keys with empty
+/// settings.
+pub type SettingsGate = Arc<dyn Fn(&str, &Origin) -> bool + Send + Sync>;
 
 enum Ctl {
     Server(ServerEvent),
@@ -170,7 +232,11 @@ enum Ctl {
     Restart(String),
     Reload(String, Sender<Result<String, String>>),
     Unlink(String, Sender<Result<(), String>>),
-    Install(Box<install::Staged>, Sender<Result<String, String>>),
+    Install(
+        Box<(install::Staged, provenance::Copy)>,
+        Sender<Result<String, String>>,
+    ),
+    KeepCopy(String, Sender<Result<(), String>>),
     Remove(String, Sender<Result<(), String>>),
     OpenInspector(Instance),
     CloseInspector,
@@ -206,6 +272,25 @@ fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
 impl Host {
     /// Starts the WebSocket server and every installed plugin.
     pub fn start(config: Config, events: Sender<HostEvent>) -> std::io::Result<Self> {
+        Self::start_with(config, events, None)
+    }
+
+    /// [`Host::start`], with what decides whether a copy gets the settings
+    /// in the events for it and its property inspector. It is asked at each
+    /// start of a plugin too, so it is there before the first one.
+    pub fn start_gated(
+        config: Config,
+        events: Sender<HostEvent>,
+        gate: SettingsGate,
+    ) -> std::io::Result<Self> {
+        Self::start_with(config, events, Some(gate))
+    }
+
+    fn start_with(
+        config: Config,
+        events: Sender<HostEvent>,
+        gate: Option<SettingsGate>,
+    ) -> std::io::Result<Self> {
         std::fs::create_dir_all(&config.plugins_dir)?;
         std::fs::create_dir_all(&config.logs_dir)?;
         install::clean(&config.plugins_dir);
@@ -217,7 +302,10 @@ impl Host {
                 .unwrap_or_else(|p| p.into_inner())
                 .send(Ctl::Server(e));
         })?;
-        let shared = Arc::new(Mutex::new(Shared::default()));
+        let shared = Arc::new(Mutex::new(Shared {
+            gate,
+            ..Shared::default()
+        }));
         let host = Self {
             ctl,
             shared: shared.clone(),
@@ -226,6 +314,7 @@ impl Host {
             logs_dir: config.logs_dir.clone(),
         };
         let mut supervisor = Supervisor {
+            provenance: provenance::Store::new(config.provenance_dir.clone()),
             ctl: host.ctl.clone(),
             inspector_place: None,
             node_waiting: HashMap::new(),
@@ -259,7 +348,7 @@ impl Host {
         let s = lock(&self.shared);
         let mut plugins = s.plugins.clone();
         for p in &mut plugins {
-            if s.pending.contains(&p.id) {
+            if s.hidden(p) {
                 p.manifest = None;
             }
         }
@@ -276,7 +365,7 @@ impl Host {
         let s = lock(&self.shared);
         s.plugins
             .iter()
-            .filter(|p| !s.pending.contains(&p.id))
+            .filter(|p| !s.hidden(p))
             .find(|p| {
                 p.manifest
                     .as_ref()
@@ -288,10 +377,19 @@ impl Host {
     /// Sends an event to a running plugin; false when it is not running.
     /// Never blocks: a plugin that does not keep up is restarted.
     pub fn send(&self, plugin: &str, text: String) -> bool {
-        let (token, piped) = {
+        let (live, piped, gate) = {
             let s = lock(&self.shared);
-            (s.live.get(plugin).cloned(), s.pipes.get(plugin).cloned())
+            let live = s.live.get(plugin).cloned();
+            (live, s.pipes.get(plugin).cloned(), s.gate.clone())
         };
+        // A Deckly plugin's settings pass the filter instead.
+        let mut text = text;
+        let token = live.map(|(token, origin)| {
+            if !may_have_settings(gate, plugin, origin.as_ref()) {
+                text = without_settings(&text);
+            }
+            token
+        });
         if debug() {
             append_log(&self.logs_dir, plugin, &format!("-> {text}"));
         }
@@ -398,7 +496,7 @@ impl Host {
             (
                 s.live
                     .iter()
-                    .map(|(id, t)| (id.clone(), t.clone()))
+                    .map(|(id, (t, _))| (id.clone(), t.clone()))
                     .collect(),
                 s.pipes
                     .iter()
@@ -457,12 +555,33 @@ impl Host {
     /// Sends an event to the open property inspector if it belongs to
     /// `context`.
     pub fn send_to_inspector(&self, context: &str, text: String) -> bool {
-        let token = lock(&self.shared)
-            .inspector
+        let (open, gate) = {
+            let s = lock(&self.shared);
+            let open = s
+                .inspector
+                .as_ref()
+                .filter(|i| i.instance.context == context)
+                .map(|i| (i.token.clone(), i.plugin.clone(), i.origin.clone()));
+            (open, s.gate.clone())
+        };
+        let Some((token, plugin, origin)) = open else {
+            return false;
+        };
+        let text = if may_have_settings(gate, &plugin, origin.as_ref()) {
+            text
+        } else {
+            without_settings(&text)
+        };
+        self.server.send(&token, text)
+    }
+
+    /// Why the property inspector of the key `context` could not be opened.
+    pub fn inspector_error(&self, context: &str) -> Option<String> {
+        lock(&self.shared)
+            .inspector_error
             .as_ref()
-            .filter(|i| i.instance.context == context)
-            .map(|i| i.token.clone());
-        token.is_some_and(|t| self.server.send(&t, text))
+            .filter(|(at, _)| at == context)
+            .map(|(_, why)| why.clone())
     }
 
     pub fn restart(&self, plugin: &str) {
@@ -492,20 +611,114 @@ impl Host {
             .unwrap_or_else(|_| Err("the plugin host stopped".into()))
     }
 
-    /// Installs a `.streamDeckPlugin` archive or a `.sdPlugin` folder.
+    /// Installs a `.streamDeckPlugin` archive or a `.sdPlugin` folder the
+    /// user picked, as a copy installed by hand ([`Origin::Manual`]), even
+    /// when a Marketplace copy with the same id was installed before.
     /// Blocks until done; returns the plugin id. When it replaces an
     /// installed copy, it is done once the new copy has started, which may
     /// first need a Node.js download; one that does not start is an error,
     /// and the previous copy runs again.
     pub fn install(&self, path: &Path) -> Result<String, String> {
-        let staged = if path.is_dir() {
-            install::stage_folder(path, &self.plugins_dir)
+        let (staged, package) = if path.is_dir() {
+            let staged = install::stage_folder(path, &self.plugins_dir);
+            (staged.map_err(|e| e.to_string())?, None)
         } else {
-            install::stage_archive(path, &self.plugins_dir)
+            let mut file = File::open(path).map_err(|e| e.to_string())?;
+            let hash = provenance::sha256_reader(&mut file).map_err(|e| e.to_string())?;
+            let staged = install::stage_archive_file(file, &self.plugins_dir);
+            (staged.map_err(|e| e.to_string())?, Some(hash))
+        };
+        self.install_staged(staged, &Origin::Manual, package)
+    }
+
+    /// Installs a Marketplace release from its downloaded package. The
+    /// package must be the one `release` describes (size and SHA-256), and
+    /// hold that plugin at that version; otherwise nothing is installed and
+    /// the installed copy, if any, keeps running. The copy is recorded as
+    /// the publisher's ([`Origin::Marketplace`]). Blocks like
+    /// [`Host::install`].
+    pub fn install_release(&self, package: &Path, release: &Release) -> Result<String, String> {
+        let origin = Origin::marketplace(&release.publisher)
+            .ok_or("the release names no valid publisher")?;
+        if !manifest::valid_uuid(&release.plugin) {
+            return Err("the release names no valid plugin".into());
         }
-        .map_err(|e| e.to_string())?;
+        if !provenance::is_sha256(&release.sha256) {
+            return Err("the release has no valid SHA-256".into());
+        }
+        let mut file = File::open(package).map_err(|e| e.to_string())?;
+        let size = file.metadata().map_err(|e| e.to_string())?.len();
+        if size != release.size {
+            return Err("the package is not the size the catalog lists".into());
+        }
+        let hash =
+            provenance::sha256_reader((&mut file).take(release.size)).map_err(|e| e.to_string())?;
+        if !hash.eq_ignore_ascii_case(&release.sha256) {
+            return Err("the package is not the one the catalog lists".into());
+        }
+        let staged =
+            install::stage_archive_file(file, &self.plugins_dir).map_err(|e| e.to_string())?;
+        let found = &staged.manifest;
+        if found.uuid != release.plugin {
+            return Err(format!(
+                "the package holds the plugin {}, not {}",
+                found.uuid, release.plugin
+            ));
+        }
+        if found.version != release.version {
+            return Err(format!(
+                "the package holds version {}, not {}",
+                found.version, release.version
+            ));
+        }
+        self.install_staged(staged, &origin, Some(hash))
+    }
+
+    fn install_staged(
+        &self,
+        staged: install::Staged,
+        origin: &Origin,
+        package: Option<String>,
+    ) -> Result<String, String> {
+        let copy = provenance::record(&staged.dir, &staged.manifest, origin, package)?;
         let (tx, rx) = channel();
-        let _ = self.ctl.send(Ctl::Install(Box::new(staged), tx));
+        let _ = self.ctl.send(Ctl::Install(Box::new((staged, copy)), tx));
+        rx.recv()
+            .unwrap_or_else(|_| Err("the plugin host stopped".into()))
+    }
+
+    /// Where the running copy of a plugin came from; `None` while that is
+    /// not known (not checked yet, or refused).
+    pub fn origin(&self, plugin: &str) -> Option<Origin> {
+        self.provenance(plugin).map(|p| p.origin)
+    }
+
+    /// What Deckly recorded about the copy of a plugin that runs.
+    pub fn provenance(&self, plugin: &str) -> Option<Provenance> {
+        lock(&self.shared)
+            .plugins
+            .iter()
+            .find(|p| p.id == plugin)
+            .and_then(|p| p.provenance.clone())
+    }
+
+    /// Whether an installed plugin was not started because its files
+    /// changed since Deckly installed it.
+    pub fn copy_changed(&self, plugin: &str) -> bool {
+        let s = lock(&self.shared);
+        s.changed.contains(plugin)
+            && !s
+                .plugins
+                .iter()
+                .any(|p| p.id == plugin && p.source.is_some())
+    }
+
+    /// Keeps an installed copy whose files changed as it is now, as an
+    /// origin of its own ([`Origin::Kept`]), and starts it. Blocks until it
+    /// was started (not until it runs).
+    pub fn keep_copy(&self, plugin: &str) -> Result<(), String> {
+        let (tx, rx) = channel();
+        let _ = self.ctl.send(Ctl::KeepCopy(plugin.to_owned(), tx));
         rx.recv()
             .unwrap_or_else(|_| Err("the plugin host stopped".into()))
     }
@@ -538,6 +751,11 @@ struct Slot {
     registered: bool,
     crashes: Vec<Instant>,
     retry_at: Option<Instant>,
+    /// Where the copy started last came from.
+    origin: Option<Origin>,
+    /// Whether it was started without the plugin's settings. Allowing it
+    /// later does not change that for the running process.
+    withheld: bool,
 }
 
 /// A plugin whose new copy is in place but has not started yet. Until then
@@ -546,10 +764,14 @@ struct Slot {
 struct Replacing {
     replacement: install::Replacement,
     reply: Sender<Result<String, String>>,
+    /// The new copy's entry in the plugin's install record.
+    copy: String,
 }
 
 struct Supervisor {
     config: Config,
+    /// The install records.
+    provenance: provenance::Store,
     server: Server,
     shared: Arc<Mutex<Shared>>,
     events: Sender<HostEvent>,
@@ -597,7 +819,13 @@ impl Supervisor {
                 Some(Ctl::Unlink(id, reply)) => {
                     let _ = reply.send(self.unlink(&id));
                 }
-                Some(Ctl::Install(staged, reply)) => self.install(*staged, reply),
+                Some(Ctl::Install(staged, reply)) => {
+                    let (staged, copy) = *staged;
+                    self.install(staged, copy, reply);
+                }
+                Some(Ctl::KeepCopy(id, reply)) => {
+                    let _ = reply.send(self.keep_copy(&id));
+                }
                 Some(Ctl::Remove(id, reply)) => {
                     if let Err(e) = install::check_remove(&self.config.plugins_dir, &id) {
                         let _ = reply.send(Err(e.to_string()));
@@ -610,6 +838,12 @@ impl Supervisor {
                     self.slots.remove(&id);
                     let result =
                         install::remove(&self.config.plugins_dir, &id).map_err(|e| e.to_string());
+                    if result.is_ok()
+                        && let Err(e) = self.provenance.remove(&id)
+                    {
+                        self.note(&id, &format!("cannot remove its install record: {e}"));
+                    }
+                    lock(&self.shared).changed.remove(&id);
                     self.rescan();
                     let _ = reply.send(result);
                 }
@@ -648,7 +882,12 @@ impl Supervisor {
             .any(|p| p.id == id && p.source.is_some())
     }
 
-    fn install(&mut self, staged: install::Staged, reply: Sender<Result<String, String>>) {
+    fn install(
+        &mut self,
+        staged: install::Staged,
+        copy: provenance::Copy,
+        reply: Sender<Result<String, String>>,
+    ) {
         let id = staged.manifest.uuid.clone();
         // Both protocols share one process slot and one settings namespace.
         if let Err(e) = staged.check_destination(&self.config.plugins_dir) {
@@ -656,7 +895,17 @@ impl Supervisor {
             let _ = reply.send(Err(e.to_string()));
             return;
         }
+        // Recorded before it is in place: a crash in between leaves an
+        // entry no copy on disk matches, never a copy without one.
+        if let Err(e) = self.provenance.push(&id, copy.clone()) {
+            drop(staged);
+            let _ = reply.send(Err(e));
+            return;
+        }
         if let Some(earlier) = self.replacing.remove(&id) {
+            // Its files are replaced below. Left in the record, it would in
+            // time push out the working copy.
+            let _ = self.provenance.drop_copy(&id, &earlier.copy);
             let _ = earlier
                 .reply
                 .send(Err("another copy was installed before it started".into()));
@@ -668,18 +917,115 @@ impl Supervisor {
         }
         match install::place(staged, &self.config.plugins_dir) {
             Ok(Some(replacement)) => {
-                self.replacing.insert(id, Replacing { replacement, reply });
+                let copy = copy.id;
+                let replacing = Replacing {
+                    replacement,
+                    reply,
+                    copy,
+                };
+                self.replacing.insert(id, replacing);
                 self.rescan();
             }
             Ok(None) => {
+                // Copies recorded earlier are gone from the disk.
+                let _ = self.provenance.keep_only(&id, &copy.id);
+                lock(&self.shared).changed.remove(&id);
                 self.rescan();
                 let _ = reply.send(Ok(id));
             }
             Err(e) => {
+                let _ = self.provenance.drop_copy(&id, &copy.id);
                 self.rescan();
                 let _ = reply.send(Err(e.to_string()));
             }
         }
+    }
+
+    /// Records an installed copy whose files changed as it is now, as one
+    /// the user kept, and starts it.
+    fn keep_copy(&mut self, id: &str) -> Result<(), String> {
+        if self.is_linked(id) {
+            return Err(format!("{id} runs from a development link"));
+        }
+        let dir = lock(&self.shared)
+            .plugins
+            .iter()
+            .find(|p| p.id == id)
+            .map(|p| p.dir.clone())
+            .ok_or_else(|| format!("Deckly has no plugin {id}"))?;
+        let manifest = if pipe::is_plugin_dir(&dir) {
+            pipe::load(&dir)?
+        } else {
+            Manifest::load(&dir).map_err(|e| e.to_string())?
+        };
+        if manifest.uuid != id || manifest.folder_name() != dir_name(&dir) {
+            return Err(format!("the folder does not hold the plugin {id}"));
+        }
+        let copy = provenance::record(&dir, &manifest, &Origin::kept(), None)?;
+        self.provenance.write(id, &[copy])?;
+        lock(&self.shared).changed.remove(id);
+        self.note(id, "its changed files were kept as they are");
+        self.stop(id);
+        self.slots.remove(id);
+        self.rescan();
+        Ok(())
+    }
+
+    /// Checks an installed copy against its install record before it
+    /// starts; where it came from, or `None` when it may not start. A copy
+    /// installed before Deckly kept records is recorded as it is now, as
+    /// one installed by hand.
+    fn verify(&mut self, id: &str, dir: &Path, manifest: &Manifest) -> Option<Provenance> {
+        if self.is_linked(id) {
+            return Some(Provenance {
+                origin: Origin::Development,
+                version: manifest.version.clone(),
+                package_sha256: None,
+            });
+        }
+        let refused = match self.provenance.check(id, dir, manifest) {
+            provenance::Verdict::Same(copy, count) => match copy.provenance() {
+                Some(found) => {
+                    if count > 1 && !self.replacing.contains_key(id) {
+                        let _ = self.provenance.keep_only(id, &copy.id);
+                    }
+                    lock(&self.shared).changed.remove(id);
+                    return Some(found);
+                }
+                None => "its install record is damaged; install it again".to_owned(),
+            },
+            provenance::Verdict::Unrecorded => {
+                let found = Provenance {
+                    origin: Origin::Manual,
+                    version: manifest.version.clone(),
+                    package_sha256: None,
+                };
+                // Without a record it cannot be checked, as before Deckly
+                // kept records; it still runs.
+                let recorded = provenance::record(dir, manifest, &Origin::Manual, None)
+                    .and_then(|copy| self.provenance.push(id, copy));
+                lock(&self.shared).changed.remove(id);
+                match recorded {
+                    Ok(()) => self.note(id, "recorded its files as a copy installed by hand"),
+                    Err(e) => self.note(id, &format!("cannot record its files: {e}")),
+                }
+                return Some(found);
+            }
+            provenance::Verdict::Changed(why) => why,
+        };
+        self.note(id, &format!("not started: {refused}"));
+        {
+            let mut s = lock(&self.shared);
+            s.changed.insert(id.to_owned());
+            if let Some(p) = s.plugins.iter_mut().find(|p| p.id == id) {
+                p.manifest = None;
+                p.provenance = None;
+            }
+        }
+        // Checked again at the next look at the plugins folder.
+        self.slots.remove(id);
+        self.set_status(id, Status::Failed(refused));
+        None
     }
 
     /// Keeps the new copy of a plugin being replaced.
@@ -688,6 +1034,9 @@ impl Supervisor {
             r.replacement
                 .confirm()
                 .map_err(|e| format!("cannot finish replacing it: {e}"))?;
+            // The previous copy is gone; a failure here only leaves an
+            // entry no copy matches.
+            let _ = self.provenance.keep_only(id, &r.copy);
         }
         Ok(())
     }
@@ -747,9 +1096,12 @@ impl Supervisor {
             self.slots.remove(id);
         }
         let result = match r.replacement.undo() {
-            Ok(()) => Err(format!(
-                "the new copy did not start ({why}), so the previous one was put back"
-            )),
+            Ok(()) => {
+                let _ = self.provenance.drop_copy(id, &r.copy);
+                Err(format!(
+                    "the new copy did not start ({why}), so the previous one was put back"
+                ))
+            }
             Err(e) => Err(format!(
                 "the new copy did not start ({why}), and the previous one cannot be put back: {e}"
             )),
@@ -892,6 +1244,7 @@ impl Supervisor {
                     manifest,
                     status,
                     source: None,
+                    provenance: None,
                 });
             }
         }
@@ -904,6 +1257,7 @@ impl Supervisor {
                 manifest: None,
                 status: Status::Failed(why.clone()),
                 source: None,
+                provenance: None,
             });
         }
         if let Some(dev) = self.config.dev.clone() {
@@ -961,6 +1315,12 @@ impl Supervisor {
                     && self.slots.contains_key(&p.id)
                 {
                     p.status = old.status.clone();
+                    p.provenance = old.provenance.clone();
+                    // The manifest that was checked, too: one put in its
+                    // place on disk meanwhile is checked at the next start.
+                    if old.manifest.is_some() {
+                        p.manifest = old.manifest.clone();
+                    }
                 }
             }
             s.pending = found
@@ -986,6 +1346,7 @@ impl Supervisor {
             manifest: None,
             status: Status::Starting,
             source: Some(source.to_owned()),
+            provenance: None,
         };
         let same = lock(&self.shared)
             .plugins
@@ -1019,8 +1380,10 @@ impl Supervisor {
     /// Stops a plugin and starts it again; a development plugin from a
     /// fresh copy of its folder.
     fn restart(&mut self, id: &str) {
-        if !self.is_linked(id) && self.stuck.iter().any(|(r, _)| r.id() == id) {
-            // Tries to put its files right, and starts it if that works.
+        let stuck = self.stuck.iter().any(|(r, _)| r.id() == id);
+        if !self.is_linked(id) && (stuck || self.manifest(id).is_none()) {
+            // Tries to put its files right, or finds them put right (a copy
+            // refused for changed files), and starts it if that works.
             self.rescan();
             return;
         }
@@ -1097,13 +1460,28 @@ impl Supervisor {
     }
 
     fn launch(&mut self, id: &str) {
-        let slot = self.slots.entry(id.to_owned()).or_default();
-        slot.retry_at = None;
+        if let Some(slot) = self.slots.get_mut(id) {
+            slot.retry_at = None;
+        }
+        // Without a manifest no slot either: one would keep a rescan from
+        // starting the plugin once its files are right.
         let Some((dir, manifest)) = self.manifest(id) else {
             return;
         };
+        let Some(provenance) = self.verify(id, &dir, &manifest) else {
+            return;
+        };
+        let origin = provenance.origin.clone();
+        if let Some(p) = lock(&self.shared).plugins.iter_mut().find(|p| p.id == id) {
+            p.provenance = Some(provenance);
+        }
+        let gate = lock(&self.shared).gate.clone();
+        let withheld = !may_have_settings(gate, id, Some(&origin));
+        let slot = self.slots.entry(id.to_owned()).or_default();
+        slot.origin = Some(origin.clone());
+        slot.withheld = withheld;
         if let Some(deckly) = manifest.deckly.clone() {
-            self.launch_pipe(id, &dir, &deckly);
+            self.launch_pipe(id, &dir, &deckly, origin);
             return;
         }
         let token = uuid::Uuid::new_v4().simple().to_string();
@@ -1234,7 +1612,13 @@ impl Supervisor {
     /// Starts a Deckly plugin with pipes on its standard input and output
     /// and says `hello`. It needs no guard: when Deckly goes away its input
     /// closes and it exits.
-    fn launch_pipe(&mut self, id: &str, dir: &Path, m: &deckly_plugin_protocol::Manifest) {
+    fn launch_pipe(
+        &mut self,
+        id: &str,
+        dir: &Path,
+        m: &deckly_plugin_protocol::Manifest,
+        origin: Origin,
+    ) {
         let program = match pipe::program(dir, m) {
             Ok(p) => p,
             Err(e) => {
@@ -1271,8 +1655,8 @@ impl Supervisor {
                 })
                 .is_ok()
             };
-            let connected =
-                pipe::Pipe::start(stdin).and_then(|p| pipe::read(stdout, report).map(|()| p));
+            let connected = pipe::Pipe::start(stdin, origin)
+                .and_then(|p| pipe::read(stdout, report).map(|()| p));
             match connected {
                 Ok(p) => Ok((child, p)),
                 Err(e) => {
@@ -1302,6 +1686,16 @@ impl Supervisor {
         slot.register_deadline = READY_DEADLINE;
         slot.registered = false;
         self.set_status(id, Status::Starting);
+    }
+
+    /// Where the copy of a plugin started last came from.
+    fn origin_of(&self, id: &str) -> Option<Origin> {
+        self.slots.get(id).and_then(|s| s.origin.clone())
+    }
+
+    /// Whether the copy of a plugin started last got none of its settings.
+    fn withheld(&self, id: &str) -> bool {
+        self.slots.get(id).is_none_or(|s| s.withheld)
     }
 
     /// Whether `token` belongs to the running copy of plugin `id`.
@@ -1356,6 +1750,8 @@ impl Supervisor {
                 match pipe::command(received) {
                     Ok(Some(command)) => self.emit(HostEvent::Command {
                         plugin: id.to_owned(),
+                        origin: self.origin_of(id),
+                        withheld: self.withheld(id),
                         command,
                     }),
                     Ok(None) => {}
@@ -1611,7 +2007,8 @@ impl Supervisor {
                 if let Some(slot) = self.slots.get_mut(&id) {
                     slot.registered = true;
                 }
-                lock(&self.shared).live.insert(id.clone(), token);
+                let origin = self.origin_of(&id);
+                lock(&self.shared).live.insert(id.clone(), (token, origin));
                 self.set_status(&id, Status::Running);
                 self.installed(&id);
                 self.emit(HostEvent::Started(id));
@@ -1623,6 +2020,10 @@ impl Supervisor {
                     if debug() {
                         self.note(&plugin, &format!("<- inspector {text}"));
                     }
+                    let page_withheld = lock(&self.shared)
+                        .inspector
+                        .as_ref()
+                        .is_none_or(|i| i.withheld);
                     match protocol::parse_command(&text) {
                         Ok(Command::SendToPlugin { payload, .. }) => {
                             let msg = protocol::forward(
@@ -1634,6 +2035,8 @@ impl Supervisor {
                             self.send(&plugin, msg);
                         }
                         Ok(command) => self.emit(HostEvent::InspectorCommand {
+                            origin: self.origin_of(&plugin),
+                            withheld: page_withheld,
                             plugin,
                             instance,
                             command,
@@ -1665,6 +2068,8 @@ impl Supervisor {
                         }
                     }
                     Ok(command) => self.emit(HostEvent::Command {
+                        origin: self.origin_of(&id),
+                        withheld: self.withheld(&id),
                         plugin: id,
                         command,
                     }),
@@ -1684,17 +2089,51 @@ impl Supervisor {
     }
 
     fn send(&self, plugin: &str, text: String) {
-        let token = lock(&self.shared).live.get(plugin).cloned();
+        let live = lock(&self.shared).live.get(plugin).cloned();
         if debug() {
             self.note(plugin, &format!("-> {text}"));
         }
-        if let Some(t) = token {
+        if let Some((t, _)) = live {
             self.server.send(&t, text);
         }
     }
 
-    fn open_inspector(&mut self, instance: Instance) {
+    /// Why a property inspector cannot be opened, for the plugin's log and
+    /// the editor.
+    fn no_inspector(&self, id: &str, context: &str, why: String) {
+        self.note(id, &format!("cannot open settings: {why}"));
+        lock(&self.shared).inspector_error = Some((context.to_owned(), why));
+        self.emit(HostEvent::Changed);
+    }
+
+    /// Whether the settings page `page` is one the installed copy came
+    /// with, unchanged. The page runs as the plugin does.
+    fn check_page(
+        &self,
+        id: &str,
+        dir: &Path,
+        manifest: &Manifest,
+        page: &Path,
+    ) -> Result<(), String> {
+        if self.is_linked(id) {
+            return Ok(());
+        }
+        match self.provenance.check(id, dir, manifest) {
+            provenance::Verdict::Same(copy, _) if copy.holds(dir, page) => Ok(()),
+            provenance::Verdict::Same(..) => {
+                Err("the page was not there when Deckly installed the plugin".into())
+            }
+            // It could not be recorded, and runs unchecked.
+            provenance::Verdict::Unrecorded => Ok(()),
+            provenance::Verdict::Changed(why) => Err(format!(
+                "{why}. Restart the plugin to be offered that in its menu"
+            )),
+        }
+    }
+
+    fn open_inspector(&mut self, mut instance: Instance) {
         self.close_inspector();
+        lock(&self.shared).inspector_error = None;
         let found = lock(&self.shared).plugins.iter().find_map(|p| {
             let m = p.manifest.as_ref()?;
             let action = m.action(&instance.action)?;
@@ -1717,11 +2156,19 @@ impl Supervisor {
         };
         let helper = match self.web_helper() {
             Ok(h) => h,
-            Err(e) => {
-                self.note(&id, &format!("cannot open settings: {e}"));
-                return;
-            }
+            Err(e) => return self.no_inspector(&id, &instance.context, e),
         };
+        if let Err(e) = self.check_page(&id, &dir, &manifest, &page) {
+            return self.no_inspector(&id, &instance.context, e);
+        }
+        let origin = self.origin_of(&id);
+        let gate = lock(&self.shared).gate.clone();
+        // A page opened between the permission and the restart waits for the
+        // restart like its plugin.
+        let withheld = self.withheld(&id) || !may_have_settings(gate, &id, origin.as_ref());
+        if withheld {
+            instance.settings = serde_json::json!({});
+        }
         let token = uuid::Uuid::new_v4().simple().to_string();
         let info = {
             let s = lock(&self.shared);
@@ -1758,13 +2205,15 @@ impl Supervisor {
                 self.send_place();
                 lock(&self.shared).inspector = Some(OpenInspector {
                     plugin: id,
+                    origin,
+                    withheld,
                     instance,
                     token,
                 });
             }
             Err(e) => {
                 self.server.forbid(&token);
-                self.note(&id, &format!("cannot open settings: {e}"));
+                self.no_inspector(&id, &instance.context, e.to_string());
             }
         }
     }
@@ -1885,6 +2334,10 @@ fn refresh_copy(source: &Path, run: &Path) -> Result<(), String> {
     install::copy_fresh(source, run).map_err(|e| format!("cannot copy the linked folder: {e}"))
 }
 
+fn dir_name(dir: &Path) -> &str {
+    dir.file_name().and_then(|n| n.to_str()).unwrap_or_default()
+}
+
 /// Adds a line of Deckly's own to a plugin's log.
 fn append_log(logs_dir: &Path, id: &str, text: &str) {
     let path = logs_dir.join(format!("{id}.log"));
@@ -1924,15 +2377,17 @@ fn end_child(mut child: Child, input_closed: bool) {
 
 #[test]
 fn late_node_install_only_starts_current_waiters() {
+    let scratch = std::env::temp_dir().join(format!("deckly-late-node-{}", std::process::id()));
     // No runtime download: simulate a shared install already in flight.
     let mut supervisor = Supervisor {
         config: Config {
             plugins_dir: PathBuf::new(),
-            logs_dir: PathBuf::new(),
+            logs_dir: scratch.join("logs"),
             web_helper: None,
             node: None,
             wine: None,
             runtimes_dir: PathBuf::new(),
+            provenance_dir: scratch.join("installs"),
             guard: None,
             dev: None,
             app: AppInfo {
@@ -1941,6 +2396,7 @@ fn late_node_install_only_starts_current_waiters() {
                 font: String::new(),
             },
         },
+        provenance: provenance::Store::new(scratch.join("installs")),
         server: Server::start(|_| {}).unwrap(),
         shared: Default::default(),
         events: channel().0,
@@ -1971,12 +2427,14 @@ fn late_node_install_only_starts_current_waiters() {
             manifest: Some(Arc::new(manifest)),
             status,
             source: None,
+            provenance: None,
         });
     }
     supervisor.node_installed("22", Ok(PathBuf::new()));
     let shared = lock(&supervisor.shared);
     assert_eq!(shared.plugins[0].status, Status::Running);
     assert!(matches!(shared.plugins[1].status, Status::Failed(_)));
+    let _ = std::fs::remove_dir_all(scratch);
 }
 
 /// Console programs would open a window each on Windows.

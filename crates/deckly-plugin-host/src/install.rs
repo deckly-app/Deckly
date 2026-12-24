@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 
 pub const MAX_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
 pub const MAX_FILES: usize = 50_000;
-const MAX_DEPTH: usize = 32;
+pub(crate) const MAX_DEPTH: usize = 32;
 
 #[derive(Debug)]
 pub enum InstallError {
@@ -160,17 +160,26 @@ fn staged(root: TempDir, dir: PathBuf) -> Result<Staged, InstallError> {
 /// downloads work too: the plugin folder may sit inside other folders, or
 /// the zip may hold one `.streamDeckPlugin` file.
 pub fn stage_archive(archive: &Path, plugins_dir: &Path) -> Result<Staged, InstallError> {
+    unpack(File::open(archive)?, plugins_dir, true)
+}
+
+/// [`stage_archive`] for an archive already open, so what was checked
+/// about the file (its SHA-256) is what is unpacked, even if the path
+/// changes meanwhile.
+pub fn stage_archive_file(archive: File, plugins_dir: &Path) -> Result<Staged, InstallError> {
     unpack(archive, plugins_dir, true)
 }
 
-fn unpack(archive: &Path, plugins_dir: &Path, open_inner: bool) -> Result<Staged, InstallError> {
-    let mut file = File::open(archive)?;
+fn unpack(mut file: File, plugins_dir: &Path, open_inner: bool) -> Result<Staged, InstallError> {
+    use std::io::{Seek, SeekFrom};
+    file.seek(SeekFrom::Start(0))?;
     let mut magic = [0u8; 6];
     if file.read_exact(&mut magic).is_ok() && &magic == b"ELGATO" {
         return Err(InstallError::Manifest(ManifestError::Encrypted));
     }
-    let mut zip = zip::ZipArchive::new(File::open(archive)?)
-        .map_err(|e| InstallError::NotAPlugin(e.to_string()))?;
+    file.seek(SeekFrom::Start(0))?;
+    let mut zip =
+        zip::ZipArchive::new(file).map_err(|e| InstallError::NotAPlugin(e.to_string()))?;
     if zip.len() > MAX_FILES {
         return Err(InstallError::TooLarge);
     }
@@ -275,7 +284,7 @@ fn unpack(archive: &Path, plugins_dir: &Path, open_inner: bool) -> Result<Staged
             return Err(InstallError::TooLarge);
         }
         // One level only, so nested archives cannot recurse.
-        return unpack(&path, plugins_dir, false);
+        return unpack(File::open(&path)?, plugins_dir, false);
     }
     let dir = top
         .as_deref()

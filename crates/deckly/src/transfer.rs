@@ -114,6 +114,15 @@ pub struct Progress {
 }
 
 impl Progress {
+    /// Shown nowhere.
+    #[cfg(test)]
+    pub fn unseen() -> Self {
+        Self {
+            job: SharedJob::default(),
+            ctx: egui::Context::default(),
+        }
+    }
+
     pub fn show(&self, text: &str) {
         self.set(Job::Busy(text.to_owned()));
     }

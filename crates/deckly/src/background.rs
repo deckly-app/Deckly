@@ -436,6 +436,7 @@ fn start_host() -> (
         wine: std::env::var_os("DECKLY_WINE").map(PathBuf::from),
         guard: std::env::current_exe().ok(),
         runtimes_dir: dir.join("runtimes"),
+        provenance_dir: dir.join("plugin-installs"),
         dev: Some(deckly_plugin_host::DevConfig {
             links: dir.join(deckly_plugin_host::proto::dev::LINKS_FILE),
             run_dir: dir.join("dev-run"),
@@ -451,11 +452,17 @@ fn start_host() -> (
         },
     };
     let (tx, rx) = channel();
-    match Host::start(config, tx) {
+    // Only the copy whose origin may use what the plugin saved gets settings.
+    let gate = std::sync::Arc::new(|plugin: &str, origin: &deckly_plugin_host::Origin| {
+        crate::secrets::may_use(crate::secrets::Owner::new(plugin, Some(origin)))
+    });
+    match Host::start_gated(config, tx, gate) {
         Ok(host) => {
-            // Deckly plugins get their secrets back in place of references.
-            host.set_settings_filter(std::sync::Arc::new(|plugin, settings| {
-                crate::secrets::reveal(crate::secrets::vault(), plugin, settings);
+            // A Deckly plugin's settings also get its own secrets back in
+            // place of references.
+            host.set_settings_filter(std::sync::Arc::new(|plugin, origin, settings| {
+                let owner = crate::secrets::Owner::new(plugin, Some(origin));
+                crate::secrets::send(crate::secrets::vault(), owner, settings);
             }));
             crate::secrets::init();
             (Some(host), Some(rx))

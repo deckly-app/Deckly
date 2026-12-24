@@ -6,6 +6,7 @@
 //! this computer are copied in. A backup is restored as untrusted input: only
 //! names that stay inside their folder are unpacked, and sizes are bounded.
 
+use crate::plugins::{GLOBALS_FOLDER, is_global_settings_name};
 use crate::runtime::{self, Msg, Shared};
 use crate::store;
 use crate::transfer::{Progress, Summary, clean_file_name, list_files, safe_name};
@@ -127,8 +128,12 @@ fn write_backup(
         missing += 1;
     }
 
-    if let Some(dir) = store::config_dir().map(|d| d.join("plugin-data")) {
-        for file in list_files(&dir, 0).unwrap_or_default() {
+    if let Some(dir) = store::config_dir().map(|d| d.join(GLOBALS_FOLDER)) {
+        // Those of each origin sit two folders down.
+        let mut files = list_files(&dir, 2).unwrap_or_default();
+        // Not the temporary files of a plugin saving right now.
+        files.retain(|file| is_global_settings_name(file));
+        for file in files {
             add_file(&mut zip, &dir.join(&file), &format!("plugin-data/{file}"))?;
         }
     }
@@ -419,12 +424,9 @@ pub fn restore(
 
     // Before the plugins, which read these when they start.
     for name in backup.matching("plugin-data/") {
-        let file = name.trim_start_matches("plugin-data/");
-        if file
-            .strip_suffix(".json")
-            .is_some_and(|id| valid_uuid(id) && !file.contains('/'))
-        {
-            backup.unpack(&name, &root.join("plugin-data").join(file))?;
+        let file = name.strip_prefix("plugin-data/").unwrap_or_default();
+        if is_global_settings_name(file) {
+            backup.unpack(&name, &root.join(GLOBALS_FOLDER).join(file))?;
         }
     }
 
@@ -734,6 +736,38 @@ mod tests {
         assert!(!String::from_utf8_lossy(&text).contains("feedback_marks"));
         assert!(back.wallpaper_disabled);
         assert_eq!(back.wallpaper, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn global_settings_of_every_origin_go_into_the_backup_and_come_back() {
+        let dir = temp("backup-globals");
+        let file = dir.join("b.decklyBackup");
+        let root = store::config_dir().unwrap().join(GLOBALS_FOLDER);
+        let names = [
+            "com.example.backed-up.json",
+            "by-origin/com.example.backed-up.d/marketplace.acme.json",
+        ];
+        for name in names {
+            let path = root.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, format!(r#"{{"from":"{name}"}}"#)).unwrap();
+        }
+        let state: Shared = std::sync::Arc::new(std::sync::Mutex::new(runtime::State::new(
+            vec![],
+            Settings::default(),
+        )));
+        create(&file, &state, None, &Progress::unseen()).unwrap();
+        for name in names {
+            std::fs::remove_file(root.join(name)).unwrap();
+        }
+        let (tx, _rx) = std::sync::mpsc::channel();
+        restore(&file, &state, None, &tx, &Progress::unseen()).unwrap();
+        for name in names {
+            let text = std::fs::read_to_string(root.join(name)).unwrap();
+            assert!(text.contains(name), "{text}");
+            std::fs::remove_file(root.join(name)).unwrap();
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
