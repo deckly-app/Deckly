@@ -60,6 +60,7 @@ fn a_windows_program_starts_through_wine_and_is_told_it_runs_on_windows() {
             node: None,
             wine: Some(wine),
             runtimes_dir: root.join("runtimes"),
+            provenance_dir: root.join("installs"),
             guard: None,
             app: AppInfo {
                 language: "en".into(),

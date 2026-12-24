@@ -125,6 +125,8 @@ pub fn program(dir: &Path, m: &proto::Manifest) -> Result<std::path::PathBuf, St
 #[derive(Clone)]
 pub struct Pipe {
     tx: SyncSender<Outgoing>,
+    /// Where the copy of the plugin at the other end came from.
+    origin: Arc<crate::Origin>,
 }
 
 enum Outgoing {
@@ -132,6 +134,7 @@ enum Outgoing {
     Filtered {
         message: HostMessage,
         plugin: String,
+        origin: Arc<crate::Origin>,
         filter: crate::SettingsFilter,
     },
 }
@@ -147,12 +150,15 @@ impl Pipe {
     /// Starts the writer thread for a plugin's standard input. The input
     /// closes, which tells the plugin to exit, once every `Pipe` clone is
     /// dropped and the queue is written out.
-    pub fn start(stdin: ChildStdin) -> std::io::Result<Self> {
+    pub fn start(stdin: ChildStdin, origin: crate::Origin) -> std::io::Result<Self> {
         let (tx, rx) = sync_channel(QUEUE_FRAMES);
         std::thread::Builder::new()
             .name("deckly-plugin-write".into())
             .spawn(move || write_frames(stdin, rx))?;
-        Ok(Self { tx })
+        Ok(Self {
+            tx,
+            origin: Arc::new(origin),
+        })
     }
 
     pub fn send_frame(&self, frame: Vec<u8>) -> Result<(), SendError> {
@@ -167,7 +173,8 @@ impl Pipe {
     }
 
     /// Resolves settings on the writer thread, preserving message order without
-    /// waiting on an OS service in the caller or under the host's mutex.
+    /// waiting on an OS service in the caller or under the host's mutex. The
+    /// filter learns the origin of the copy this pipe was started for.
     pub fn send_filtered(
         &self,
         message: HostMessage,
@@ -177,6 +184,7 @@ impl Pipe {
         self.enqueue(Outgoing::Filtered {
             message,
             plugin,
+            origin: self.origin.clone(),
             filter,
         })
     }
@@ -198,9 +206,10 @@ fn write_frames(mut stdin: impl Write, rx: Receiver<Outgoing>) {
             Outgoing::Filtered {
                 mut message,
                 plugin,
+                origin,
                 filter,
             } => {
-                filter_settings(&mut message, &|v| filter(&plugin, v));
+                filter_settings(&mut message, &|v| filter(&plugin, &origin, v));
                 let Ok(frame) = encode_message(&message) else {
                     continue;
                 };
@@ -516,13 +525,19 @@ mod tests {
         if let HostMessage::KeyDown { key } = &mut first {
             key.settings = json!({"password": {"deckly_secret": "id"}});
         }
-        let filter: crate::SettingsFilter = Arc::new(|plugin: &str, v: &mut Value| {
-            if let Some(o) = v.as_object_mut() {
-                o.insert("password".into(), json!(format!("secret of {plugin}")));
-            }
-        });
+        let filter: crate::SettingsFilter =
+            Arc::new(|plugin: &str, origin: &crate::Origin, v: &mut Value| {
+                if let Some(o) = v.as_object_mut() {
+                    let text = format!("secret of {plugin} from {}", origin.key());
+                    o.insert("password".into(), json!(text));
+                }
+            });
         let plain = translate(&instance().event("keyUp")).unwrap();
-        let pipe = Pipe { tx };
+        // The origin of the copy the pipe runs to, not of a later one.
+        let pipe = Pipe {
+            tx,
+            origin: Arc::new(crate::Origin::marketplace("acme").unwrap()),
+        };
         assert!(
             pipe.send_filtered(first, "com.example.a".into(), filter)
                 .is_ok()
@@ -539,7 +554,10 @@ mod tests {
         else {
             panic!("the filtered message is not first");
         };
-        assert_eq!(key.settings["password"], "secret of com.example.a");
+        assert_eq!(
+            key.settings["password"],
+            "secret of com.example.a from marketplace:acme"
+        );
         assert!(matches!(
             reader.read::<HostMessage>().unwrap(),
             Some(Received {

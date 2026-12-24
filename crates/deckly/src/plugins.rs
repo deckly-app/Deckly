@@ -499,11 +499,14 @@ impl Worker {
             HostEvent::Started(id) => {
                 let _ = self.runtime.send(Msg::PluginStarted(id));
             }
-            HostEvent::Command { plugin, command } => self.command(&plugin, command),
+            HostEvent::Command {
+                plugin, command, ..
+            } => self.command(&plugin, command),
             HostEvent::InspectorCommand {
                 plugin,
                 instance,
                 command,
+                ..
             } => self.inspector_command(&plugin, &instance, command),
         }
     }

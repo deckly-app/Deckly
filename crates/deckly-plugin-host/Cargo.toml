@@ -8,6 +8,7 @@ rust-version.workspace = true
 
 [dependencies]
 deckly-plugin-protocol.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 # WebSocket server for plugins and property inspectors (pure Rust, no TLS).
 tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
