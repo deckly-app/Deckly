@@ -258,7 +258,9 @@ impl Slug {
     pub fn parse(text: &str) -> Option<Self> {
         let (owner, name) = text.split_once('/')?;
         let owner_ok = (1..=39).contains(&owner.len())
-            && owner.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            && owner
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
             && !owner.starts_with('-');
         let name_ok = (1..=100).contains(&name.len())
             && name
@@ -386,11 +388,7 @@ mod tests {
             "ssh://git@github.com:22/ada/clock.git",
             "ssh://git@ssh.github.com:443/ada/clock.git",
         ] {
-            assert_eq!(
-                Slug::from_url(url),
-                Slug::parse("ada/clock"),
-                "{url}"
-            );
+            assert_eq!(Slug::from_url(url), Slug::parse("ada/clock"), "{url}");
         }
         for url in [
             "https://gitlab.com/ada/clock.git",
@@ -405,7 +403,9 @@ mod tests {
         ] {
             assert!(Slug::from_url(url).is_none(), "{url}");
         }
-        for wrong in ["a", "a/b/c", "-a/b", "a/-b", "a/..", "a/b c", "a b/c", "/b", "a/"] {
+        for wrong in [
+            "a", "a/b/c", "-a/b", "a/-b", "a/..", "a/b c", "a b/c", "/b", "a/",
+        ] {
             assert!(Slug::parse(wrong).is_none(), "{wrong}");
         }
     }
@@ -425,7 +425,9 @@ mod tests {
         let mut c = Command::new(std::env::current_exe().unwrap());
         c.args(["--exact", "repo::tests::sleeps", "--ignored"]);
         let began = Instant::now();
-        let e = capture(c, Vec::new(), Duration::from_millis(300)).err().unwrap();
+        let e = capture(c, Vec::new(), Duration::from_millis(300))
+            .err()
+            .unwrap();
         assert!(e.contains("was stopped"), "{e}");
         assert!(began.elapsed() < Duration::from_secs(10));
     }

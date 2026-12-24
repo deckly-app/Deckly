@@ -131,7 +131,14 @@ pub fn file_name(path: &str) -> Option<&'static str> {
     {
         return Some("key store file");
     }
-    if [".netrc", "_netrc", ".git-credentials", ".pypirc", ".htpasswd"].contains(&name)
+    if [
+        ".netrc",
+        "_netrc",
+        ".git-credentials",
+        ".pypirc",
+        ".htpasswd",
+    ]
+    .contains(&name)
         || (folder == ".cargo" && ["credentials", "credentials.toml"].contains(&name))
         || (folder == ".aws" && name == "credentials")
         || (folder == ".docker" && name == "config.json")
@@ -185,7 +192,11 @@ fn tokens(line: &[u8], rules: &mut Vec<&'static str>) {
             b'h' | b'd' => {
                 for (prefix, rule) in HOOKS {
                     if let Some(after) = rest.strip_prefix(prefix.as_bytes())
-                        && after.iter().take_while(|b| word(**b) || **b == b'/').count() >= 20
+                        && after
+                            .iter()
+                            .take_while(|b| word(**b) || **b == b'/')
+                            .count()
+                            >= 20
                     {
                         rules.push(rule);
                     }
@@ -219,7 +230,9 @@ fn tokens(line: &[u8], rules: &mut Vec<&'static str>) {
 fn login(rest: &[u8]) -> bool {
     let end = rest
         .iter()
-        .position(|b| matches!(b, b'/' | b'"' | b'\'' | b'`' | b'<' | b'>') || b.is_ascii_whitespace())
+        .position(|b| {
+            matches!(b, b'/' | b'"' | b'\'' | b'`' | b'<' | b'>') || b.is_ascii_whitespace()
+        })
         .unwrap_or(rest.len());
     let host = rest.get(..end).unwrap_or_default();
     let Some(at) = host.iter().rposition(|b| *b == b'@') else {
@@ -232,7 +245,9 @@ fn login(rest: &[u8]) -> bool {
     let password = user.get(colon + 1..).unwrap_or_default();
     // `{password}` and `$PASSWORD` are filled in elsewhere.
     !password.is_empty()
-        && !password.iter().any(|b| matches!(b, b'{' | b'$' | b'%' | b'*'))
+        && !password
+            .iter()
+            .any(|b| matches!(b, b'{' | b'$' | b'%' | b'*'))
         && !placeholder(password)
 }
 
@@ -333,9 +348,18 @@ fn random(value: &[u8], min: usize) -> bool {
 
 fn placeholder(value: &[u8]) -> bool {
     let lower = value.to_ascii_lowercase();
-    ["example", "placeholder", "changeme", "xxxx", "your", "dummy", "0000000", "1234567"]
-        .iter()
-        .any(|p| contains(&lower, p.as_bytes()))
+    [
+        "example",
+        "placeholder",
+        "changeme",
+        "xxxx",
+        "your",
+        "dummy",
+        "0000000",
+        "1234567",
+    ]
+    .iter()
+    .any(|p| contains(&lower, p.as_bytes()))
         || ["password", "pass", "pw", "secret", "token"]
             .iter()
             .any(|p| lower == p.as_bytes())
@@ -362,11 +386,20 @@ mod tests {
         for (text, rule) in [
             (format!("x = {}{RANDOM}", "ghp_"), "GitHub token"),
             (format!("{}{RANDOM}", "github_pat_"), "GitHub token"),
-            (format!("id {}{}", "AKIA", "Q7RZ2MWX9KLT4BVN"), "AWS access key"),
+            (
+                format!("id {}{}", "AKIA", "Q7RZ2MWX9KLT4BVN"),
+                "AWS access key",
+            ),
             (format!("'{}{RANDOM}'", "sk-ant-"), "Anthropic API key"),
             (format!("{}{RANDOM}", "cio"), "crates.io token"),
-            (format!("-----BEGIN {} KEY-----", "RSA PRIVATE"), "private key"),
-            (format!("-----BEGIN {} KEY BLOCK-----", "PGP PRIVATE"), "private key"),
+            (
+                format!("-----BEGIN {} KEY-----", "RSA PRIVATE"),
+                "private key",
+            ),
+            (
+                format!("-----BEGIN {} KEY BLOCK-----", "PGP PRIVATE"),
+                "private key",
+            ),
             (
                 format!("https://ada:{}@example.org/x", "hunter2"),
                 "password in an address",
@@ -375,7 +408,10 @@ mod tests {
                 format!("https://hooks.slack.com/{}/T0A1/B2C3/{RANDOM}", "services"),
                 "Slack webhook",
             ),
-            (format!("12345678{}{}", ":AA", &RANDOM[..33]), "Telegram bot token"),
+            (
+                format!("12345678{}{}", ":AA", &RANDOM[..33]),
+                "Telegram bot token",
+            ),
             (
                 format!("{}abcdefgh.{}ijklmnop.{RANDOM}", "eyJ", "eyJ"),
                 "JSON web token",
@@ -393,7 +429,11 @@ mod tests {
             format!("api-key: {RANDOM} # mine"),
             "let token = \"3f9a1c7be2d04586\";".to_owned(),
         ] {
-            assert_eq!(rules(&text), ["password, key or token in plain text"], "{text}");
+            assert_eq!(
+                rules(&text),
+                ["password, key or token in plain text"],
+                "{text}"
+            );
         }
     }
 
@@ -441,7 +481,13 @@ mod tests {
         ] {
             assert!(file_name(path).is_some(), "{path}");
         }
-        for path in [".env.example", "src/env.rs", "id_rsa.pub", "credentials.toml", "a.pem"] {
+        for path in [
+            ".env.example",
+            "src/env.rs",
+            "id_rsa.pub",
+            "credentials.toml",
+            "a.pem",
+        ] {
             assert!(file_name(path).is_none(), "{path}");
         }
     }

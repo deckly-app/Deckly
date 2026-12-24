@@ -18,6 +18,7 @@ mod control;
 mod create;
 mod dev;
 mod doctor;
+mod exposure;
 mod link;
 mod log;
 mod marketplace;

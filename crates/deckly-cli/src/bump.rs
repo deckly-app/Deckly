@@ -149,8 +149,12 @@ mod tests {
             toml.replacen("0.0.1", "0.0.2", 1)
         );
         assert_eq!(
-            cargo_toml("[ package ]\nversion='1.0.0'\n[package]\nversion='1.0.0'", "1.0.0", "2.0.0")
-                .unwrap(),
+            cargo_toml(
+                "[ package ]\nversion='1.0.0'\n[package]\nversion='1.0.0'",
+                "1.0.0",
+                "2.0.0"
+            )
+            .unwrap(),
             "[ package ]\nversion='1.0.0'\n[package]\nversion='2.0.0'"
         );
         let inherited = "[package]\nversion.workspace = true\n";
@@ -170,7 +174,10 @@ mod tests {
         let top = workflow("com.example.a", "").unwrap();
         let (_, commit) = BUILDER.split_once('@').unwrap();
         assert!(commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()));
-        assert!(top.contains(&format!("    uses: {BUILDER}\n\n  release:")), "{top}");
+        assert!(
+            top.contains(&format!("    uses: {BUILDER}\n\n  release:")),
+            "{top}"
+        );
         assert!(top.contains("ID: \"com.example.a\"\n"));
         assert!(!top.contains("%%") && !top.contains("project-dir"));
         // Every action is pinned to a full commit too, and no secret is used.
