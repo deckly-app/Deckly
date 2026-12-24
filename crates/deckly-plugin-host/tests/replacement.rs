@@ -6,6 +6,7 @@
 
 use deckly_plugin_host::proto::{PluginMessage, current_target, encode_message};
 use deckly_plugin_host::{AppInfo, Config, DevConfig, Host, HostEvent, Status};
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Child, Command};
@@ -224,7 +225,10 @@ fn replaces_and_waits() {
     let Some(f) = apart() else { return };
     let deckly = f.start();
     deckly.runs(ID, "1");
-    let _ = deckly.host.install(&f.0.join(format!("packages/{ID}-2")));
+    let folder = f.0.join(format!("packages/{ID}-2"));
+    let archive = folder.with_extension("decklyPlugin");
+    let package = if archive.exists() { archive } else { folder };
+    let _ = deckly.host.install(&package);
     std::thread::sleep(Duration::from_secs(60));
 }
 
@@ -254,8 +258,19 @@ fn killed_while_unpacking_the_new_copy_the_installed_one_is_untouched() {
     let _one = one_at_a_time();
     let f = Fixture::new("killed-unpacking");
     f.install_first();
+    // An archive: macOS copies a folder's files without writing them.
     let v2 = f.package(ID, "2", WORKS);
-    std::fs::write(v2.join("large"), vec![1; 1024 * 1024]).unwrap();
+    let archive = std::fs::File::create(v2.with_extension("decklyPlugin")).unwrap();
+    let mut zip = zip::ZipWriter::new(archive);
+    let options = zip::write::SimpleFileOptions::default().unix_permissions(0o755);
+    for name in ["deckly-plugin.json", "ready", "run"] {
+        zip.start_file(format!("{ID}/{name}"), options).unwrap();
+        let bytes = std::fs::read(v2.join(name)).unwrap();
+        zip.write_all(&bytes).unwrap();
+    }
+    zip.start_file(format!("{ID}/large"), options).unwrap();
+    zip.write_all(&vec![1; 1024 * 1024]).unwrap();
+    zip.finish().unwrap();
     // The system kills it in the middle of writing the large file.
     let shell = "ulimit -c 0; ulimit -f 128; exec \"$@\"";
     let mut killed = f.run_apart(shell, "replaces_and_waits");
