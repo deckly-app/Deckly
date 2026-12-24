@@ -183,7 +183,57 @@ continues with the same version.
 The repository must be public and on github.com, and you release from its
 default branch. A version that comes from the Cargo workspace is not raised for
 you: set it, commit, and use `release current`. A release submits nothing to
-the Deckly Marketplace.
+the Deckly Marketplace; `publish` is a separate step.
+
+## Submit to the Marketplace (development builds)
+
+Check `deckly-cli help publish` first. The published CLI may not have the
+command. **The Marketplace is not open yet**: until it is, the command says so
+and changes nothing.
+
+`deckly-cli publish` proposes a release that is finished on GitHub to the
+Deckly Marketplace, as a pull request to its public registry. You need a
+[listing](#optional-marketplace-preflight-development-builds) in the released
+commit, a release made with `deckly-cli release`, and `gh` logged in as the
+publisher.
+
+1. **Look.** It takes the version in `Cargo.toml` and downloads its package
+   from GitHub. A build that is missing, running or failed, a draft or a
+   pre-release is refused with the next step. It checks the package's ID,
+   version, protocol, programs and hash, and GitHub's signed evidence that an
+   approved build made it from the tagged commit. A suspended plugin takes no
+   submissions, and a revoked version needs a new one; both are refused with
+   the maintainers' public reason.
+2. **Read the listing** at the tagged commit. Later edits and uncommitted
+   files are never used; a different text needs a new version.
+3. **Preview.** It prints the exact files, images, accounts and the pull
+   request, and for an update how the record and the source differ from the
+   last published version.
+4. **Ask.** Approving a release is not approving this. The default is no.
+5. **Submit.** It forks the registry into your account if needed, pushes to
+   the branch `plugin-<plugin id>-submission` there and opens the pull
+   request. Everything in it is public and stays readable.
+
+A maintainer then reviews it. A plugin has one open submission: run `publish`
+for a newer version, and it replaces the candidate in the same pull request.
+Running it again for the same version only prints the address. After an
+interruption run it again: it looks at what GitHub has and continues. It never
+forces a push, and stops when the branch has changes that are not a submission
+of this plugin. To withdraw a submission, close the pull request.
+
+Before your first submission a maintainer has to confirm you as a publisher.
+The command then says what to send: a publisher ID and name, and the number of
+the GitHub account that owns the plugin's repository. `--dry-run` shows it
+together with the whole preview.
+
+| Flag | Does |
+| --- | --- |
+| `--dry-run` | Checks and previews, then stops. |
+| `--approve-submission <version>` | Approves submitting this version as in the preview. |
+
+Without a terminal the tool prints the preview, changes nothing and names the
+missing approval. If git may not push because the registry's own workflows are
+new to your fork, `gh auth refresh -s workflow` allows it.
 
 ## What dev and link change in Deckly
 

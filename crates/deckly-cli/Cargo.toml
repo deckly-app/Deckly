@@ -26,6 +26,9 @@ deckly-plugin-protocol.workspace = true
 serde_json.workspace = true
 serde.workspace = true
 semver = "1"
+# The registry names packages and images by SHA-256; the plugin host uses the
+# same crate.
+sha2 = "0.10.9"
 png = "0.18"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 tempfile = "3"
