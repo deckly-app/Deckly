@@ -95,8 +95,8 @@ satisfy are the registry's (`docs/registry.md` there). Decisions behind it:
   makes one file, so the record has one package with all targets.
 - An image that changed under the same name gets part of its hash in the name:
   the published release still uses the old file.
-- The registry refuses a branch with 100 or more pushes. The way out is to
-  delete the branch and submit from a new one; the tool does not do this.
+- Open: the registry refuses a branch with 100 or more pushes, and this tool
+  keeps one branch for a plugin's whole life. It needs a second name by then.
 
 ## Install once, create anywhere
 

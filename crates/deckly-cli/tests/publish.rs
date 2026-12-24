@@ -559,6 +559,18 @@ fn a_build_that_is_not_complete_is_refused_with_the_next_step() {
 }
 
 #[test]
+fn an_approval_does_not_hold_for_a_package_that_changed_since_the_preview() {
+    let w = World::ready("changed");
+    let then = w.root.join("github/then");
+    fs::create_dir_all(&then).unwrap();
+    let mut other = finished("0.0.1", &package("0.0.1"));
+    other["assets"][0]["id"] = 9.into();
+    fs::write(then.join(RELEASED.replace('/', "_")), other.to_string()).unwrap();
+    w.stays(&APPROVE, 1, &["changed after the preview", "nothing was done"]);
+    assert_eq!(w.pulls(), 0);
+}
+
+#[test]
 fn only_the_released_commit_counts_and_its_listing_must_fit() {
     let w = World::ready("dirty");
     w.write(

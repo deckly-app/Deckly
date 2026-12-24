@@ -7,6 +7,7 @@
 //! calls               one line per call
 //! login               the name that is logged in; missing: no login
 //! api/<path>          an answer, with `/`, `?`, `=` and `&` as `_`
+//! then/<path>         what that answer becomes after it was given once
 //! assets/<number>     a file attached to a release
 //! evidence            the commit that packages are proven to come from
 //! pulls/<number>      a pull request: state, author, fork, branch, a line each
@@ -97,8 +98,9 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
 
 fn api(root: &Path, path: &str) {
     let file = path.replace(['/', '?', '=', '&'], "_");
-    if let Ok(answer) = fs::read_to_string(root.join("api").join(file)) {
+    if let Ok(answer) = fs::read_to_string(root.join("api").join(&file)) {
         println!("{answer}");
+        let _ = fs::rename(root.join("then").join(&file), root.join("api").join(&file));
         return;
     }
     let (path, query) = path.split_once('?').unwrap_or((path, ""));
