@@ -40,8 +40,13 @@ const MAX_ITEMS: usize = 65_536;
 /// that short, least of all on Windows, where a process ends at once.
 const CLOSING_TIME: Duration = Duration::from_secs(5);
 
-/// The application asked last, and when.
-static ASKED: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+/// The applications whose windows were asked to close, and when; each has its
+/// own time to close.
+static ASKED: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+
+/// More applications than this are not asked to close within [`CLOSING_TIME`]
+/// by hand; past it, the oldest is forgotten.
+const MAX_ASKED: usize = 64;
 
 /// What the action found to close.
 #[derive(Debug, PartialEq, Eq)]
@@ -91,10 +96,10 @@ pub fn close(app: &str) -> Result<Closed, String> {
     let windows = platform::close_windows(&rule, file)?;
     let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
     if windows > 0 {
-        *asked = Some((rule.id, Instant::now()));
+        remember(&mut asked, &rule.id, Instant::now());
         return Ok(Closed::Windows(windows));
     }
-    if still_closing(asked.as_ref(), &rule.id, Instant::now()) {
+    if still_closing(&asked, &rule.id, Instant::now()) {
         return Err(format!("{} was just asked to close", rule.id));
     }
     drop(asked);
@@ -104,10 +109,35 @@ pub fn close(app: &str) -> Result<Closed, String> {
     }
 }
 
-fn still_closing(asked: Option<&(String, Instant)>, id: &str, now: Instant) -> bool {
-    asked.is_some_and(|(asked, at)| {
-        asked.eq_ignore_ascii_case(id) && now.saturating_duration_since(*at) < CLOSING_TIME
-    })
+fn remember(asked: &mut Vec<(String, Instant)>, id: &str, now: Instant) {
+    let id = same_program(id);
+    asked.retain(|(asked, at)| *asked != id && closing(*at, now));
+    if asked.len() >= MAX_ASKED {
+        asked.remove(0);
+    }
+    asked.push((id, now));
+}
+
+fn still_closing(asked: &[(String, Instant)], id: &str, now: Instant) -> bool {
+    let id = same_program(id);
+    asked
+        .iter()
+        .any(|(asked, at)| *asked == id && closing(*at, now))
+}
+
+fn closing(at: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(at) < CLOSING_TIME
+}
+
+/// One name for every way a key may name the same program: without case,
+/// and without the `.exe` Windows lets people leave out. Meant only for the
+/// time to close, where taking two programs for one waits a little longer.
+fn same_program(id: &str) -> String {
+    let id = id.to_lowercase();
+    match id.strip_suffix(".exe") {
+        Some(bare) if !bare.is_empty() => bare.to_owned(),
+        _ => id,
+    }
 }
 
 /// Deckly and its helper, by every name a system gives them.
@@ -305,11 +335,61 @@ mod tests {
     #[test]
     fn an_application_gets_time_to_close_before_its_process_is_ended() {
         let now = Instant::now();
-        let asked = ("Firefox".to_owned(), now);
-        assert!(still_closing(Some(&asked), "firefox", now));
-        assert!(!still_closing(Some(&asked), "kitty", now));
-        assert!(!still_closing(Some(&asked), "firefox", now + CLOSING_TIME));
-        assert!(!still_closing(None, "firefox", now));
+        let mut asked = Vec::new();
+        assert!(!still_closing(&asked, "firefox", now));
+        remember(&mut asked, "Firefox", now);
+        assert!(still_closing(&asked, "firefox", now));
+        assert!(!still_closing(&asked, "kitty", now));
+        assert!(!still_closing(&asked, "firefox", now + CLOSING_TIME));
+    }
+
+    /// Asking a second application once cut short the time of the first.
+    #[test]
+    fn each_application_keeps_its_own_time_to_close() {
+        let now = Instant::now();
+        let mut asked = Vec::new();
+        remember(&mut asked, "firefox", now);
+        remember(&mut asked, "kitty", now + Duration::from_secs(2));
+        let later = now + Duration::from_secs(4);
+        assert!(still_closing(&asked, "firefox", later));
+        assert!(still_closing(&asked, "kitty", later));
+        let after = now + CLOSING_TIME;
+        assert!(!still_closing(&asked, "firefox", after));
+        assert!(still_closing(&asked, "kitty", after));
+        // Asked again, an application gets its full time again.
+        remember(&mut asked, "firefox", after);
+        assert!(still_closing(
+            &asked,
+            "firefox",
+            after + Duration::from_secs(4)
+        ));
+        assert_eq!(asked.len(), 2);
+    }
+
+    /// `notepad` and `notepad.exe` are the same program on Windows.
+    #[test]
+    fn a_program_has_its_time_to_close_by_either_name() {
+        let now = Instant::now();
+        let mut asked = Vec::new();
+        remember(&mut asked, "Notepad.EXE", now);
+        assert!(still_closing(&asked, "notepad", now));
+        remember(&mut asked, "calc", now);
+        assert!(still_closing(&asked, "calc.exe", now));
+        assert!(!still_closing(&asked, "note", now));
+    }
+
+    #[test]
+    fn the_list_of_closing_applications_stays_small() {
+        let now = Instant::now();
+        let mut asked = Vec::new();
+        for n in 0..1000 {
+            remember(&mut asked, &format!("app{n}"), now);
+        }
+        assert!(asked.len() <= MAX_ASKED);
+        assert!(still_closing(&asked, "app999", now));
+        // Those whose time is up are forgotten.
+        remember(&mut asked, "late", now + CLOSING_TIME);
+        assert_eq!(asked.len(), 1);
     }
 
     #[test]
