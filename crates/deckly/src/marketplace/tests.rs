@@ -1,5 +1,8 @@
 //! The window's states, drawn without a screen.
 
+#[cfg(unix)]
+mod changes;
+
 use super::source::tests::TestHost;
 use super::*;
 use eframe::egui::{Event, Key, Modifiers, RawInput, Rect, Shape, pos2, vec2};
@@ -8,17 +11,27 @@ struct Screen {
     ctx: egui::Context,
     window: Window,
     size: egui::Vec2,
+    time: f64,
 }
 
 impl Screen {
     fn new(source: Option<Source>) -> Self {
+        let state = crate::runtime::State::new(vec![], deckly_core::Settings::default());
+        Self::with(
+            source,
+            Manager::new(None, Arc::new(std::sync::Mutex::new(state))),
+        )
+    }
+
+    fn with(source: Option<Source>, manager: Manager) -> Self {
         let ctx = egui::Context::default();
         crate::theme::apply(&ctx);
-        let window = Window::new(&ctx, source);
+        let window = Window::new(&ctx, source, manager);
         Self {
             ctx,
             window,
             size: SIZE.into(),
+            time: 0.0,
         }
     }
 
@@ -30,19 +43,25 @@ impl Screen {
 
     /// Draws one frame and returns every text on it.
     fn draw(&mut self, events: Vec<Event>) -> String {
+        let mut texts = String::new();
+        for shape in self.shapes(events) {
+            collect(&shape, &mut texts);
+        }
+        texts
+    }
+
+    fn shapes(&mut self, events: Vec<Event>) -> Vec<Shape> {
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), self.size)),
             events,
+            time: Some(self.time),
             ..Default::default()
         };
+        self.time += 0.05;
         let window = &mut self.window;
         let mut output = self.ctx.run_ui(input, |ui| window.contents(ui));
         output.textures_delta.clear();
-        let mut texts = String::new();
-        for shape in output.shapes {
-            collect(&shape.shape, &mut texts);
-        }
-        texts
+        output.shapes.into_iter().map(|s| s.shape).collect()
     }
 
     /// Draws until nothing loads any more.
@@ -88,6 +107,11 @@ fn collect(shape: &Shape, texts: &mut String) {
     }
 }
 
+/// Whether there is an Install button.
+fn offers_install(texts: &str) -> bool {
+    texts.lines().any(|line| line.ends_with("  Install"))
+}
+
 #[track_caller]
 fn assert_has(texts: &str, wanted: &[&str]) {
     for wanted in wanted {
@@ -101,9 +125,13 @@ fn without_a_production_root_the_window_says_so_and_offers_nothing() {
     let texts = screen.settle();
     assert_eq!(screen.window.phase(), Phase::NotYet);
     assert_has(&texts, &["The Marketplace is not available yet"]);
-    for word in ["Sample", "Try again", "Install", "Test catalog"] {
+    for word in ["Sample", "Try again", "Test catalog"] {
         assert!(!texts.contains(word), "{word}");
     }
+    assert!(!offers_install(&texts));
+    // What is installed can be managed all the same.
+    screen.window.view = View::Installed;
+    assert_has(&screen.frame(Vec::new()), &["No plugins installed"]);
 }
 
 #[test]
@@ -228,9 +256,10 @@ fn an_incompatible_plugin_is_hidden_then_explained_and_never_offered() {
             "It needs Deckly 0.0.99 or newer",
         ],
     );
-    for word in ["Works on this computer", "Install", "Download"] {
+    for word in ["Works on this computer", "Download"] {
         assert!(!texts.contains(word), "{word}");
     }
+    assert!(!offers_install(&texts));
 }
 
 #[test]

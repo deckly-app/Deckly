@@ -300,6 +300,16 @@ impl Access {
         Ok((legacy != key).then(|| scope(origin)))
     }
 
+    /// The scope what an origin saved is kept under, whether or not it may
+    /// use that now.
+    fn kept_under(&self, plugin: &str, origin: &Origin) -> Result<Option<String>, String> {
+        if let Some(why) = &self.broken {
+            return Err(why.clone());
+        }
+        let legacy = self.plugins.get(plugin).map_or("manual", Grant::legacy);
+        Ok((legacy != origin.key()).then(|| scope(origin)))
+    }
+
     fn allow(&mut self, owner: Owner<'_>) -> Result<(), String> {
         if let Some(why) = &self.broken {
             return Err(why.clone());
@@ -423,6 +433,34 @@ pub fn allow(owner: Owner<'_>) -> Result<(), String> {
         return Err("not a known plugin".into());
     }
     lock(access()).allow(owner)
+}
+
+/// The scope the copy from `origin` saved under, to delete that. Unlike
+/// [`global_scope`] this neither asks for nor needs the right to use it.
+pub fn kept_under(plugin: &str, origin: &Origin) -> Result<Option<String>, String> {
+    if !valid_uuid(plugin) {
+        return Err("not a known plugin".into());
+    }
+    lock(access()).kept_under(plugin, origin)
+}
+
+/// Whether [`forget`] could delete the copy's secrets now, such as from a
+/// keyring that may be locked. Waits for the store.
+pub fn check_forget(plugin: &str, origin: &Origin) -> Result<(), String> {
+    vault().kept(plugin, origin).map(drop)
+}
+
+/// Deletes every secret the copy of a plugin from `origin` saved, and none
+/// of another origin's. Waits for the store, and for what is still being
+/// written to it.
+pub fn forget(plugin: &str, origin: &Origin) -> Result<(), String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (plugin, origin) = (plugin.to_owned(), origin.clone());
+    run_later(Box::new(move || {
+        let _ = tx.send(vault().forget(&plugin, &origin));
+    }))?;
+    rx.recv()
+        .unwrap_or_else(|_| Err("the secret store thread stopped".into()))
 }
 
 static VAULT: OnceLock<Vault> = OnceLock::new();
@@ -622,6 +660,46 @@ impl Vault {
             (Backend::System, true) => system::delete(name),
             (Backend::File(file), _) => update_file(file, plugin, id, value),
         }
+    }
+
+    /// The names the store has for what the copy from `origin` saved.
+    fn kept(&self, plugin: &str, origin: &Origin) -> Result<Vec<Slot>, String> {
+        if !valid_uuid(plugin) {
+            return Err("not a known plugin".into());
+        }
+        let scope = lock(&self.access).kept_under(plugin, origin)?;
+        let names = {
+            let _io = lock(&self.io);
+            match &self.backend {
+                Backend::System => system::list(plugin)?,
+                Backend::File(file) => {
+                    let all = read_file(file)?;
+                    let own = all.get(plugin).and_then(Value::as_object);
+                    own.map(|o| o.keys().cloned().collect()).unwrap_or_default()
+                }
+            }
+        };
+        let of = |name: &str| name.split_once('/').map(|(scope, _)| scope.to_owned());
+        Ok(names
+            .into_iter()
+            .filter(|name| of(name) == scope)
+            .map(|name| (plugin.to_owned(), name))
+            .collect())
+    }
+
+    /// Deletes what the copy from `origin` saved. Goes on after a failure
+    /// and then reports it.
+    fn forget(&self, plugin: &str, origin: &Origin) -> Result<(), String> {
+        let mut result = Ok(());
+        for slot in self.kept(plugin, origin)? {
+            match self.write(&slot, "") {
+                Ok(()) => {
+                    lock(&self.cache).insert(slot, None);
+                }
+                Err(e) => result = Err(e),
+            }
+        }
+        result
     }
 
     /// A secret from the cache, never waiting: one not read yet is read on
@@ -1033,6 +1111,40 @@ mod tests {
         assert!(broken.get(OWNER, "z").is_err());
         assert!(broken.set(OWNER, "z", "v").is_err());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "not json");
+    }
+
+    #[test]
+    fn forgetting_deletes_what_one_origin_saved_and_nothing_else() {
+        let (vault, file) = temp_vault("forget");
+        let acme = Origin::marketplace("acme").unwrap();
+        let other = Origin::marketplace("acme.other").unwrap();
+        let owner = |origin| Owner::new(PLUGIN, Some(origin));
+        for origin in [&acme, &other, &MANUAL] {
+            vault.allow(owner(origin)).unwrap();
+            vault.set(owner(origin), "global.token", "x").unwrap();
+            vault.set(owner(origin), "a-key", "y").unwrap();
+        }
+        let elsewhere = Owner::new("com.example.other", Some(&acme));
+        vault.set(elsewhere, "a-key", "z").unwrap();
+
+        // Not the origin that may use them now, and still deleted.
+        vault.forget(PLUGIN, &acme).unwrap();
+        assert!(vault.kept(PLUGIN, &acme).unwrap().is_empty());
+        assert_eq!(vault.kept(PLUGIN, &other).unwrap().len(), 2);
+        assert_eq!(
+            vault.get(owner(&MANUAL), "a-key").unwrap().as_deref(),
+            Some("y")
+        );
+        // The names without a scope are the hand-installed copy's.
+        vault.forget(PLUGIN, &MANUAL).unwrap();
+        assert_eq!(vault.get(owner(&MANUAL), "a-key").unwrap(), None);
+        assert_eq!(vault.kept(PLUGIN, &other).unwrap().len(), 2);
+        assert_eq!(vault.get(elsewhere, "a-key").unwrap().as_deref(), Some("z"));
+        let again = Vault::in_file(file.clone());
+        assert!(again.kept(PLUGIN, &acme).unwrap().is_empty());
+        assert!(again.kept("../x", &acme).is_err());
+        std::fs::write(&file, "not json").unwrap();
+        assert!(Vault::in_file(file).forget(PLUGIN, &other).is_err());
     }
 
     #[test]

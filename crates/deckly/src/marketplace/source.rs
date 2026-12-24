@@ -7,15 +7,16 @@
 //! their content in that catalog; `deckly-catalog` compares each one, also
 //! when it comes from the folder of files that were loaded before.
 
-use super::listing::{Index, Listed};
+use super::download::Route;
+use super::listing::{Index, Listed, this_host};
 use crate::prefs::shrink_to;
 use deckly_catalog::{Client, Details, Host, Image};
-use deckly_trust::{Snapshot, Store, TrustRoot};
+use deckly_trust::{Authorization, Fresh, Snapshot, Store, TrustRoot};
 use eframe::egui::{Color32, ColorImage, Context};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
 /// Files that were loaded before take at most this much room.
@@ -40,6 +41,10 @@ pub struct Source {
     store: Store,
     files: PathBuf,
     open: Arc<Open>,
+    /// The last catalog that was checked with the host in this run. Only
+    /// this allows an install; the saved one never does.
+    newest: Arc<Mutex<Option<Fresh>>>,
+    pub route: Route,
     /// Made-up listings, signed with test keys. The window says so.
     pub test: bool,
 }
@@ -93,6 +98,8 @@ impl Source {
             store: Store::new(dir.join("trust"), root),
             files: dir.join("files"),
             open,
+            newest: Arc::default(),
+            route: Route::Web,
             test: false,
         }
     }
@@ -109,8 +116,12 @@ impl Source {
             Err(_) if host.is_dir() => Ok(None),
             Err(e) => Err(e.to_string()),
         };
+        let server = std::env::var("DECKLY_TEST_PACKAGES").ok();
+        // Only this computer: these packages are asked for without https.
+        let server = server.filter(|s| s.starts_with("http://127.0.0.1:"));
         Ok(Self {
             test: true,
+            route: server.map_or(Route::Web, Route::Local),
             ..Self::new(
                 &dir.join("test-marketplace"),
                 TrustRoot::test(&root)?,
@@ -142,13 +153,67 @@ impl Source {
     }
 
     fn refresh(&self) -> Result<Snapshot, Problem> {
+        // The store refuses a second refresh meanwhile, and an install may
+        // ask for one while the window loads.
+        static ONE: Mutex<()> = Mutex::new(());
+        let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
         let mut offline = false;
         let fresh = self
             .store
-            .refresh(|path| (self.open)(path).inspect_err(|_| offline = true));
-        fresh
-            .map(|fresh| fresh.snapshot().clone())
-            .map_err(|e| problem(offline, e))
+            .refresh(|path| (self.open)(path).inspect_err(|_| offline = true))
+            .map_err(|e| problem(offline, e))?;
+        let snapshot = fresh.snapshot().clone();
+        *self.newest.lock().unwrap_or_else(PoisonError::into_inner) = Some(fresh);
+        Ok(snapshot)
+    }
+
+    /// Allows the install of exactly the release that `plugin` shows, by a
+    /// catalog that is current. Asks the host for one when there is none, or
+    /// when the last one does not allow it any more. The error is for the
+    /// user. Reads files and may wait for the host.
+    pub fn authorize(&self, plugin: &Listed) -> Result<Authorization, String> {
+        if let Some(Ok(allowed)) = self.by_newest(plugin) {
+            return Ok(allowed);
+        }
+        self.refresh().map_err(|problem| match problem {
+            Problem::Offline(_) => "The Marketplace can't be reached. Deckly installs only from \
+                                    a catalog that it has just checked."
+                .to_owned(),
+            Problem::Refused(why) => {
+                format!("The current catalog could not be loaded and verified: {why:.200}.")
+            }
+        })?;
+        self.by_newest(plugin)
+            .unwrap_or_else(|| Err("there is no current catalog".into()))
+            .map_err(|why| format!("The current catalog does not allow it: {why:.200}."))
+    }
+
+    fn by_newest(&self, plugin: &Listed) -> Option<Result<Authorization, String>> {
+        let newest = self.newest.lock().unwrap_or_else(PoisonError::into_inner);
+        let fresh = newest.as_ref()?;
+        let allow = || {
+            let allowed = fresh.authorize(&plugin.files())?;
+            // What the user was asked depends on the badge, which the
+            // authorization does not name.
+            let mut listings = fresh.snapshot().catalog().listings.iter();
+            let listed = listings.find(|l| l.id == plugin.id);
+            if listed.is_none_or(|l| l.badge != plugin.badge) {
+                return Err("its badge has changed".into());
+            }
+            if allowed.release().package_for(&this_host()) != Some(allowed.package()) {
+                return Err("this release does not work on this computer".into());
+            }
+            Ok(allowed)
+        };
+        Some(allow())
+    }
+
+    /// An empty file without a name, for a package. It is gone once it is
+    /// closed, also when Deckly is killed.
+    pub fn scratch(&self) -> std::io::Result<std::fs::File> {
+        let dir = self.files.parent().unwrap_or(&self.files);
+        std::fs::create_dir_all(dir)?;
+        tempfile::tempfile_in(dir)
     }
 
     /// Starts loading files on request, until the sender is dropped.
@@ -416,11 +481,10 @@ impl Cache {
 
 #[cfg(test)]
 pub mod tests {
-    use super::super::fixtures::{self, Fixture};
+    use super::super::fixtures::{self, Fixture, Serve, Server};
     use super::super::listing::this_host;
     use super::*;
     use deckly_trust::testing::{Authority, Files as Served};
-    use std::sync::Mutex;
 
     /// A host that can be changed and taken offline.
     pub struct TestHost {
@@ -429,6 +493,8 @@ pub mod tests {
         pub fixture: Fixture,
         /// `None`: it cannot be reached.
         pub served: Arc<Mutex<Option<Served>>>,
+        /// Has the fixture's packages.
+        pub packages: Server,
         pub asked: Arc<Mutex<Vec<String>>>,
     }
 
@@ -437,7 +503,12 @@ pub mod tests {
             let authority = Authority::new().unwrap();
             let fixture = fixtures::catalog(count);
             let served = fixture.publish(&authority, |_| {});
+            let packages = Server::start().unwrap();
+            for (path, bytes) in &fixture.packages {
+                packages.put(path, Serve::File(bytes.clone()));
+            }
             Self {
+                packages,
                 dir: tempfile::tempdir().unwrap(),
                 authority,
                 fixture,
@@ -448,6 +519,10 @@ pub mod tests {
 
         /// Opened anew, as after a restart.
         pub fn source(&self) -> Source {
+            self.source_at(SystemTime::now)
+        }
+
+        pub fn source_at(&self, clock: fn() -> SystemTime) -> Source {
             let (served, asked) = (self.served.clone(), self.asked.clone());
             let open = move |path: &str| {
                 asked.lock().unwrap().push(path.to_owned());
@@ -457,7 +532,12 @@ pub mod tests {
                 Ok(body.map(|b| Box::new(std::io::Cursor::new(b)) as Body))
             };
             let root = TrustRoot::test(self.authority.first_root()).unwrap();
-            Source::new(self.dir.path(), root, Arc::new(open))
+            let source = Source::new(self.dir.path(), root, Arc::new(open));
+            Source {
+                route: self.packages.route(),
+                store: source.store.with_clock(clock),
+                ..source
+            }
         }
 
         pub fn set_offline(&self) {
@@ -504,6 +584,12 @@ pub mod tests {
                 Done::Picture(_, picture) => picture,
                 _ => panic!("not a picture"),
             }
+        }
+    }
+
+    impl Server {
+        pub fn route(&self) -> Route {
+            Route::Local(self.address())
         }
     }
 

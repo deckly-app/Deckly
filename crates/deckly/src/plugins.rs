@@ -441,6 +441,37 @@ impl State {
         k
     }
 
+    /// Forgets what plugins drew on their keys once they are turned off or
+    /// gone from `next`, so a key does not go on showing something old.
+    fn forget_stopped(&mut self, next: &[Arc<CatalogPlugin>]) {
+        let runs = |id: &str| {
+            let plugin = next.iter().find(|p| p.id == id);
+            plugin.is_some_and(|p| p.status != Status::Disabled)
+        };
+        let stopped: HashSet<&str> = self
+            .catalog
+            .plugins
+            .iter()
+            .filter(|p| p.status != Status::Disabled && !runs(&p.id))
+            .flat_map(|p| p.actions.iter().map(|a| a.uuid.as_str()))
+            .collect();
+        if stopped.is_empty() {
+            return;
+        }
+        let gone: Vec<String> = self
+            .plugin_keys
+            .keys()
+            .filter(|context| {
+                self.key_at(context)
+                    .is_some_and(|key| stopped.contains(key.action.as_str()))
+            })
+            .cloned()
+            .collect();
+        for context in gone {
+            self.plugin_keys.remove(&context);
+        }
+    }
+
     fn states_of(&self, key: &KeyConfig) -> usize {
         self.catalog
             .action(&key.action)
@@ -631,7 +662,10 @@ impl Worker {
                 source,
             }));
         }
-        runtime::lock(&self.state).catalog = Catalog { plugins };
+        let mut state = runtime::lock(&self.state);
+        state.forget_stopped(&plugins);
+        state.catalog = Catalog { plugins };
+        drop(state);
         self.redraw();
     }
 
@@ -1194,10 +1228,13 @@ const BY_ORIGIN: &str = "by-origin";
 /// not have any.
 fn global_settings_file(owner: secrets::Owner<'_>) -> Result<PathBuf, String> {
     let scope = secrets::global_scope(owner)?;
+    global_settings_path(owner.plugin, scope)
+}
+
+fn global_settings_path(plugin: &str, scope: Option<String>) -> Result<PathBuf, String> {
     let dir = store::config_dir()
         .ok_or("no configuration folder")?
         .join(GLOBALS_FOLDER);
-    let plugin = owner.plugin;
     Ok(match scope {
         None => dir.join(format!("{plugin}.json")),
         Some(scope) => dir
@@ -1205,6 +1242,18 @@ fn global_settings_file(owner: secrets::Owner<'_>) -> Result<PathBuf, String> {
             .join(format!("{plugin}.d"))
             .join(format!("{scope}.json")),
     })
+}
+
+/// Deletes the global settings of the plugin's copy from `origin`; those of
+/// other copies and the settings of its keys stay.
+pub fn forget_global(plugin: &str, origin: &Origin) -> Result<(), String> {
+    let path = global_settings_path(plugin, secrets::kept_under(plugin, origin)?)?;
+    match std::fs::remove_file(&path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("cannot delete {}: {e}", path.display()))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Whether `name`, inside [`GLOBALS_FOLDER`], is a file Deckly keeps global

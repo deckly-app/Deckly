@@ -1,0 +1,573 @@
+//! What changes the plugins on this computer: the install controls on a
+//! plugin's page, the consent to a Community plugin, the list of installed
+//! plugins, and the question before one is removed.
+
+use super::*;
+use crate::app::status_text;
+use crate::marketplace::manage::{Also, Copy, Step, Task};
+use deckly_plugin_host::{Origin, Status};
+
+/// What the user pressed, done after everything is drawn.
+enum Pressed {
+    Install(Arc<Listed>),
+    /// The same release again; the user agreed to it already.
+    Again(Arc<Listed>),
+    Cancel(String),
+    Dismiss(String),
+    Enable(Copy, bool),
+    Remove(Copy),
+}
+
+impl Window {
+    pub(super) fn refresh_copies(&mut self) {
+        self.copies = self.manager.copies();
+        let copies = &self.copies;
+        self.copy_icons
+            .retain(|id, _| copies.iter().flat_map(|c| &c.icon).any(|i| i.id == *id));
+    }
+
+    fn pressed(&mut self, ctx: &egui::Context, pressed: Option<Pressed>) {
+        match pressed {
+            None => {}
+            Some(Pressed::Install(plugin)) => self.ask_to_install(ctx, &plugin),
+            Some(Pressed::Again(plugin)) => self.install(ctx, &plugin),
+            Some(Pressed::Cancel(id)) => self.manager.cancel(&id),
+            Some(Pressed::Dismiss(id)) => self.manager.dismiss(&id),
+            Some(Pressed::Enable(copy, on)) => self.manager.set_enabled(ctx, &copy, on),
+            Some(Pressed::Remove(copy)) => {
+                let keys = self.manager.keys_of(&copy.id);
+                self.removal = Some((copy, Also::default(), keys));
+            }
+        }
+    }
+
+    // ----- on a plugin's page --------------------------------------------
+
+    /// Install, how far it got, or what is installed already.
+    pub(super) fn install_controls(&mut self, ui: &mut Ui, plugin: &Arc<Listed>) {
+        let task = self.manager.task(&plugin.id);
+        let copy = self.copy_of(plugin);
+        let mut pressed = None;
+        match (&task, copy) {
+            (Some(task), _) if task.runs() => {
+                strip(ui, |ui| progress(ui, &plugin.id, task, &mut pressed));
+                ui.add_space(14.0);
+            }
+            (_, Some(copy)) if copy.is_from(plugin) => {
+                strip(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(text(icon::CHECK_CIRCLE, 18.0, SUCCESS));
+                        let version = format!("Version {} is installed", copy.version);
+                        ui.label(text(version, 13.0, TEXT));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            controls(ui, copy, &mut pressed);
+                        });
+                    });
+                    state(ui, copy);
+                });
+                ui.add_space(14.0);
+            }
+            (_, Some(copy)) => {
+                banner(ui, icon::WARNING, &copy.in_the_way(), "", None);
+                ui.add_space(14.0);
+            }
+            (_, None) if plugin.available() => {
+                let blocked = self.blocked();
+                ui.horizontal(|ui| {
+                    let label = format!("Install {}", plugin.name);
+                    if install_button(ui, "Install", &label, blocked.is_none()).clicked() {
+                        pressed = Some(Pressed::Install(plugin.clone()));
+                    }
+                    let size = plugin.download.map(size_text).unwrap_or_default();
+                    let hint = match blocked {
+                        Some(why) => why.to_owned(),
+                        None => format!("Version {}, {size} to download", plugin.version),
+                    };
+                    ui.add(Label::new(text(hint, 12.0, TEXT_DIM)).wrap());
+                });
+                ui.add_space(14.0);
+            }
+            (_, None) => {}
+        }
+        if let Some(task) = task.filter(|t| !t.runs()) {
+            self.failure(ui, &plugin.id, &task, &mut pressed);
+            ui.add_space(14.0);
+        }
+        self.pressed(ui.ctx(), pressed);
+    }
+
+    /// Says what went wrong, and offers another try while the catalog still
+    /// has the plugin.
+    fn failure(&self, ui: &mut Ui, id: &str, task: &Task, pressed: &mut Option<Pressed>) {
+        let Step::Failed(why) = &task.step else {
+            return;
+        };
+        let now = self.index.as_ref().and_then(|i| i.get(id));
+        let again = task.plugin.as_ref().and_then(|agreed| {
+            let now = now.filter(|now| now.available())?;
+            Some(if now.same_offer(agreed) {
+                Pressed::Again(now.clone())
+            } else {
+                Pressed::Install(now.clone())
+            })
+        });
+        let again = again.filter(|_| self.blocked().is_none());
+        let tint = |amount| LIST.lerp_to_gamma(WARNING, amount);
+        Frame::new()
+            .fill(tint(0.10))
+            .stroke(Stroke::new(1.0, tint(0.32)))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(12, 9))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_top(|ui| {
+                    ui.label(text(icon::WARNING, 18.0, WARNING));
+                    let message = format!("{}: {}", task.name, short(why));
+                    ui.add(Label::new(text(message, 13.0, TEXT)).wrap());
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if let Some(again) = again
+                        && button(ui, "", "Try again").clicked()
+                    {
+                        *pressed = Some(again);
+                    }
+                    if button(ui, "", "Dismiss").clicked() {
+                        *pressed = Some(Pressed::Dismiss(id.to_owned()));
+                    }
+                });
+            });
+    }
+
+    // ----- the list of installed plugins ---------------------------------
+
+    pub(super) fn installed(&mut self, ui: &mut Ui) {
+        let mut pressed = None;
+        let mut open = None;
+        ScrollArea::vertical()
+            .id_salt("marketplace-installed")
+            .auto_shrink(false)
+            .show(ui, |ui| {
+                page_frame().show(ui, |ui| {
+                    let tasks = self.manager.all_tasks();
+                    ui.label(strong("Installed", 17.0));
+                    para(
+                        ui,
+                        "Every plugin on this computer, wherever it came from. A plugin that is \
+                         turned off or removed keeps its place on your keys.",
+                        12.0,
+                        TEXT_DIM,
+                    );
+                    ui.add_space(10.0);
+                    for (id, task) in &tasks {
+                        if !task.runs() {
+                            self.failure(ui, id, task, &mut pressed);
+                            ui.add_space(8.0);
+                        } else if task.plugin.is_some() {
+                            strip(ui, |ui| {
+                                ui.label(strong(&task.name, 14.0));
+                                progress(ui, id, task, &mut pressed);
+                            });
+                            ui.add_space(8.0);
+                        }
+                    }
+                    if self.copies.is_empty() && tasks.is_empty() {
+                        placeholder(
+                            ui,
+                            Some(icon::PUZZLE_PIECE),
+                            "No plugins installed",
+                            "Plugins from the Marketplace and those you add in the Plugins panel \
+                             are listed here.",
+                            |_| {},
+                        );
+                    }
+                    for copy in self.copies.clone() {
+                        let task = tasks.iter().find(|(id, _)| *id == copy.id);
+                        let task = task.map(|(_, task)| task).filter(|t| t.runs());
+                        if self.row(ui, &copy, task, &mut pressed) {
+                            open = Some(copy.id.clone());
+                        }
+                        ui.add_space(8.0);
+                    }
+                });
+            });
+        let index = self.index.as_ref();
+        if let Some(plugin) = open.and_then(|id| index?.get(&id).cloned()) {
+            self.select(Some(plugin));
+        }
+        self.pressed(ui.ctx(), pressed);
+    }
+
+    /// One installed plugin. Returns whether to open its page.
+    fn row(
+        &mut self,
+        ui: &mut Ui,
+        copy: &Copy,
+        task: Option<&Task>,
+        pressed: &mut Option<Pressed>,
+    ) -> bool {
+        // The badge and the publisher's name come from the catalog, and only
+        // for the copy that came from there. A manifest can claim anything.
+        let listed = self.index.as_ref().and_then(|i| i.get(&copy.id));
+        let listed = listed.filter(|plugin| copy.is_from(plugin)).cloned();
+        let picture = copy.icon.as_ref().map(|image| {
+            let texture = self.copy_icons.entry(image.id).or_insert_with(|| {
+                let size = [image.img.width() as usize, image.img.height() as usize];
+                let pixels = ColorImage::from_rgba_unmultiplied(size, image.img.as_raw());
+                let name = format!("installed-{}", image.id);
+                ui.ctx().load_texture(name, pixels, TextureOptions::LINEAR)
+            });
+            (texture.id(), NO_ICON)
+        });
+        let mut open = false;
+        strip(ui, |ui| {
+            ui.horizontal_top(|ui| {
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
+                plugin_icon(ui, rect, picture);
+                ui.add_space(4.0);
+                ui.vertical(|ui| {
+                    ui.set_width((ui.available_width() - 210.0).max(160.0));
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.horizontal(|ui| {
+                        if let Some(plugin) = &listed {
+                            badge(ui, plugin.badge);
+                        }
+                        line(ui, strong(&copy.name, 14.0));
+                    });
+                    let version = match copy.version.as_str() {
+                        "" => "Unknown version".to_owned(),
+                        version => format!("Version {version}"),
+                    };
+                    ui.label(text(version, 12.0, TEXT_DIM));
+                    let from = came_from(copy, listed.as_deref());
+                    ui.add(Label::new(text(from, 12.0, TEXT_DIM)).wrap())
+                        .on_hover_text(&copy.id);
+                    state(ui, copy);
+                    if listed.is_some() {
+                        let r = button(ui, "", "Show in Marketplace");
+                        r.widget_info(|| {
+                            let label = format!("Show {} in the Marketplace", copy.name);
+                            WidgetInfo::labeled(WidgetType::Button, true, label)
+                        });
+                        open = r.clicked();
+                    }
+                });
+                ui.with_layout(Layout::right_to_left(Align::TOP), |ui| match task {
+                    Some(task) => {
+                        ui.label(text(step_text(task), 12.0, TEXT_DIM));
+                        ui.add(egui::Spinner::new().size(14.0).color(TEXT_DIM));
+                    }
+                    None => controls(ui, copy, pressed),
+                });
+            });
+        });
+        open
+    }
+
+    // ----- questions -----------------------------------------------------
+
+    pub(super) fn questions(&mut self, ui: &mut Ui) {
+        self.consent_question(ui);
+        self.removal_question(ui);
+    }
+
+    /// Before a Community plugin is installed.
+    fn consent_question(&mut self, ui: &mut Ui) {
+        let Some(plugin) = self.consent.clone() else {
+            return;
+        };
+        let blocked = self.blocked();
+        let (mut install, mut cancel) = (false, false);
+        let modal = dialog(ui, "marketplace-consent", |ui, scroll| {
+            ui.label(strong("Install a Community plugin?", 18.0));
+            ui.add_space(6.0);
+            scroll.show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    badge(ui, plugin.badge);
+                    line(ui, strong(&plugin.name, 14.0));
+                });
+                ui.add_space(8.0);
+                fact(ui, "Version", &plugin.version);
+                fact(ui, "Publisher", &plugin.publisher);
+                fact(ui, "Publisher ID", &plugin.publisher_id);
+                self.link(ui, icon::GIT_BRANCH, "Source code", &plugin.repository);
+                fact(ui, "Reviewed source", &plugin.revision);
+                ui.add_space(6.0);
+                item(
+                    ui,
+                    icon::WARNING,
+                    WARNING,
+                    "It runs with all the rights of your user account",
+                    "It can read and change your files, use the network and start programs. \
+                     Deckly does not limit it.",
+                );
+                item(
+                    ui,
+                    icon::MAGNIFYING_GLASS,
+                    LINK,
+                    "What the review means",
+                    "This package was built from the source above, and that release was looked \
+                     at. The review can miss things: it does not promise that the plugin is \
+                     safe or works well, and the Deckly project did not make it.",
+                );
+            });
+            ui.add_space(10.0);
+            if let Some(why) = blocked {
+                para(ui, why, 12.0, WARNING);
+            }
+            ui.horizontal(|ui| {
+                cancel = button(ui, "", "Cancel").clicked();
+                let label = format!("Install {}", plugin.name);
+                install = install_button(ui, "Install", &label, blocked.is_none()).clicked();
+            });
+        });
+        if install {
+            self.consent = None;
+            self.install(ui.ctx(), &plugin);
+        } else if cancel || modal {
+            self.consent = None;
+        }
+    }
+
+    fn removal_question(&mut self, ui: &mut Ui) {
+        let Some((copy, mut also, keys)) = self.removal.take() else {
+            return;
+        };
+        let (mut remove, mut cancel) = (false, false);
+        let modal = dialog(ui, "marketplace-remove", |ui, scroll| {
+            let title = strong(format!("Remove {}?", copy.name), 18.0);
+            ui.add(Label::new(title).wrap());
+            ui.add_space(6.0);
+            scroll.show(ui, |ui| {
+                let stays = match keys {
+                    0 => "No key uses it.".to_owned(),
+                    1 => "1 key uses it. The key stays where it is with its settings, shows that \
+                          the plugin is missing, and works again once it is installed again."
+                        .to_owned(),
+                    n => format!(
+                        "{n} keys use it. They stay where they are with their settings, show \
+                         that the plugin is missing, and work again once it is installed again."
+                    ),
+                };
+                para(ui, &stays, 13.0, TEXT);
+                ui.add_space(10.0);
+                if copy.origin.is_none() {
+                    para(
+                        ui,
+                        "Deckly cannot tell where this copy came from, so it cannot tell which \
+                         saved settings and credentials are its own. They stay.",
+                        12.0,
+                        TEXT_DIM,
+                    );
+                    return;
+                }
+                para(
+                    ui,
+                    "What it saved stays for the next time, unless you choose otherwise:",
+                    12.0,
+                    TEXT_DIM,
+                );
+                ui.add_space(4.0);
+                choice(
+                    ui,
+                    &mut also.settings,
+                    "Also delete its saved settings",
+                    "What it keeps for the whole plugin. Each key keeps its own settings.",
+                );
+                choice(
+                    ui,
+                    &mut also.credentials,
+                    "Also delete its saved credentials",
+                    "Passwords and tokens that this copy saved on this computer.",
+                );
+            });
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                cancel = button(ui, "", "Cancel").clicked();
+                let r = button(ui, icon::TRASH, "Remove");
+                r.widget_info(|| {
+                    let label = format!("Remove {}", copy.name);
+                    WidgetInfo::labeled(WidgetType::Button, true, label)
+                });
+                remove = r.clicked();
+            });
+        });
+        if remove {
+            self.manager.remove(ui.ctx(), &copy, also);
+        } else if !cancel && !modal {
+            self.removal = Some((copy, also, keys));
+        }
+    }
+}
+
+/// A question in front of the window. The part in the scroll area shrinks
+/// until the buttons fit. Returns whether it was closed without an answer.
+fn dialog(ui: &Ui, id: &str, add: impl FnOnce(&mut Ui, ScrollArea)) -> bool {
+    let room = ui.ctx().content_rect().size();
+    let modal = egui::Modal::new(Id::new(id))
+        .frame(
+            Frame::new()
+                .fill(PREF_STRIP)
+                .stroke(Stroke::new(1.0, KEY_BORDER))
+                .inner_margin(22)
+                .corner_radius(12),
+        )
+        .show(ui.ctx(), |ui| {
+            ui.set_width((room.x - 100.0).clamp(240.0, 460.0));
+            let scroll = ScrollArea::vertical()
+                .auto_shrink([false, true])
+                .max_height((room.y - 230.0).max(80.0));
+            add(ui, scroll);
+        });
+    modal.should_close()
+}
+
+fn choice(ui: &mut Ui, on: &mut bool, label: &str, what: &str) {
+    ui.checkbox(on, text(label, 13.0, TEXT));
+    ui.horizontal_top(|ui| {
+        ui.add_space(24.0);
+        para(ui, what, 12.0, TEXT_DIM);
+    });
+    ui.add_space(6.0);
+}
+
+fn strip(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    Frame::new()
+        .fill(CARD)
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(14, 12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.x = 8.0;
+            add(ui);
+        });
+}
+
+fn install_button(ui: &mut Ui, label: &str, spoken: &str, enabled: bool) -> Response {
+    let content = format!("{}  {label}", icon::DOWNLOAD_SIMPLE);
+    let r = ui.add_enabled(
+        enabled,
+        Button::new(
+            RichText::new(content)
+                .font(bold(13.0))
+                .color(Color32::WHITE),
+        )
+        .fill(ACCENT)
+        .corner_radius(CornerRadius::same(5))
+        .min_size(vec2(96.0, 30.0)),
+    );
+    focus_ring(ui, &r, 5);
+    r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, spoken));
+    r
+}
+
+fn step_text(task: &Task) -> String {
+    if task.cancelled {
+        return "Cancelling".into();
+    }
+    match &task.step {
+        Step::Checking => "Checking the catalog".into(),
+        Step::Downloading(done) => {
+            let size = task.plugin.as_ref().and_then(|p| p.download).unwrap_or(0);
+            format!("Downloading, {} of {}", size_text(*done), size_text(size))
+        }
+        Step::Unpacking => "Unpacking".into(),
+        Step::Activating => "Installing".into(),
+        Step::Changing(what) => (*what).into(),
+        Step::Failed(why) => short(why),
+    }
+}
+
+/// How far a running task got, with Cancel as long as that is possible.
+fn progress(ui: &mut Ui, id: &str, task: &Task, pressed: &mut Option<Pressed>) {
+    ui.horizontal(|ui| {
+        ui.add(egui::Spinner::new().size(16.0).color(LINK));
+        ui.label(text(step_text(task), 13.0, TEXT));
+        if task.can_cancel() {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let r = button(ui, "", "Cancel");
+                r.widget_info(|| {
+                    let label = format!("Cancel installing {}", task.name);
+                    WidgetInfo::labeled(WidgetType::Button, true, label)
+                });
+                if r.clicked() {
+                    *pressed = Some(Pressed::Cancel(id.to_owned()));
+                }
+            });
+        }
+    });
+    let size = task.plugin.as_ref().and_then(|p| p.download);
+    if let (Step::Downloading(done), Some(size)) = (&task.step, size) {
+        ui.add_space(4.0);
+        let part = *done as f32 / size.max(1) as f32;
+        ui.add(
+            egui::ProgressBar::new(part)
+                .desired_height(6.0)
+                .fill(ACCENT),
+        );
+    }
+}
+
+/// On or off, and Remove. Laid out from the right.
+fn controls(ui: &mut Ui, copy: &Copy, pressed: &mut Option<Pressed>) {
+    if copy.linked.is_some() {
+        return;
+    }
+    let r = button(ui, icon::TRASH, "Remove");
+    r.widget_info(|| {
+        let label = format!("Remove {}", copy.name);
+        WidgetInfo::labeled(WidgetType::Button, true, label)
+    });
+    if r.clicked() {
+        *pressed = Some(Pressed::Remove(copy.clone()));
+    }
+    ui.add_space(6.0);
+    let hover = match copy.enabled {
+        true => format!("Turn {} off", copy.name),
+        false => format!("Turn {} on", copy.name),
+    };
+    if switch(ui, copy.enabled, &hover).clicked() {
+        *pressed = Some(Pressed::Enable(copy.clone(), !copy.enabled));
+    }
+}
+
+fn state(ui: &mut Ui, copy: &Copy) {
+    let (label, color) = status_text(&copy.status);
+    let color = if copy.status == Status::Running {
+        SUCCESS
+    } else {
+        color
+    };
+    ui.add(Label::new(text(short(&label), 12.0, color)).wrap());
+    if copy.withheld {
+        para(
+            ui,
+            "It runs without the settings and credentials that another copy saved. You can \
+             allow them in the Plugins panel.",
+            12.0,
+            WARNING,
+        );
+    }
+}
+
+fn came_from(copy: &Copy, listed: Option<&Listed>) -> String {
+    if let Some(folder) = &copy.linked {
+        return format!(
+            "Linked for development from {}. Unlink it in the Plugins panel or with the plugin \
+             tool.",
+            folder.display()
+        );
+    }
+    match (&copy.origin, listed) {
+        (Some(Origin::Marketplace { .. }), Some(plugin)) => format!(
+            "From the Marketplace, by {} ({})",
+            plugin.publisher, plugin.publisher_id
+        ),
+        (Some(Origin::Marketplace { publisher }), None) => {
+            format!("From the Marketplace, publisher {}", clean(publisher))
+        }
+        (Some(Origin::Kept { .. }), _) => "A changed copy that you kept".into(),
+        (Some(_), _) => "Added from a file or folder; Deckly cannot tell who made it".into(),
+        (None, _) => "Deckly cannot tell where this copy came from".into(),
+    }
+}

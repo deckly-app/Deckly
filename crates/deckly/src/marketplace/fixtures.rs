@@ -7,15 +7,23 @@ use deckly_catalog::{
     Access, Action, Asset, Badge, Catalog, DecklyRange, Details, FORMAT, Image, Listing, Package,
     Publisher, Release, Session, Source, Target, sha256,
 };
+use deckly_plugin_host::proto::{self, PluginMessage, encode_message};
 use deckly_trust::testing::{Authority, Edition, Files};
 use image::{ExtendedColorType, ImageEncoder, Rgb, RgbImage, codecs::png::PngEncoder};
 use semver::Version;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 pub struct Fixture {
     pub catalog: Catalog,
     /// Details documents and images by their path on the host.
     pub files: Files,
+    /// Plugin packages by the path of their address.
+    pub packages: Files,
 }
 
 impl Fixture {
@@ -186,9 +194,186 @@ const SAMPLES: [Sample; 12] = [
     },
 ];
 
+/// One of each badge has a larger package, so that its download takes a
+/// while.
+const LARGE: [&str; 2] = ["com.example.sky", "com.deckly.sample-clock"];
+const PADDING: u32 = 600_000;
+
+/// A plugin that does nothing but say that it is ready and leave a line in
+/// `started.txt` in the configuration folder. A shell script, so it does not
+/// start on Windows.
+pub fn package(
+    id: &str,
+    name: &str,
+    version: &Version,
+    actions: &[Action],
+    icon: &[u8],
+) -> Vec<u8> {
+    let programs = EVERYWHERE.iter().map(|(target, _)| (*target, "run"));
+    let actions = actions
+        .iter()
+        .map(|a| serde_json::json!({"id": a.id, "name": a.name, "icon": "icon.png"}));
+    let manifest = serde_json::json!({
+        "id": id,
+        "name": name,
+        "version": version.to_string(),
+        "protocol": proto::PROTOCOL,
+        "icon": "icon.png",
+        "programs": programs.collect::<BTreeMap<_, _>>(),
+        "actions": actions.collect::<Vec<_>>(),
+    });
+    let ready = PluginMessage::Ready {
+        protocol: proto::PROTOCOL,
+        sdk: String::new(),
+    };
+    let script = format!(
+        "#!/bin/sh\necho '{id} {version}' >> ../../started.txt\ncat ready\nexec cat >/dev/null\n"
+    );
+    let mut files = vec![
+        (proto::MANIFEST_FILE, manifest.to_string().into_bytes()),
+        ("icon.png", icon.to_vec()),
+        ("ready", encode_message(&ready).unwrap_or_default()),
+        ("run", script.into_bytes()),
+    ];
+    if LARGE.contains(&id) {
+        let noise = |n: u32| (n.wrapping_mul(2_654_435_761) >> 13) as u8;
+        files.push(("padding", (0..PADDING).map(noise).collect()));
+    }
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Stored)
+        .unix_permissions(0o755);
+    for (name, bytes) in files {
+        let _ = zip.start_file(format!("{id}/{name}"), options);
+        let _ = zip.write_all(&bytes);
+    }
+    // An empty file would fail the catalog.
+    zip.finish().map(|out| out.into_inner()).unwrap_or_default()
+}
+
+/// What a [`Server`] answers for a path.
+#[derive(Clone)]
+pub enum Serve {
+    File(Vec<u8>),
+    /// Slowly: this many bytes a second.
+    Slow(Vec<u8>, usize),
+    /// To another path of the server.
+    Redirect(String),
+    Elsewhere(String),
+    Missing,
+    /// Promises more than it sends.
+    Broken(Vec<u8>),
+    /// Without a length and without an end.
+    Endless,
+    /// Takes the question and does not answer.
+    Silent,
+}
+
+/// A small web server on this computer, for packages.
+pub struct Server {
+    at: SocketAddr,
+    files: Arc<Mutex<HashMap<String, Serve>>>,
+    stop: Arc<AtomicBool>,
+}
+
+fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
+    value.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Server {
+    pub fn start() -> std::io::Result<Self> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let server = Self {
+            at: listener.local_addr()?,
+            files: Arc::default(),
+            stop: Arc::default(),
+        };
+        let (files, stop) = (server.files.clone(), server.stop.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                let (files, stop) = (files.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    let _ = stream.and_then(|s| answer(s, &files, &stop));
+                });
+            }
+        });
+        Ok(server)
+    }
+
+    pub fn address(&self) -> String {
+        format!("http://{}", self.at)
+    }
+
+    pub fn put(&self, path: &str, serve: Serve) {
+        lock(&self.files).insert(path.to_owned(), serve);
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(self.at);
+    }
+}
+
+fn answer(
+    mut stream: TcpStream,
+    files: &Mutex<HashMap<String, Serve>>,
+    stop: &AtomicBool,
+) -> std::io::Result<()> {
+    let mut asked = Vec::new();
+    while !asked.ends_with(b"\r\n\r\n") {
+        let mut byte = [0];
+        if asked.len() > 16_384 || stream.read(&mut byte)? == 0 {
+            return Ok(());
+        }
+        asked.extend(byte);
+    }
+    let asked = String::from_utf8_lossy(&asked).into_owned();
+    let path = asked.split(' ').nth(1).unwrap_or_default();
+    let here = stream.local_addr()?;
+    let serve = lock(files).get(path).cloned().unwrap_or(Serve::Missing);
+    let to = |place: String| format!("302 Found\r\nLocation: {place}\r\nContent-Length: 0");
+    let (head, body) = match &serve {
+        Serve::File(b) | Serve::Slow(b, _) => {
+            (format!("200 OK\r\nContent-Length: {}", b.len()), &b[..])
+        }
+        Serve::Redirect(path) => (to(format!("http://{here}{path}")), &[][..]),
+        Serve::Elsewhere(place) => (to(place.clone()), &[][..]),
+        Serve::Missing => ("404 Not Found\r\nContent-Length: 0".into(), &[][..]),
+        Serve::Broken(b) => (format!("200 OK\r\nContent-Length: {}", b.len() + 1), &b[..]),
+        Serve::Endless => ("200 OK".into(), &[][..]),
+        Serve::Silent => {
+            while !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            return Ok(());
+        }
+    };
+    write!(stream, "HTTP/1.1 {head}\r\nConnection: close\r\n\r\n")?;
+    match serve {
+        Serve::Slow(_, rate) => {
+            for part in body.chunks((rate / 20).max(1)) {
+                stream.write_all(part)?;
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Ok(())
+        }
+        // Ends when the other side has had enough.
+        Serve::Endless => loop {
+            stream.write_all(&[0; 65_536])?;
+        },
+        _ => stream.write_all(body),
+    }
+}
+
 /// The samples above and as many numbered ones as `count` needs.
 pub fn catalog(count: usize) -> Fixture {
     let mut files = Files::new();
+    let mut packages = Files::new();
     let mut art = Art::default();
     let mut listings: Vec<Listing> = SAMPLES
         .iter()
@@ -255,11 +440,34 @@ pub fn catalog(count: usize) -> Fixture {
             _ => {}
         }
     }
+    // Last, so that each package holds what the listing says.
+    for listing in &mut listings {
+        let repository = &listing.repository;
+        for release in &mut listing.releases {
+            let icon = files.get(&release.icon.path()).cloned().unwrap_or_default();
+            let (id, version) = (&listing.id, &release.version);
+            let bytes = package(id, &release.name, version, &release.actions, &icon);
+            for listed in &mut release.packages {
+                listed.url = format!("{repository}/releases/download/v{version}/{id}.decklyPlugin");
+                listed.bytes = bytes.len() as u64;
+                listed.sha256 = sha256(&bytes);
+            }
+            let path = repository.trim_start_matches("https://github.com");
+            packages.insert(
+                format!("{path}/releases/download/v{version}/{id}.decklyPlugin"),
+                bytes,
+            );
+        }
+    }
     let catalog = Catalog {
         format: FORMAT,
         listings,
     };
-    Fixture { catalog, files }
+    Fixture {
+        catalog,
+        files,
+        packages,
+    }
 }
 
 fn listing(
@@ -299,9 +507,10 @@ fn listing(
             revision: "db4dd16541df373c1cacab2a39e626d7d34b9358".into(),
         },
         packages: vec![Package {
-            url: format!("{repository}/releases/download/v{version}/{id}.decklyPlugin"),
-            bytes: 900_000 + n as u64,
-            sha256: sha256(id.as_bytes()),
+            // Filled in at the end.
+            url: String::new(),
+            bytes: 0,
+            sha256: String::new(),
             targets: sample
                 .targets
                 .iter()

@@ -54,6 +54,9 @@ mod system {
     pub fn delete(_: Name<'_>) -> Result<(), String> {
         Err(UNSUPPORTED.into())
     }
+    pub fn list(_: &str) -> Result<Vec<String>, String> {
+        Err(UNSUPPORTED.into())
+    }
 }
 
 /// Whether the store is there and can be used; why not otherwise.
@@ -74,4 +77,10 @@ pub fn write(name: Name<'_>, value: &str) -> Result<(), String> {
 /// Removes a secret; one that is not there is no error.
 pub fn delete(name: Name<'_>) -> Result<(), String> {
     system::delete(name)
+}
+
+/// The ids of everything Deckly stored for a plugin. An error when some of
+/// it cannot be removed now, such as in a locked keyring.
+pub fn list(plugin: &str) -> Result<Vec<String>, String> {
+    system::list(plugin)
 }
