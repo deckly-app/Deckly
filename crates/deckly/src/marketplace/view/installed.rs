@@ -308,9 +308,9 @@ impl Window {
                     icon::MAGNIFYING_GLASS,
                     LINK,
                     "What the review means",
-                    "This package was built from the source above, and that release was looked \
-                     at. The review can miss things: it does not promise that the plugin is \
-                     safe or works well, and the Deckly project did not make it.",
+                    "This release and its source above were looked at before it was listed. The \
+                     review can miss things: it does not promise that the plugin is safe or \
+                     works well, and the Deckly project did not make it.",
                 );
             });
             ui.add_space(10.0);

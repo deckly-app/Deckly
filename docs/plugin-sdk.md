@@ -311,12 +311,31 @@ Install records and saved settings by origin (T18):
   recorded: such a package is not installed, and such a folder already in
   place runs unchecked, as before records.
 - `Host::install` records a manual copy, even over a Marketplace copy with
-  the same id. `Host::install_release(package, &Release)` is the Marketplace
-  path (T20 calls it after verifying the catalog): the package file is
-  opened once, its size and SHA-256 must be the release's, and the plugin id
-  and version inside it must be the release's; otherwise nothing changes.
-  The bytes unpacked are the bytes hashed, even if the path changes. A copy
-  is never taken for a Marketplace copy because its id matches.
+  the same id. `Host::install_release(file, &Release, approve)` is the
+  Marketplace path: the open package file must have the release's size and
+  SHA-256, the plugin id and version inside it must be the release's, and it
+  must have a program for this system; otherwise nothing changes. The bytes
+  unpacked are the bytes hashed. A copy is never taken for a Marketplace
+  copy because its id matches: over a copy of any other origin, a
+  development link included, the install is refused. `approve` runs last,
+  when the new copy is unpacked and nothing has changed yet; an error from
+  it ends the install without a trace.
+- The Marketplace window (`crates/deckly/src/marketplace`) installs only from
+  a catalog checked with the host in this run of Deckly, never from the saved
+  one. `source.rs` authorizes the release, `download.rs` fetches exactly the
+  signed address with the system's `curl` (https only; a redirect may stay on
+  its host, or go from github.com to GitHub's two hosts for release files)
+  into a file without a name, counting and hashing on the way, and
+  `manage.rs` checks the authorization again in `approve`. These tasks belong
+  to Deckly, not to the window, so closing it does not stop them.
+- A plugin can be turned off (`Host::set_enabled`). An empty file
+  `<id>.disabled` beside the records keeps that over restarts and
+  replacements; a removal or a new install deletes it. Its keys and its
+  manifest stay, and it is not started.
+- Removing a plugin keeps its keys with their settings. Its global settings
+  and its secrets also stay, unless the user chooses to delete either; then
+  only those of the copy's own origin go. In a locked keyring the secrets
+  cannot be deleted, and then nothing is removed.
 - Before each start of an installed copy, the manifest and the program it
   names are read in full and compared with the record; every other bound
   file is compared by size and modification time and read in full only when
