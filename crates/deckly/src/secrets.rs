@@ -258,10 +258,11 @@ impl Access {
         };
         if allowed != key {
             let owner = Origin::from_key(&allowed)
-                .map_or_else(|| "another copy".to_owned(), |o| o.to_string());
+                .map_or_else(|| "somewhere else".to_owned(), |o| o.to_string());
             return Err(format!(
-                "Its saved secrets belong to {owner}, and this copy is {origin}. Deckly keeps \
-                 them, but gives this copy none until you allow it to use secrets of its own."
+                "The saved secrets of this plugin belong to its copy from {owner}, and this \
+                 copy is from {origin}. Deckly keeps them, but gives this copy none until you \
+                 let it use secrets of its own."
             ));
         }
         let grant = self.plugins.get(owner.plugin);

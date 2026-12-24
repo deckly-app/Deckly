@@ -101,13 +101,15 @@ impl Origin {
     }
 }
 
+/// Where a copy is from, in words: "the Marketplace publisher acme", "an
+/// install by hand", "a development link".
 impl fmt::Display for Origin {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Origin::Marketplace { publisher } => {
                 write!(f, "the Marketplace publisher {publisher}")
             }
-            Origin::Manual => write!(f, "a copy installed by hand"),
+            Origin::Manual => write!(f, "an install by hand"),
             Origin::Development => write!(f, "a development link"),
         }
     }
