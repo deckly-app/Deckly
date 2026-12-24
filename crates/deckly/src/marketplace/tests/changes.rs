@@ -92,8 +92,11 @@ impl Rig {
             events,
             Arc::new(|| {}),
         );
-        let manager = Manager::new(Some(host.clone()), state.clone());
-        let mut screen = Screen::with(Some(market.source_at(clock)), manager);
+        let source = market.source_at(clock);
+        let updates =
+            Updates::with_clock(Some(source.clone()), state.clone(), Arc::new(|| {}), clock);
+        let manager = Manager::new(Some(host.clone()), state.clone(), updates);
+        let mut screen = Screen::with(Some(source), manager);
         screen.size = vec2(1180.0, 1400.0);
         screen.settle();
         Self {
@@ -186,7 +189,8 @@ impl Rig {
         let left = std::fs::read_dir(self.market.dir.path()).unwrap();
         for entry in left {
             let name = entry.unwrap().file_name();
-            assert!(name == "trust" || name == "files", "{name:?} is left");
+            let known = ["trust", "files", "updates.json"];
+            assert!(known.iter().any(|k| name == *k), "{name:?} is left");
         }
     }
 

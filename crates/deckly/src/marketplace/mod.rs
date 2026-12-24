@@ -4,8 +4,10 @@
 //!
 //! `source` loads and verifies on its own threads, `listing` decides what
 //! to show, `view` draws it. `manage` changes what is installed, with
-//! packages from `download`; that goes on when the window closes. This
-//! module holds the window's state.
+//! packages from `download`; that goes on when the window closes. `updates`
+//! looks for newer versions once a day, without a window; `review` says what
+//! one changes that needs the user's own yes. This module holds the window's
+//! state.
 
 #[cfg(all(feature = "test-marketplace", not(debug_assertions)))]
 compile_error!("`test-marketplace` trusts test keys and must not be in a release build");
@@ -15,8 +17,12 @@ mod download;
 mod fixtures;
 mod listing;
 mod manage;
+mod review;
 mod source;
+mod updates;
 mod view;
+
+pub use updates::Updates;
 
 use crate::logo;
 use crate::runtime::Shared;
@@ -25,6 +31,7 @@ use deckly_plugin_host::Host;
 use eframe::egui::{self, Color32, TextureHandle, TextureOptions};
 use listing::{Found, Index, Listed};
 use manage::{Also, Copy, Manager};
+use review::Concern;
 use source::{Done, Files, Job, Problem, Source, Update};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -41,6 +48,12 @@ const MAX_ICONS: usize = 160;
 /// A catalog this old that could not be refreshed may well be out of date.
 const OLD: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
+/// The Marketplace this Deckly uses, if there is one. Asked for once: what
+/// was checked with its host in this run counts for everything that uses it.
+pub fn source() -> Option<Source> {
+    Source::configured()
+}
+
 /// The Marketplace window, open or closed. Closing it stops loading and
 /// frees its images; the saved catalog makes the next opening quick. Installs
 /// and removals that run go on.
@@ -54,14 +67,20 @@ pub struct Marketplace {
 impl Marketplace {
     /// Opens the window, or brings it to the front. `host` and `state` are
     /// Deckly's own, to manage its plugins with.
-    pub fn open(&mut self, ctx: &egui::Context, host: &Option<Host>, state: &Shared) {
+    pub fn open(
+        &mut self,
+        ctx: &egui::Context,
+        host: &Option<Host>,
+        state: &Shared,
+        updates: &Updates,
+    ) {
         if self.window.is_some() {
             ctx.send_viewport_cmd_to(viewport_id(), egui::ViewportCommand::Focus);
         } else {
             let manager = self
                 .manager
-                .get_or_insert_with(|| Manager::new(host.clone(), state.clone()));
-            self.window = Some(Window::new(ctx, Source::configured(), manager.clone()));
+                .get_or_insert_with(|| Manager::new(host.clone(), state.clone(), updates.clone()));
+            self.window = Some(Window::new(ctx, updates.source(), manager.clone()));
         }
     }
 
@@ -144,6 +163,11 @@ struct Window {
     /// A plugin the user is asked about before it is removed, with how many
     /// keys use it.
     removal: Option<(Copy, Also, usize)>,
+    /// An update that changes what the user has to look at first, and what.
+    reviewed: Option<(Arc<Listed>, Copy, Vec<Concern>)>,
+    /// A plugin to go back to an earlier version of, and whether its own
+    /// settings go back with it.
+    going_back: Option<(Copy, bool)>,
     /// Icons of installed plugins, by picture.
     copy_icons: HashMap<u64, TextureHandle>,
 
@@ -184,6 +208,8 @@ impl Window {
             view: View::Discover,
             consent: None,
             removal: None,
+            reviewed: None,
+            going_back: None,
             copy_icons: HashMap::new(),
             source,
             index: None,
@@ -279,6 +305,14 @@ impl Window {
     }
 
     fn update(&mut self, update: Update) {
+        let asked = matches!(&update, Update::Checked(Ok(_)));
+        self.take(update);
+        if let Some(index) = self.index.as_ref().filter(|_| asked) {
+            self.manager.updates().checked(index);
+        }
+    }
+
+    fn take(&mut self, update: Update) {
         let loaded = match update {
             // Trying again must not take away what is already shown.
             Update::Saved(saved) => saved.filter(|_| self.index.is_none()),
@@ -304,6 +338,10 @@ impl Window {
             .and_then(|s| loaded.index.get(&s.id).cloned());
         // Nobody agrees to a release that the page no longer shows.
         self.consent = self.consent.take().filter(|asked| {
+            let now = loaded.index.get(&asked.id);
+            now.is_some_and(|now| now.same_offer(asked))
+        });
+        self.reviewed = self.reviewed.take().filter(|(asked, ..)| {
             let now = loaded.index.get(&asked.id);
             now.is_some_and(|now| now.same_offer(asked))
         });
@@ -393,6 +431,44 @@ impl Window {
     fn copy_of(&self, plugin: &Listed) -> Option<&Copy> {
         let same = |c: &&Copy| c.id.eq_ignore_ascii_case(&plugin.id);
         self.copies.iter().find(same)
+    }
+
+    /// The newer version of an installed plugin that works here.
+    fn update_of(&self, copy: &Copy) -> Option<&Arc<Listed>> {
+        let listed = self.index.as_ref()?.get(&copy.id)?;
+        copy.is_older_than(listed).then_some(listed)
+    }
+
+    /// How many plugins have an update that the user did not go back from.
+    fn updates_to_tell(&self) -> usize {
+        let updates = self.manager.updates();
+        let told = |new: &&Arc<Listed>| !updates.was_left(&new.id, &new.version);
+        let new = self.copies.iter().filter_map(|c| self.update_of(c));
+        new.filter(told).count()
+    }
+
+    /// The user pressed Update for the version whose details the page
+    /// shows. What needs a review is asked first.
+    fn ask_to_update(&mut self, ctx: &egui::Context, plugin: &Arc<Listed>) {
+        let Some(copy) = self.copy_of(plugin).cloned() else {
+            return;
+        };
+        let Some((_, Slot::Ready(details))) = &self.details else {
+            return;
+        };
+        let concerns = self.manager.review(&copy, plugin, details);
+        if concerns.is_empty() {
+            self.update_plugin(ctx, plugin, concerns);
+        } else {
+            self.reviewed = Some((plugin.clone(), copy, concerns));
+        }
+    }
+
+    fn update_plugin(&self, ctx: &egui::Context, plugin: &Arc<Listed>, agreed: Vec<Concern>) {
+        let ready = plugin.available() && self.blocked().is_none();
+        if let Some(source) = self.source.as_ref().filter(|_| ready) {
+            self.manager.update(ctx, source, plugin, agreed);
+        }
     }
 
     /// Why nothing can be installed right now.

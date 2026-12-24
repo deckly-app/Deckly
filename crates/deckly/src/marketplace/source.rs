@@ -152,6 +152,33 @@ impl Source {
         })
     }
 
+    /// The folder with everything Deckly keeps for this Marketplace.
+    pub fn folder(&self) -> &Path {
+        self.files.parent().unwrap_or(&self.files)
+    }
+
+    /// The catalog saved on this computer, without asking the host.
+    pub fn saved(&self, host: &Host) -> Option<Index> {
+        let saved = self.store.cached().ok().flatten()?;
+        Some(Index::new(saved.catalog(), host))
+    }
+
+    /// Asks the host for the current catalog, and waits for it.
+    pub fn check(&self, host: &Host) -> Result<Index, Problem> {
+        let fresh = self.refresh()?;
+        Ok(Index::new(fresh.catalog(), host))
+    }
+
+    /// The details of a release, which the catalog names by their content.
+    /// Reads files and may wait for the host.
+    pub fn details(&self, plugin: &Listed) -> Result<Details, Problem> {
+        let mut loader = Loader {
+            cache: Cache::open(&self.files, MAX_CACHE_BYTES),
+            open: self.open.clone(),
+        };
+        loader.load(|client| client.details(&plugin.files()))
+    }
+
     fn refresh(&self) -> Result<Snapshot, Problem> {
         // The store refuses a second refresh meanwhile, and an install may
         // ask for one while the window loads.
@@ -211,7 +238,7 @@ impl Source {
     /// An empty file without a name, for a package. It is gone once it is
     /// closed, also when Deckly is killed.
     pub fn scratch(&self) -> std::io::Result<std::fs::File> {
-        let dir = self.files.parent().unwrap_or(&self.files);
+        let dir = self.folder();
         std::fs::create_dir_all(dir)?;
         tempfile::tempfile_in(dir)
     }

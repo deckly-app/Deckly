@@ -2,6 +2,8 @@
 
 #[cfg(unix)]
 mod changes;
+#[cfg(unix)]
+mod updating;
 
 use super::source::tests::TestHost;
 use super::*;
@@ -17,10 +19,9 @@ struct Screen {
 impl Screen {
     fn new(source: Option<Source>) -> Self {
         let state = crate::runtime::State::new(vec![], deckly_core::Settings::default());
-        Self::with(
-            source,
-            Manager::new(None, Arc::new(std::sync::Mutex::new(state))),
-        )
+        let state: Shared = Arc::new(std::sync::Mutex::new(state));
+        let updates = Updates::new(source.clone(), state.clone(), Arc::new(|| {}));
+        Self::with(source, Manager::new(None, state, updates))
     }
 
     fn with(source: Option<Source>, manager: Manager) -> Self {

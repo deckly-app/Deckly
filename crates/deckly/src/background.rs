@@ -111,6 +111,8 @@ pub struct Background {
     reopens_window: bool,
     /// Update checks and downloads; outlives each window.
     pub updater: Updater,
+    /// Finds updates of plugins; outlives each window too.
+    pub plugin_updates: crate::marketplace::Updates,
     /// The window is closing to come back later, not to quit.
     closing_to_tray: Cell<bool>,
 }
@@ -192,6 +194,7 @@ impl Background {
                 },
             );
         }
+        let repaint_updates = repaint.clone();
         let runtime = runtime::start(state.clone(), repaint, host.clone());
         let updater = Updater::new(store::config_dir(), {
             let wake = wake.clone();
@@ -201,6 +204,12 @@ impl Background {
             let state = state.clone();
             updater.start_daily(move || runtime::lock(&state).settings.check_updates);
         }
+        let plugin_updates = crate::marketplace::Updates::new(
+            crate::marketplace::source(),
+            state.clone(),
+            repaint_updates,
+        );
+        plugin_updates.start_daily();
         if let (Some(host), Some(events)) = (&host, host_events) {
             plugins::start(
                 state.clone(),
@@ -222,6 +231,7 @@ impl Background {
             reopens_window: REOPENS_WINDOW,
             closing_to_tray: Cell::new(false),
             updater,
+            plugin_updates,
         })
     }
 
@@ -388,11 +398,13 @@ impl Background {
     #[cfg(test)]
     pub fn idle(reopens_window: bool) -> Rc<Self> {
         let (commands_tx, commands) = channel();
+        let state: Shared = Arc::new(Mutex::new(runtime::State::new(
+            Vec::new(),
+            Default::default(),
+        )));
         Rc::new(Self {
-            state: Arc::new(Mutex::new(runtime::State::new(
-                Vec::new(),
-                Default::default(),
-            ))),
+            plugin_updates: crate::marketplace::Updates::new(None, state.clone(), Arc::new(|| {})),
+            state,
             runtime: channel().0,
             host: None,
             hidden: Arc::default(),

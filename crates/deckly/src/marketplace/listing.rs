@@ -434,6 +434,11 @@ impl Index {
         self.rows.is_empty()
     }
 
+    /// Every plugin, by name.
+    pub fn all(&self) -> &[Arc<Listed>] {
+        &self.rows
+    }
+
     pub fn get(&self, id: &str) -> Option<&Arc<Listed>> {
         self.rows.iter().find(|r| r.id == id)
     }

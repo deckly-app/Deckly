@@ -1,14 +1,17 @@
-//! Installs, turns off and on, and removes plugins, each on a thread of its
-//! own. What runs belongs to Deckly and not to the window: closing the
+//! Installs, updates, puts back, turns off and on, and removes plugins, each
+//! on a thread of its own. What runs belongs to Deckly and not to the window: closing the
 //! window changes nothing, and the next one shows how far it got.
 
 use super::download::{self, Stop};
 use super::listing::{Listed, clean};
-use super::source::Source;
+use super::review::{self, Concern};
+use super::source::{Problem, Source};
+use super::updates::{self, Updates};
 use crate::runtime::{self, Shared};
-use crate::{plugins, secrets};
+use crate::{kept_settings, plugins, secrets};
+use deckly_catalog::Details;
 use deckly_core::KeyConfig;
-use deckly_plugin_host::{Host, Origin, Release, Status};
+use deckly_plugin_host::{Declared, Host, Origin, Provenance, Release, Status};
 use eframe::egui::Context;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -34,6 +37,11 @@ pub struct Copy {
     pub linked: Option<PathBuf>,
     /// It runs without what another copy saved.
     pub withheld: bool,
+    /// What Deckly recorded when it was installed: its name in the record
+    /// and what the release declared.
+    pub recorded: Option<Provenance>,
+    /// The version before it that the user can go back to.
+    pub kept: Option<Provenance>,
     pub icon: Option<plugins::Image>,
 }
 
@@ -43,6 +51,18 @@ impl Copy {
         let publisher = self.origin.as_ref().and_then(Origin::publisher);
         self.linked.is_none()
             && publisher.is_some_and(|p| p.eq_ignore_ascii_case(&plugin.publisher_id))
+    }
+
+    /// Whether `plugin` is an update for it: from the same publisher, newer,
+    /// and working here.
+    pub fn is_older_than(&self, plugin: &Listed) -> bool {
+        self.linked.is_none()
+            && self.id == plugin.id
+            && updates::is_update(plugin, self.origin.as_ref(), &self.version)
+    }
+
+    fn declared(&self) -> Option<&Declared> {
+        self.recorded.as_ref()?.declared.as_deref()
     }
 
     /// Why `plugin` cannot be installed while this copy is here. Deckly
@@ -96,6 +116,8 @@ pub struct Task {
     pub name: String,
     /// The release being installed; `None` for another change.
     pub plugin: Option<Arc<Listed>>,
+    /// For an update: what the user agreed to.
+    pub agreed: Option<Vec<Concern>>,
     pub step: Step,
     pub cancelled: bool,
 }
@@ -128,6 +150,7 @@ struct Inner {
     /// `None` when the plugin host could not start.
     host: Option<Host>,
     state: Shared,
+    updates: Updates,
     /// By plugin ID: at most one change at a time for each plugin.
     tasks: Mutex<BTreeMap<String, Task>>,
 }
@@ -152,12 +175,17 @@ impl Drop for Running {
 }
 
 impl Manager {
-    pub fn new(host: Option<Host>, state: Shared) -> Self {
+    pub fn new(host: Option<Host>, state: Shared, updates: Updates) -> Self {
         Self(Arc::new(Inner {
             host,
             state,
+            updates,
             tasks: Mutex::default(),
         }))
+    }
+
+    pub fn updates(&self) -> &Updates {
+        &self.0.updates
     }
 
     fn tasks(&self) -> MutexGuard<'_, BTreeMap<String, Task>> {
@@ -215,6 +243,10 @@ impl Manager {
                     enabled: p.enabled,
                     linked: p.source,
                     origin,
+                    recorded: p.recorded,
+                    kept: p
+                        .kept
+                        .filter(|k| self.0.updates.may_go_back(&p.id, k).is_ok()),
                     id: p.id,
                 }
             })
@@ -244,6 +276,29 @@ impl Manager {
             .flat_map(|page| page.keys.values())
             .filter(|key| count(key, &uses) > 0)
             .count()
+    }
+
+    /// What the user has to look at before `plugin` takes the place of
+    /// `copy`.
+    pub fn review(&self, copy: &Copy, plugin: &Listed, details: &Details) -> Vec<Concern> {
+        self.compare(
+            &copy.id,
+            copy.declared(),
+            &review::declared(plugin, details),
+        )
+    }
+
+    fn compare(&self, id: &str, installed: Option<&Declared>, new: &Declared) -> Vec<Concern> {
+        let removed = review::removed(&runtime::lock(&self.0.state), id, installed, new);
+        review::review(installed, new, removed)
+    }
+
+    /// The record name and the version of the installed copy. Quick, also on
+    /// the host's own thread.
+    fn installed(&self, id: &str) -> Option<(String, String)> {
+        let plugins = self.0.host.as_ref()?.plugins();
+        let plugin = plugins.into_iter().find(|p| p.id == id)?;
+        plugin.recorded.map(|r| (r.copy, r.version))
     }
 
     /// Runs `work` for a plugin unless something runs for it already.
@@ -301,6 +356,7 @@ impl Manager {
         let task = Task {
             name: plugin.name.clone(),
             plugin: Some(plugin.clone()),
+            agreed: None,
             step: Step::Checking,
             cancelled: false,
         };
@@ -308,6 +364,40 @@ impl Manager {
         self.start(ctx, &plugin.id.clone(), task, move |running| {
             running.install(&source, &plugin)
         });
+    }
+
+    /// Puts the release that `plugin` shows in the place of the installed
+    /// one. The user asked for it and has agreed to `agreed`; anything else
+    /// that needs a review stops it.
+    pub fn update(
+        &self,
+        ctx: &Context,
+        source: &Source,
+        plugin: &Arc<Listed>,
+        agreed: Vec<Concern>,
+    ) {
+        let task = Task {
+            name: plugin.name.clone(),
+            plugin: Some(plugin.clone()),
+            agreed: Some(agreed.clone()),
+            step: Step::Checking,
+            cancelled: false,
+        };
+        let (source, plugin) = (source.clone(), plugin.clone());
+        self.start(ctx, &plugin.id.clone(), task, move |running| {
+            running.update(&source, &plugin, agreed)
+        });
+    }
+
+    /// Goes back to the version before the installed one.
+    pub fn roll_back(&self, ctx: &Context, copy: &Copy) {
+        let copy = copy.clone();
+        self.start(
+            ctx,
+            &copy.id.clone(),
+            change(&copy, "Going back"),
+            move |running| running.roll_back(&copy),
+        );
     }
 
     /// Stops an install, unless the plugin is being put in place already.
@@ -346,8 +436,32 @@ fn change(copy: &Copy, doing: &'static str) -> Task {
     Task {
         name: copy.name.clone(),
         plugin: None,
+        agreed: None,
         step: Step::Changing(doing),
         cancelled: false,
+    }
+}
+
+/// Why a release was not put in place.
+enum Trouble {
+    Stop(Stop),
+    /// A reason to go into a sentence.
+    Because(String),
+}
+
+impl<T: Into<Stop>> From<T> for Trouble {
+    fn from(why: T) -> Self {
+        Self::Stop(why.into())
+    }
+}
+
+impl Trouble {
+    /// `what` did not happen.
+    fn about(self, what: &str) -> Stop {
+        match self {
+            Self::Stop(stop) => stop,
+            Self::Because(why) => format!("{what}: {why}.").into(),
+        }
     }
 }
 
@@ -392,7 +506,6 @@ impl Running {
     }
 
     fn install(&self, source: &Source, plugin: &Listed) -> Result<String, Stop> {
-        let host = self.host()?;
         let copies = self.manager.copies();
         let same_id = |c: &&Copy| c.id.eq_ignore_ascii_case(&plugin.id);
         if let Some(copy) = copies.iter().find(same_id) {
@@ -402,7 +515,124 @@ impl Running {
                 copy.in_the_way().into()
             });
         }
+        self.place(source, plugin, |_| Ok(()), || Ok(()))
+            .map_err(|e| e.about("It was not installed"))?;
+        self.manager.0.updates.forget_left(&plugin.id);
+        Ok(format!("{} was installed", plugin.name))
+    }
+
+    fn update(
+        &self,
+        source: &Source,
+        plugin: &Listed,
+        agreed: Vec<Concern>,
+    ) -> Result<String, Stop> {
+        let copies = self.manager.copies();
+        let same_id = |c: &&Copy| c.id.eq_ignore_ascii_case(&plugin.id);
+        let copy = copies.into_iter().find(|c| same_id(&c));
+        let copy = copy.ok_or("It was not updated: it is not installed any more.")?;
+        if !copy.is_from(plugin) {
+            return Err(copy.in_the_way().into());
+        }
+        if !copy.is_older_than(plugin) {
+            return Err(
+                format!("It was not updated: version {} is installed.", copy.version).into(),
+            );
+        }
+        let installed = copy.recorded.as_ref().map(|r| r.copy.clone());
+        let origin = copy.origin.clone();
+        let (Some(installed), Some(origin)) = (installed, origin) else {
+            return Err("It was not updated: the installed copy has no install record.".into());
+        };
+        // Asked once the release is known, and again right before anything
+        // changes: an action can be put on a key during the download.
+        let review = {
+            let (manager, copy) = (self.manager.clone(), copy.clone());
+            move |new: &Declared| -> Result<(), String> {
+                let now = manager.compare(&copy.id, copy.declared(), new);
+                match review::not_agreed(&now, &agreed).is_empty() {
+                    true => Ok(()),
+                    false => Err("it changes something that you have to look at first; \
+                                  open its page and review the update"
+                        .into()),
+                }
+            }
+        };
+        let keep_settings = || {
+            let form = plugins::global_form(&self.manager.0.state, &copy.id);
+            kept_settings::save(&copy.id, &installed, &origin, form.as_deref(), false)
+                .map_err(|e| format!("its settings cannot be kept: {e}"))
+        };
+        let placed = self.place(source, plugin, review, keep_settings);
+        if let Err(e) = placed {
+            kept_settings::drop_copy(&copy.id, &installed);
+            return Err(e.about("It was not updated"));
+        }
+        self.settle();
+        self.manager.0.updates.forget_left(&copy.id);
+        Ok(format!(
+            "{} was updated to version {}",
+            plugin.name, plugin.version
+        ))
+    }
+
+    /// Without a start nothing else brings the settings in line.
+    fn settle(&self) {
+        let host = self.manager.0.host.as_ref();
+        if let Some(host) = host.filter(|h| {
+            let plugins = h.plugins();
+            plugins.iter().any(|p| p.id == self.id && !p.enabled)
+        }) {
+            plugins::settle_settings(host, &self.manager.0.state, &self.id);
+        }
+    }
+
+    fn roll_back(&self, copy: &Copy) -> Result<String, Stop> {
+        let host = self.host()?;
+        let kept = copy.kept.clone();
+        let kept = kept.ok_or("Deckly has no earlier version of it.")?;
+        let approve = {
+            let (manager, id, kept) = (self.manager.clone(), self.id.clone(), kept.clone());
+            let installed = copy.recorded.as_ref().map(|r| r.copy.clone());
+            move || {
+                let now = manager.installed(&id);
+                if now.as_ref().map(|n| &n.0) != installed.as_ref() {
+                    return Err("another version has been installed since".into());
+                }
+                manager.0.updates.may_go_back(&id, &kept)
+            }
+        };
+        host.roll_back(&copy.id, Box::new(approve))
+            .map_err(|why| format!("Deckly did not go back to version {}: {why}.", kept.version))?;
+        self.settle();
+        self.manager.0.updates.leave(&copy.id, &copy.version);
+        Ok(format!(
+            "{} is at version {} again",
+            copy.name, kept.version
+        ))
+    }
+
+    /// Downloads the release that `plugin` shows and puts it in place.
+    /// `review` is asked before the download and right before the change,
+    /// `prepare` before the host does anything.
+    fn place(
+        &self,
+        source: &Source,
+        plugin: &Listed,
+        review: impl Fn(&Declared) -> Result<(), String> + Send + 'static,
+        prepare: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), Trouble> {
+        let host = self.host()?;
+        let before = self.manager.installed(&plugin.id);
         let mut allowed = source.authorize(plugin)?;
+        let details = source.details(plugin).map_err(|problem| match problem {
+            Problem::Offline(_) => "The Marketplace can't be reached.".to_owned(),
+            Problem::Refused(why) => {
+                format!("What it declares could not be loaded and verified: {why:.200}.")
+            }
+        })?;
+        let declared = review::declared(plugin, &details);
+        review(&declared).map_err(Trouble::Because)?;
         let size = allowed.package().bytes;
         self.go_on(Step::Downloading(0))?;
         let mut file = source
@@ -437,21 +667,27 @@ impl Running {
             version: allowed.release().version.to_string(),
             sha256: allowed.package().sha256.clone(),
             size: allowed.package().bytes,
+            declared: Some(declared.clone()),
         };
+        prepare().map_err(Trouble::Because)?;
         let (manager, ctx, id) = (self.manager.clone(), self.ctx.clone(), self.id.clone());
         let approve = move || {
             allowed
                 .check()
                 .map_err(|why| format!("the catalog does not allow it any more: {why}"))?;
+            if manager.installed(&id) != before {
+                return Err("another version has been installed since".into());
+            }
+            review(&declared)?;
             // From here on it cannot be cancelled.
             manager
                 .go_on(&ctx, &id, Step::Activating)
                 .map_err(|_| "it was cancelled".to_owned())
         };
         match host.install_release(file, &release, Box::new(approve)) {
-            Ok(_) => Ok(format!("{} was installed", plugin.name)),
-            Err(_) if self.cancelled() => Err(Stop::Cancelled),
-            Err(why) => Err(format!("It was not installed: {why}.").into()),
+            Ok(_) => Ok(()),
+            Err(_) if self.cancelled() => Err(Stop::Cancelled.into()),
+            Err(why) => Err(Trouble::Because(why)),
         }
     }
 
@@ -483,6 +719,9 @@ impl Running {
         }
         host.remove(&copy.id)
             .map_err(|e| format!("It was not removed: {e}."))?;
+        // They belong to a version that is gone too.
+        kept_settings::forget(&copy.id);
+        self.manager.0.updates.forget_left(&copy.id);
         let Some(origin) = origin.filter(|_| saved) else {
             return Ok(format!("{} was removed", copy.name));
         };

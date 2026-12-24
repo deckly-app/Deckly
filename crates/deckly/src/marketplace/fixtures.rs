@@ -35,6 +35,122 @@ impl Fixture {
         files.extend(self.files.clone());
         files
     }
+
+    /// Lists a newer release of a plugin. It is like the newest one there
+    /// is, but for what `edit` changes. Returns the path of its package.
+    pub fn add_release(
+        &mut self,
+        id: &str,
+        version: Version,
+        edit: impl FnOnce(&mut Next),
+    ) -> String {
+        let mut listings = self.catalog.listings.iter_mut();
+        let Some(listing) = listings.find(|l| l.id == id) else {
+            return String::new();
+        };
+        let Some(newest) = listing.releases.iter().max_by_key(|r| &r.version) else {
+            return String::new();
+        };
+        let details = self.files.get(&newest.details.details_path());
+        let Some(details) = details.and_then(|d| serde_json::from_slice(d).ok()) else {
+            return String::new();
+        };
+        let mut next = Next {
+            release: newest.clone(),
+            details,
+            publisher: listing.publisher.clone(),
+            repository: listing.repository.clone(),
+            run: RUN.into(),
+            settings: serde_json::json!({}),
+        };
+        next.release.version = version.clone();
+        next.details.version = version.clone();
+        next.details.changelog = format!("What is new in the made-up version {version}.");
+        edit(&mut next);
+        let release = &mut next.release;
+        release.source.repository.clone_from(&next.repository);
+        release.details = store(&next.details, &mut self.files);
+        let icon = self.files.get(&release.icon.path());
+        let icon = icon.cloned().unwrap_or_default();
+        let settings = PluginMessage::SetGlobalSettings {
+            settings: next.settings,
+        };
+        let extra = ("settings", encode_message(&settings).unwrap_or_default());
+        let bytes = package(id, release, &icon, &next.run, vec![extra]);
+        let path = list_package(&next.repository, id, release, &bytes);
+        self.packages.insert(path.clone(), bytes);
+        listing.publisher = next.publisher;
+        listing.repository = next.repository;
+        listing.releases.push(next.release);
+        path
+    }
+
+    /// Newer releases of several plugins, one for each way an update can go.
+    /// Needs the first twelve.
+    #[cfg_attr(test, allow(dead_code))]
+    pub fn add_updates(&mut self) {
+        let next = Version::new(0, 0, 2);
+        self.add_release("com.example.timer", next.clone(), |new| {
+            new.details.changelog = "The timer beeps when it ends.\nIt no longer drifts when the \
+                                     computer sleeps."
+                .into();
+        });
+        self.add_release("com.example.translate", next.clone(), |new| {
+            new.publisher.name = "Sample Arcade International".into();
+            new.repository = "https://github.com/deckly-fixtures/translator".into();
+            new.details.changelog = "Translates whole documents.".into();
+            new.details.access.push(Access {
+                what: "Files: documents that you choose".into(),
+                why: "Reads the document to translate.".into(),
+            });
+            if let Some(first) = new.details.access.first_mut() {
+                first.why = "Reads the text to translate whenever it changes.".into();
+            }
+            new.details
+                .paid_services
+                .push("Example Documents, from 9 euros a month".into());
+            new.release.actions = vec![Action {
+                id: "com.example.translate.document".into(),
+                name: "Translate Document".into(),
+            }];
+        });
+        self.add_release("com.example.captions", next.clone(), |new| {
+            new.details.changelog = "This one stops right after it starts.".into();
+            new.run = "exit 3".into();
+        });
+        self.add_release("com.deckly.sample-clock", next, |new| {
+            new.details.changelog = "Knows more made-up time zones.".into();
+        });
+    }
+}
+
+/// A release for [`Fixture::add_release`].
+pub struct Next {
+    pub release: Release,
+    pub details: Details,
+    pub publisher: Publisher,
+    pub repository: String,
+    /// What its shell script does. `ready` and `settings` are messages that
+    /// it can send.
+    pub run: String,
+    /// The plugin-wide settings in the message `settings`.
+    pub settings: serde_json::Value,
+}
+
+/// Says that it is ready and stays, and with it the pipe that says so.
+const RUN: &str = "cat ready\ncat >/dev/null";
+
+/// Puts a package's address into its release. Returns the path of that.
+fn list_package(repository: &str, id: &str, release: &mut Release, bytes: &[u8]) -> String {
+    let version = &release.version;
+    let url = format!("{repository}/releases/download/v{version}/{id}.decklyPlugin");
+    let path = url.trim_start_matches("https://github.com").to_owned();
+    for listed in &mut release.packages {
+        listed.url.clone_from(&url);
+        listed.bytes = bytes.len() as u64;
+        listed.sha256 = sha256(bytes);
+    }
+    path
 }
 
 const LINUX: &str = "x86_64-unknown-linux-gnu";
@@ -199,23 +315,24 @@ const SAMPLES: [Sample; 12] = [
 const LARGE: [&str; 2] = ["com.example.sky", "com.deckly.sample-clock"];
 const PADDING: u32 = 600_000;
 
-/// A plugin that does nothing but say that it is ready and leave a line in
-/// `started.txt` in the configuration folder. A shell script, so it does not
-/// start on Windows.
-pub fn package(
+/// A plugin that leaves a line in `started.txt` in the configuration folder
+/// and then does what `run` says. A shell script, so it does not start on
+/// Windows.
+fn package(
     id: &str,
-    name: &str,
-    version: &Version,
-    actions: &[Action],
+    release: &Release,
     icon: &[u8],
+    run: &str,
+    extra: Vec<(&str, Vec<u8>)>,
 ) -> Vec<u8> {
+    let version = &release.version;
+    let actions = release.actions.iter();
     let programs = EVERYWHERE.iter().map(|(target, _)| (*target, "run"));
-    let actions = actions
-        .iter()
-        .map(|a| serde_json::json!({"id": a.id, "name": a.name, "icon": "icon.png"}));
+    let actions =
+        actions.map(|a| serde_json::json!({"id": a.id, "name": a.name, "icon": "icon.png"}));
     let manifest = serde_json::json!({
         "id": id,
-        "name": name,
+        "name": release.name,
         "version": version.to_string(),
         "protocol": proto::PROTOCOL,
         "icon": "icon.png",
@@ -226,16 +343,14 @@ pub fn package(
         protocol: proto::PROTOCOL,
         sdk: String::new(),
     };
-    // The shell stays, and with it the pipe that says the plugin runs.
-    let script = format!(
-        "#!/bin/sh\necho '{id} {version}' >> ../../started.txt\ncat ready\ncat >/dev/null\n"
-    );
+    let script = format!("#!/bin/sh\necho '{id} {version}' >> ../../started.txt\n{run}\n");
     let mut files = vec![
         (proto::MANIFEST_FILE, manifest.to_string().into_bytes()),
         ("icon.png", icon.to_vec()),
         ("ready", encode_message(&ready).unwrap_or_default()),
         ("run", script.into_bytes()),
     ];
+    files.extend(extra);
     if LARGE.contains(&id) {
         let noise = |n: u32| (n.wrapping_mul(2_654_435_761) >> 13) as u8;
         files.push(("padding", (0..PADDING).map(noise).collect()));
@@ -445,21 +560,11 @@ pub fn catalog(count: usize) -> Fixture {
     }
     // Last, so that each package holds what the listing says.
     for listing in &mut listings {
-        let repository = &listing.repository;
         for release in &mut listing.releases {
             let icon = files.get(&release.icon.path()).cloned().unwrap_or_default();
-            let (id, version) = (&listing.id, &release.version);
-            let bytes = package(id, &release.name, version, &release.actions, &icon);
-            for listed in &mut release.packages {
-                listed.url = format!("{repository}/releases/download/v{version}/{id}.decklyPlugin");
-                listed.bytes = bytes.len() as u64;
-                listed.sha256 = sha256(&bytes);
-            }
-            let path = repository.trim_start_matches("https://github.com");
-            packages.insert(
-                format!("{path}/releases/download/v{version}/{id}.decklyPlugin"),
-                bytes,
-            );
+            let bytes = package(&listing.id, release, &icon, RUN, Vec::new());
+            let path = list_package(&listing.repository, &listing.id, release, &bytes);
+            packages.insert(path, bytes);
         }
     }
     let catalog = Catalog {

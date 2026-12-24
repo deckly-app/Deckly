@@ -17,6 +17,7 @@ mod fonts;
 mod forms;
 mod history;
 mod image_editor;
+mod kept_settings;
 mod launch;
 mod lock_gate;
 mod logo;
