@@ -134,7 +134,11 @@ pub fn command(args: &ReleaseArgs) -> Result<(), String> {
         println!("\nNothing was changed (--dry-run).");
         return Ok(());
     }
-    let ask = |question: &str| prompt::confirm(question, false).map_err(|e| e.to_string());
+    let ask = |what: &str, question: &str| {
+        // A question is cut to half the terminal; what it means is not.
+        println!("\n{what}");
+        prompt::confirm(question, false).map_err(|e| e.to_string())
+    };
     let create = plan.target.remote.is_none().then_some(&plan.target.slug);
     if !approvals(
         create,
@@ -958,7 +962,8 @@ fn count(n: usize, what: &str) -> String {
     format!("{n} {what}{}", if n == 1 { "" } else { "s" })
 }
 
-type Ask<'a> = &'a dyn Fn(&str) -> Result<bool, String>;
+/// Asks a short question after saying what a yes does.
+type Ask<'a> = &'a dyn Fn(&str, &str) -> Result<bool, String>;
 
 /// Both approvals, each from its own flag or its own question; `false` when
 /// one is refused. `create` is the repository to create, if any. Nothing
@@ -996,20 +1001,25 @@ fn approvals(
             missing.join("\n  ")
         ));
     };
-    println!();
     if let Some(slug) = create
-        && !ask(&format!(
-            "1 of 2: create the public repository {slug} with the files and history above?"
-        ))?
+        && !ask(
+            &format!(
+                "Approval 1 of 2: create the public repository {slug} and publish the files and \
+                 history above.\nNothing happens until you also approve the release."
+            ),
+            &format!("Create {slug}?"),
+        )?
     {
         return Ok(false);
     }
-    let number = if create.is_some() {
-        "2 of 2: release"
-    } else {
-        "Release"
-    };
-    Ok(!release || ask(&format!("{number} version {new} (commit, tag and push)?"))?)
+    let number = if create.is_some() { " 2 of 2" } else { "" };
+    Ok(!release
+        || ask(
+            &format!(
+                "Approval{number}: commit, tag and push version {new}, and start its release."
+            ),
+            &format!("Release {new}?"),
+        )?)
 }
 
 // ---------------------------------------------------------------------
@@ -1254,7 +1264,7 @@ mod tests {
         let asked = RefCell::new(Vec::new());
         let run = |answers: &[bool], create: Option<&Slug>, args: &ReleaseArgs| {
             asked.borrow_mut().clear();
-            let ask = |q: &str| {
+            let ask = |_: &str, q: &str| {
                 let mut asked = asked.borrow_mut();
                 asked.push(q.to_owned());
                 Ok(answers[asked.len() - 1])
