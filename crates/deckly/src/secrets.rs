@@ -138,6 +138,7 @@ fn scope(origin: &Origin) -> String {
     match origin {
         Origin::Marketplace { publisher } => format!("marketplace.{publisher}"),
         Origin::Manual => "manual".into(),
+        Origin::Kept { id } => format!("kept.{id}"),
         Origin::Development => "development".into(),
     }
 }

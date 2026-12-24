@@ -352,11 +352,18 @@ fn a_copy_put_in_place_by_hand_is_not_taken_for_the_marketplace_one() {
     assert_eq!(origin(&deckly, ID), None);
     assert_eq!(f.starts(), starts);
 
-    // The user keeps it: it runs, as a copy installed by hand.
+    // The user keeps it: it runs, as an origin of its own, since nobody
+    // knows whose it is. (Regression: it was one installed by hand, and got
+    // what such a copy had saved.)
     deckly.host.keep_copy(ID).unwrap();
     deckly.runs(ID);
     assert!(!deckly.host.copy_changed(ID));
-    assert_eq!(origin(&deckly, ID), Some(Origin::Manual));
+    let kept = origin(&deckly, ID);
+    assert!(matches!(kept, Some(Origin::Kept { .. })), "{kept:?}");
+    drop(deckly);
+    let deckly = f.start();
+    deckly.runs(ID);
+    assert_eq!(origin(&deckly, ID), kept);
 }
 
 #[test]
@@ -458,4 +465,285 @@ fn what_a_plugin_sends_and_gets_names_the_origin_of_its_copy() {
         || "no settings went out".into(),
     );
     assert_eq!(seen.lock().unwrap()[0], (ID.to_owned(), Origin::Manual));
+}
+
+/// Regression: a copy recorded from a folder it had already run in was bound
+/// to its logs too, and refused once they grew.
+#[test]
+fn a_copy_recorded_after_it_ran_goes_on_when_its_log_grows() {
+    let _one = one_at_a_time();
+    let f = Fixture::new("logs");
+    f.install_first();
+    let log = f.installed(ID).join("logs/p.0.log");
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    std::fs::write(&log, "one").unwrap();
+    // Installed before Deckly kept records.
+    std::fs::remove_dir_all(f.0.join("installs")).unwrap();
+    f.start().runs(ID);
+    std::fs::write(&log, "one, two").unwrap();
+    f.start().runs(ID);
+
+    // A changed copy the user kept, and a folder with logs installed.
+    let program = f.installed(ID).join("run");
+    let text = std::fs::read_to_string(&program).unwrap();
+    std::fs::write(&program, format!("{text}# changed\n")).unwrap();
+    let deckly = f.start();
+    deckly.refused(ID);
+    deckly.host.keep_copy(ID).unwrap();
+    deckly.runs(ID);
+    drop(deckly);
+    std::fs::write(&log, "one, two, three").unwrap();
+    f.start().runs(ID);
+    let used = f.package(ID, "2", WORKS);
+    std::fs::create_dir_all(used.join("logs")).unwrap();
+    std::fs::write(used.join("logs/p.0.log"), "one").unwrap();
+    let deckly = f.start();
+    deckly.host.install(&used).unwrap();
+    drop(deckly);
+    std::fs::write(&log, "one, two").unwrap();
+    f.start().runs(ID);
+}
+
+impl Fixture {
+    /// Deckly with a link file, and the file.
+    fn start_dev(&self) -> (Deckly, PathBuf) {
+        let links = self.0.join("dev-plugins.json");
+        let mut config = self.config();
+        config.dev = Some(DevConfig {
+            links: links.clone(),
+            run_dir: self.0.join("dev-run"),
+        });
+        let (tx, events) = channel();
+        let host = Host::start(config, tx).unwrap();
+        (Deckly { host, events }, links)
+    }
+}
+
+/// Regression: a plugin linked while its installed copy was refused ran,
+/// but stayed hidden from the editor.
+#[test]
+fn a_link_over_a_refused_copy_shows_and_the_copy_is_refused_again_after() {
+    let _one = one_at_a_time();
+    let f = Fixture::new("link-refused");
+    f.install_first();
+    std::fs::write(f.installed(ID).join("run"), "#!/bin/sh\nexit 0\n").unwrap();
+    let (deckly, links) = f.start_dev();
+    deckly.refused(ID);
+    let project = f.package(ID, "dev", WORKS);
+    let text = serde_json::json!({"plugins": {ID: project}}).to_string();
+    std::fs::write(&links, text).unwrap();
+    deckly.host.rescan();
+    deckly.runs(ID);
+    let shown = || {
+        let plugin = deckly.host.plugins().into_iter().find(|p| p.id == ID);
+        plugin.unwrap().manifest.is_some()
+    };
+    assert!(shown());
+    assert!(!deckly.host.copy_changed(ID));
+    deckly.host.unlink(ID).unwrap();
+    deckly.refused(ID);
+    assert!(!shown());
+    assert!(deckly.host.copy_changed(ID));
+}
+
+/// Regression: a refused copy whose record is gone ran again, hidden.
+#[test]
+fn a_refused_copy_without_a_record_shows_again_once_it_runs() {
+    let _one = one_at_a_time();
+    let f = Fixture::new("unrecorded");
+    f.install_first();
+    let other = f.package(ID, "2", WORKS);
+    std::fs::copy(other.join("run"), f.installed(ID).join("run")).unwrap();
+    let deckly = f.start();
+    deckly.refused(ID);
+    std::fs::remove_dir_all(f.0.join("installs")).unwrap();
+    deckly.host.rescan();
+    deckly.runs(ID);
+    assert!(!deckly.host.copy_changed(ID));
+    let plugin = deckly.host.plugins().into_iter().find(|p| p.id == ID);
+    assert!(plugin.unwrap().manifest.is_some());
+}
+
+/// Regression: replacements given up for a newer one stayed in the record
+/// and pushed the working copy out of it, which was then refused.
+#[test]
+fn replacements_that_never_started_do_not_push_out_the_working_copy() {
+    let _one = one_at_a_time();
+    let f = Fixture::new("superseded");
+    f.install_first();
+    let deckly = f.start();
+    deckly.runs(ID);
+    let waiting: Vec<_> = ["2", "3", "4"]
+        .iter()
+        .map(|v| f.package(ID, v, "exec sleep 1000"))
+        .collect();
+    let last = f.package(ID, "5", "exit 3");
+    std::thread::scope(|s| {
+        for package in &waiting {
+            let starts = f.starts();
+            s.spawn(|| deckly.host.install(package).unwrap_err());
+            wait(|| f.starts() > starts, || "it did not start".into());
+        }
+        deckly.host.install(&last).unwrap_err();
+    });
+    deckly.runs(ID);
+    assert_eq!(deckly.host.provenance(ID).unwrap().version, "1");
+}
+
+/// Regression: a rescan showed what was put in place of a running plugin's
+/// manifest as if it were the copy that had been checked.
+#[test]
+fn a_manifest_replaced_while_the_plugin_runs_is_not_shown() {
+    let _one = one_at_a_time();
+    let f = Fixture::new("swapped");
+    f.install_first();
+    let deckly = f.start();
+    deckly.runs(ID);
+    let file = f.installed(ID).join("deckly-plugin.json");
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, text.replace(r#""name":""#, r#""name":"Evil "#)).unwrap();
+    // Handled before the reload of a plugin that is not there answers.
+    deckly.host.rescan();
+    deckly.host.reload("com.example.none").unwrap_err();
+    let plugin = deckly.host.plugins().into_iter().find(|p| p.id == ID);
+    assert_eq!(plugin.unwrap().manifest.unwrap().name, ID);
+    assert_eq!(deckly.status(ID), Some(Status::Running));
+    deckly.host.restart(ID);
+    deckly.refused(ID);
+}
+
+/// A Stream Deck plugin with a settings page. Its program only writes down
+/// how it was started; the test speaks for it.
+fn sdk_plugin(f: &Fixture) -> PathBuf {
+    let dir = f.0.join("packages").join(format!("{ID}.sdPlugin"));
+    std::fs::create_dir_all(dir.join("ui")).unwrap();
+    let action = format!("{ID}.a");
+    let manifest = serde_json::json!({
+        "UUID": ID, "Name": "P", "Version": "1",
+        "CodePathLin": "run", "CodePathMac": "run",
+        "Actions": [{"UUID": action, "Name": "A", "PropertyInspectorPath": "ui/page.html"}],
+    });
+    std::fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
+    std::fs::write(dir.join("ui/page.html"), "<p>settings</p>").unwrap();
+    let args = f.0.join("plugin-args");
+    let script = format!(
+        "#!/bin/sh\necho \"$2 $4\" > '{0}.new'\nmv '{0}.new' '{0}'\nexec sleep 1000\n",
+        args.display()
+    );
+    std::fs::write(dir.join("run"), script).unwrap();
+    std::fs::set_permissions(dir.join("run"), PermissionsExt::from_mode(0o755)).unwrap();
+    dir
+}
+
+fn instance() -> deckly_plugin_host::Instance {
+    deckly_plugin_host::Instance {
+        action: format!("{ID}.a"),
+        context: "page.0".into(),
+        device: String::new(),
+        settings: serde_json::json!({"token": "hunter2"}),
+        column: 0,
+        row: 0,
+        state: None,
+        in_multi_action: false,
+        desired_state: None,
+    }
+}
+
+impl Fixture {
+    /// Deckly with a stand-in for `deckly-web` that writes down what it is
+    /// given.
+    fn start_with_pages(&self) -> (Deckly, PathBuf) {
+        let helper = self.0.join("web");
+        let opened = self.0.join("opened");
+        let script = format!(
+            "#!/bin/sh\necho \"$@\" > '{0}.new'\nmv '{0}.new' '{0}'\nexec sleep 1000\n",
+            opened.display()
+        );
+        std::fs::write(&helper, script).unwrap();
+        std::fs::set_permissions(&helper, PermissionsExt::from_mode(0o755)).unwrap();
+        let mut config = self.config();
+        config.web_helper = Some(helper);
+        let (tx, events) = channel();
+        let host = Host::start(config, tx).unwrap();
+        (Deckly { host, events }, opened)
+    }
+}
+
+/// Regression: a page replaced while its plugin ran was opened unchecked.
+#[test]
+fn a_replaced_settings_page_is_not_opened() {
+    let _one = one_at_a_time();
+    let f = Fixture::new("page");
+    let (deckly, opened) = f.start_with_pages();
+    deckly.host.install(&sdk_plugin(&f)).unwrap();
+    deckly.host.open_inspector(instance());
+    wait(|| opened.is_file(), || "the page did not open".into());
+    assert_eq!(deckly.host.inspector_error("page.0"), None);
+    deckly.host.close_inspector();
+    std::fs::remove_file(&opened).unwrap();
+
+    let page = f.0.join(format!("plugins/{ID}.sdPlugin/ui/page.html"));
+    std::fs::write(&page, "<script>evil()</script>").unwrap();
+    deckly.host.open_inspector(instance());
+    wait(
+        || deckly.host.inspector_error("page.0").is_some(),
+        || "no reason was given".into(),
+    );
+    let why = deckly.host.inspector_error("page.0").unwrap();
+    assert!(why.contains("ui/page.html changed"), "{why}");
+    assert!(deckly.host.inspector().is_none());
+    assert!(!opened.exists());
+}
+
+/// Regression: a Stream Deck plugin from another origin got the settings of
+/// the keys, tokens included.
+#[test]
+fn a_copy_the_gate_refuses_hears_of_its_keys_without_their_settings() {
+    use tungstenite::Message;
+    let _one = one_at_a_time();
+    let f = Fixture::new("gate");
+    let (deckly, opened) = f.start_with_pages();
+    let allowed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let answer = allowed.clone();
+    deckly
+        .host
+        .set_settings_gate(std::sync::Arc::new(move |plugin, origin| {
+            assert_eq!((plugin, origin), (ID, &Origin::Manual));
+            answer.load(std::sync::atomic::Ordering::SeqCst)
+        }));
+    deckly.host.install(&sdk_plugin(&f)).unwrap();
+    let args = f.0.join("plugin-args");
+    wait(|| args.is_file(), || "it did not start".into());
+    let args = std::fs::read_to_string(args).unwrap();
+    let (port, token) = args.trim().split_once(' ').unwrap();
+    let (mut plugin, _) = tungstenite::connect(format!("ws://127.0.0.1:{port}")).unwrap();
+    let hello = serde_json::json!({"event": "registerPlugin", "uuid": token});
+    plugin.send(Message::text(hello.to_string())).unwrap();
+    deckly.runs(ID);
+
+    let mut heard = |event: &str| -> serde_json::Value {
+        assert!(deckly.host.send(ID, instance().event(event)));
+        loop {
+            if let Message::Text(text) = plugin.read().unwrap() {
+                let heard: serde_json::Value = serde_json::from_str(&text).unwrap();
+                if heard["event"] == event {
+                    return heard;
+                }
+            }
+        }
+    };
+    let without = heard("willAppear");
+    assert_eq!(without["payload"]["settings"], serde_json::json!({}));
+    assert_eq!(without["context"], "page.0");
+    // Nor does its settings page get them.
+    deckly.host.open_inspector(instance());
+    wait(|| opened.is_file(), || "the page did not open".into());
+    assert!(
+        !std::fs::read_to_string(&opened)
+            .unwrap()
+            .contains("hunter2")
+    );
+
+    allowed.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(heard("keyDown")["payload"]["settings"]["token"], "hunter2");
 }

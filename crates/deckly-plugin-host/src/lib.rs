@@ -148,6 +148,7 @@ pub enum HostEvent {
 
 struct OpenInspector {
     plugin: String,
+    origin: Option<Origin>,
     instance: Instance,
     token: String,
 }
@@ -158,8 +159,9 @@ struct Shared {
     /// The supervisor needs these manifests to launch the candidates, but
     /// the editor must not see their actions or settings forms yet.
     pending: HashSet<String>,
-    /// Registration token of each running plugin.
-    live: HashMap<String, String>,
+    /// Registration token of each running plugin, and where its copy came
+    /// from.
+    live: HashMap<String, (String, Option<Origin>)>,
     /// The input of each running Deckly plugin, with its launch token.
     pipes: HashMap<String, (String, pipe::Pipe)>,
     devices: Vec<DeviceInfo>,
@@ -168,8 +170,41 @@ struct Shared {
     owner: Option<i64>,
     /// Sees settings on their way to a Deckly plugin.
     filter: Option<SettingsFilter>,
-    /// Installed plugins not started because their files changed.
+    /// Installed plugins not started because their files changed. One that
+    /// is linked meanwhile runs from its link, and is refused again once
+    /// unlinked.
     changed: HashSet<String>,
+    /// Whether a copy may have the settings Deckly keeps for the plugin.
+    gate: Option<SettingsGate>,
+    /// The key whose property inspector could not be opened, and why.
+    inspector_error: Option<(String, String)>,
+}
+
+impl Shared {
+    /// Whether nothing of this copy may reach the app: a replacement that
+    /// has not started, or a copy refused for changed files, also while a
+    /// rescan reads its manifest again.
+    fn hidden(&self, p: &Plugin) -> bool {
+        self.pending.contains(&p.id) || (p.source.is_none() && self.changed.contains(&p.id))
+    }
+}
+
+/// Whether the copy of `plugin` from `origin` may have its settings. Asked
+/// without the host's lock: the gate may read or write a file.
+fn may_have_settings(gate: Option<SettingsGate>, plugin: &str, origin: Option<&Origin>) -> bool {
+    gate.is_none_or(|gate| origin.is_some_and(|origin| gate(plugin, origin)))
+}
+
+/// `text`, an event for a plugin or its property inspector, without the
+/// settings in it.
+fn without_settings(text: &str) -> String {
+    let Ok(mut event) = serde_json::from_str::<serde_json::Value>(text) else {
+        return "{}".into();
+    };
+    if let Some(settings) = event.pointer_mut("/payload/settings") {
+        *settings = serde_json::json!({});
+    }
+    event.to_string()
 }
 
 /// Changes the settings in a message on its way to a Deckly plugin, given
@@ -177,6 +212,11 @@ struct Shared {
 /// The app uses it to put secrets back in, which the profile holds only as
 /// references.
 pub type SettingsFilter = Arc<dyn Fn(&str, &Origin, &mut serde_json::Value) + Send + Sync>;
+
+/// Whether the copy of a plugin from an origin may have the settings Deckly
+/// keeps for the plugin. One that may not is told of its keys with empty
+/// settings.
+pub type SettingsGate = Arc<dyn Fn(&str, &Origin) -> bool + Send + Sync>;
 
 enum Ctl {
     Server(ServerEvent),
@@ -278,9 +318,7 @@ impl Host {
         let s = lock(&self.shared);
         let mut plugins = s.plugins.clone();
         for p in &mut plugins {
-            // A copy refused for changed files stays hidden while a rescan
-            // reads its manifest again, until it passes the check.
-            if s.pending.contains(&p.id) || s.changed.contains(&p.id) {
+            if s.hidden(p) {
                 p.manifest = None;
             }
         }
@@ -297,7 +335,7 @@ impl Host {
         let s = lock(&self.shared);
         s.plugins
             .iter()
-            .filter(|p| !s.pending.contains(&p.id) && !s.changed.contains(&p.id))
+            .filter(|p| !s.hidden(p))
             .find(|p| {
                 p.manifest
                     .as_ref()
@@ -309,10 +347,19 @@ impl Host {
     /// Sends an event to a running plugin; false when it is not running.
     /// Never blocks: a plugin that does not keep up is restarted.
     pub fn send(&self, plugin: &str, text: String) -> bool {
-        let (token, piped) = {
+        let (live, piped, gate) = {
             let s = lock(&self.shared);
-            (s.live.get(plugin).cloned(), s.pipes.get(plugin).cloned())
+            let live = s.live.get(plugin).cloned();
+            (live, s.pipes.get(plugin).cloned(), s.gate.clone())
         };
+        // A Deckly plugin's settings pass the filter instead.
+        let mut text = text;
+        let token = live.map(|(token, origin)| {
+            if !may_have_settings(gate, plugin, origin.as_ref()) {
+                text = without_settings(&text);
+            }
+            token
+        });
         if debug() {
             append_log(&self.logs_dir, plugin, &format!("-> {text}"));
         }
@@ -326,6 +373,12 @@ impl Host {
     /// Deckly plugin.
     pub fn set_settings_filter(&self, filter: SettingsFilter) {
         lock(&self.shared).filter = Some(filter);
+    }
+
+    /// Sets what decides whether a Stream Deck plugin's copy, or its
+    /// property inspector, gets the settings in an event.
+    pub fn set_settings_gate(&self, gate: SettingsGate) {
+        lock(&self.shared).gate = Some(gate);
     }
 
     /// Sends a protocol message to a running Deckly plugin; false when it
@@ -419,7 +472,7 @@ impl Host {
             (
                 s.live
                     .iter()
-                    .map(|(id, t)| (id.clone(), t.clone()))
+                    .map(|(id, (t, _))| (id.clone(), t.clone()))
                     .collect(),
                 s.pipes
                     .iter()
@@ -478,12 +531,33 @@ impl Host {
     /// Sends an event to the open property inspector if it belongs to
     /// `context`.
     pub fn send_to_inspector(&self, context: &str, text: String) -> bool {
-        let token = lock(&self.shared)
-            .inspector
+        let (open, gate) = {
+            let s = lock(&self.shared);
+            let open = s
+                .inspector
+                .as_ref()
+                .filter(|i| i.instance.context == context)
+                .map(|i| (i.token.clone(), i.plugin.clone(), i.origin.clone()));
+            (open, s.gate.clone())
+        };
+        let Some((token, plugin, origin)) = open else {
+            return false;
+        };
+        let text = if may_have_settings(gate, &plugin, origin.as_ref()) {
+            text
+        } else {
+            without_settings(&text)
+        };
+        self.server.send(&token, text)
+    }
+
+    /// Why the property inspector of the key `context` could not be opened.
+    pub fn inspector_error(&self, context: &str) -> Option<String> {
+        lock(&self.shared)
+            .inspector_error
             .as_ref()
-            .filter(|i| i.instance.context == context)
-            .map(|i| i.token.clone());
-        token.is_some_and(|t| self.server.send(&t, text))
+            .filter(|(at, _)| at == context)
+            .map(|(_, why)| why.clone())
     }
 
     pub fn restart(&self, plugin: &str) {
@@ -607,12 +681,17 @@ impl Host {
     /// Whether an installed plugin was not started because its files
     /// changed since Deckly installed it.
     pub fn copy_changed(&self, plugin: &str) -> bool {
-        lock(&self.shared).changed.contains(plugin)
+        let s = lock(&self.shared);
+        s.changed.contains(plugin)
+            && !s
+                .plugins
+                .iter()
+                .any(|p| p.id == plugin && p.source.is_some())
     }
 
-    /// Keeps an installed copy whose files changed as it is now, as a copy
-    /// installed by hand ([`Origin::Manual`]), and starts it. Blocks until
-    /// it was started (not until it runs).
+    /// Keeps an installed copy whose files changed as it is now, as an
+    /// origin of its own ([`Origin::Kept`]), and starts it. Blocks until it
+    /// was started (not until it runs).
     pub fn keep_copy(&self, plugin: &str) -> Result<(), String> {
         let (tx, rx) = channel();
         let _ = self.ctl.send(Ctl::KeepCopy(plugin.to_owned(), tx));
@@ -797,6 +876,9 @@ impl Supervisor {
             return;
         }
         if let Some(earlier) = self.replacing.remove(&id) {
+            // Its files are replaced below. Left in the record, it would in
+            // time push out the working copy.
+            let _ = self.provenance.drop_copy(&id, &earlier.copy);
             let _ = earlier
                 .reply
                 .send(Err("another copy was installed before it started".into()));
@@ -833,7 +915,7 @@ impl Supervisor {
     }
 
     /// Records an installed copy whose files changed as it is now, as one
-    /// installed by hand, and starts it.
+    /// the user kept, and starts it.
     fn keep_copy(&mut self, id: &str) -> Result<(), String> {
         if self.is_linked(id) {
             return Err(format!("{id} runs from a development link"));
@@ -852,13 +934,10 @@ impl Supervisor {
         if manifest.uuid != id || manifest.folder_name() != dir_name(&dir) {
             return Err(format!("the folder does not hold the plugin {id}"));
         }
-        let copy = provenance::record(&dir, &manifest, &Origin::Manual, None)?;
+        let copy = provenance::record(&dir, &manifest, &Origin::kept(), None)?;
         self.provenance.write(id, &[copy])?;
         lock(&self.shared).changed.remove(id);
-        self.note(
-            id,
-            "its changed files were kept as a copy installed by hand",
-        );
+        self.note(id, "its changed files were kept as they are");
         self.stop(id);
         self.slots.remove(id);
         self.rescan();
@@ -898,6 +977,7 @@ impl Supervisor {
                 // kept records; it still runs.
                 let recorded = provenance::record(dir, manifest, &Origin::Manual, None)
                     .and_then(|copy| self.provenance.push(id, copy));
+                lock(&self.shared).changed.remove(id);
                 match recorded {
                     Ok(()) => self.note(id, "recorded its files as a copy installed by hand"),
                     Err(e) => self.note(id, &format!("cannot record its files: {e}")),
@@ -1209,6 +1289,11 @@ impl Supervisor {
                 {
                     p.status = old.status.clone();
                     p.provenance = old.provenance.clone();
+                    // The manifest that was checked, too: one put in its
+                    // place on disk meanwhile is checked at the next start.
+                    if old.manifest.is_some() {
+                        p.manifest = old.manifest.clone();
+                    }
                 }
             }
             s.pending = found
@@ -1880,7 +1965,8 @@ impl Supervisor {
                 if let Some(slot) = self.slots.get_mut(&id) {
                     slot.registered = true;
                 }
-                lock(&self.shared).live.insert(id.clone(), token);
+                let origin = self.origin_of(&id);
+                lock(&self.shared).live.insert(id.clone(), (token, origin));
                 self.set_status(&id, Status::Running);
                 self.installed(&id);
                 self.emit(HostEvent::Started(id));
@@ -1955,17 +2041,51 @@ impl Supervisor {
     }
 
     fn send(&self, plugin: &str, text: String) {
-        let token = lock(&self.shared).live.get(plugin).cloned();
+        let live = lock(&self.shared).live.get(plugin).cloned();
         if debug() {
             self.note(plugin, &format!("-> {text}"));
         }
-        if let Some(t) = token {
+        if let Some((t, _)) = live {
             self.server.send(&t, text);
         }
     }
 
-    fn open_inspector(&mut self, instance: Instance) {
+    /// Why a property inspector cannot be opened, for the plugin's log and
+    /// the editor.
+    fn no_inspector(&self, id: &str, context: &str, why: String) {
+        self.note(id, &format!("cannot open settings: {why}"));
+        lock(&self.shared).inspector_error = Some((context.to_owned(), why));
+        self.emit(HostEvent::Changed);
+    }
+
+    /// Whether the settings page `page` is one the installed copy came
+    /// with, unchanged. The page runs as the plugin does.
+    fn check_page(
+        &self,
+        id: &str,
+        dir: &Path,
+        manifest: &Manifest,
+        page: &Path,
+    ) -> Result<(), String> {
+        if self.is_linked(id) {
+            return Ok(());
+        }
+        match self.provenance.check(id, dir, manifest) {
+            provenance::Verdict::Same(copy, _) if copy.holds(dir, page) => Ok(()),
+            provenance::Verdict::Same(..) => {
+                Err("the page was not there when Deckly installed the plugin".into())
+            }
+            // It could not be recorded, and runs unchecked.
+            provenance::Verdict::Unrecorded => Ok(()),
+            provenance::Verdict::Changed(why) => Err(format!(
+                "{why}. Restart the plugin to be offered that in its menu"
+            )),
+        }
+    }
+
+    fn open_inspector(&mut self, mut instance: Instance) {
         self.close_inspector();
+        lock(&self.shared).inspector_error = None;
         let found = lock(&self.shared).plugins.iter().find_map(|p| {
             let m = p.manifest.as_ref()?;
             let action = m.action(&instance.action)?;
@@ -1988,11 +2108,16 @@ impl Supervisor {
         };
         let helper = match self.web_helper() {
             Ok(h) => h,
-            Err(e) => {
-                self.note(&id, &format!("cannot open settings: {e}"));
-                return;
-            }
+            Err(e) => return self.no_inspector(&id, &instance.context, e),
         };
+        if let Err(e) = self.check_page(&id, &dir, &manifest, &page) {
+            return self.no_inspector(&id, &instance.context, e);
+        }
+        let origin = self.origin_of(&id);
+        let gate = lock(&self.shared).gate.clone();
+        if !may_have_settings(gate, &id, origin.as_ref()) {
+            instance.settings = serde_json::json!({});
+        }
         let token = uuid::Uuid::new_v4().simple().to_string();
         let info = {
             let s = lock(&self.shared);
@@ -2029,13 +2154,14 @@ impl Supervisor {
                 self.send_place();
                 lock(&self.shared).inspector = Some(OpenInspector {
                     plugin: id,
+                    origin,
                     instance,
                     token,
                 });
             }
             Err(e) => {
                 self.server.forbid(&token);
-                self.note(&id, &format!("cannot open settings: {e}"));
+                self.no_inspector(&id, &instance.context, e.to_string());
             }
         }
     }
