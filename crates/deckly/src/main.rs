@@ -20,6 +20,7 @@ mod image_editor;
 mod launch;
 mod lock_gate;
 mod logo;
+mod marketplace;
 mod official;
 mod open_window;
 mod os;
