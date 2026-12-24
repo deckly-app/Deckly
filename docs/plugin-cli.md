@@ -28,6 +28,42 @@ Where the build differs from the proposal below:
 - A project made inside another Cargo workspace gets its own `[workspace]`
   table; without it Cargo refuses to build it.
 
+- `release` (T15, not in a published version yet) goes further than the
+  "tag to release" of section 8: see "Release" below.
+
+## Release
+
+The author's guide is in `docs/sdk/reference/cli.md`. Decisions behind it:
+
+- **Look, check a copy, show, ask, change.** The release commit is first made
+  in a temporary clone, tested and built there with `--locked`, and its git
+  tree is remembered. The real commit must have the same tree, so a hook or a
+  late edit cannot add something that was not in the preview. Before it
+  changes anything the tool also compares HEAD, the branch and GitHub's
+  branches and tags with what the preview used.
+- **Two approvals, each naming its object** (`--approve-repository
+  owner/name`, `--approve-release x.y.z`). There is no `--yes`: it would
+  approve things nobody has seen.
+- **Local first, then outward.** Commit, tag, repository, push. The branch
+  and tag are pushed atomically by commit and without force, so GitHub has
+  both or neither. Every stop leaves a state that the same command continues;
+  the version is not raised twice.
+- **git and gh are run as commands**, without input, with prompts off and a
+  time limit. The logins stay theirs. Settings that would push more (extra
+  tags, submodules, several addresses) are switched off or refused.
+- **The secret scan is our own small list of rules** (`src/secrets.rs`), so
+  authors need no other program. It fails closed: files over 32 MiB and Git
+  LFS files stop the release. It has no bypass; an author with a false
+  finding can still release with git and gh by hand.
+- **Version edits are text edits** of `Cargo.toml` and `Cargo.lock`, checked
+  by Cargo in the copy, instead of a TOML dependency.
+- The shared build's commit is `BUILDER` in `src/bump.rs`. Raise it when the
+  Marketplace approves a newer build.
+- Deckly's own plugins (`com.deckly.*`, or a `deckly-app` repository) take
+  `patch` only, by the version rule in AGENTS.md.
+- `release` never submits. That is a separate command (T16) with its own
+  consent.
+
 ## Install once, create anywhere
 
 The owner's main requirement: install the tool once, then run `create` in any

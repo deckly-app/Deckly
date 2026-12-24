@@ -115,6 +115,19 @@ checks (including package coverage and final record size) separately.
 Creating a plugin or preparing a listing does not authorize
 creating a public repository, releasing or submitting it.
 
+Only if the user asks to release the plugin on GitHub, check
+`deckly-cli help release` (development builds; without it, the project's
+README says how to release with a tag). Everything must be committed and `gh`
+logged in by the user; never ask for a token. Run
+`deckly-cli release patch --dry-run` and show the user the version, the
+repository, and the files, history and e-mail addresses that become public.
+A public repository and a release cannot be taken back. Ask about creating the
+repository and about releasing separately, and pass `--approve-repository`
+and `--approve-release` only for what the user approved after seeing that
+preview. If it reports likely secrets, stop and tell the user which files;
+do not work around it. Afterwards `deckly-cli release current` says whether
+GitHub has finished. A release does not submit the plugin to the Marketplace.
+
 ## 6. Hand it over
 
 Tell the user, in their language and without jargon:
