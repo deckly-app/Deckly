@@ -130,6 +130,10 @@ form.secret("token", "API token")
   the secret cannot be read (a locked keyring), the string is empty.
 - Storing settings that contain the secret, for example to clear it, works
   like any other field.
+- Secrets and global settings belong to where your plugin came from. A copy
+  from elsewhere (your development link next to an installed copy, for
+  example) starts without them; see
+  [Troubleshooting](troubleshooting.md).
 
 Never write a secret to the log.
 

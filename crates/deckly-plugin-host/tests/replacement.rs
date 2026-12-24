@@ -109,6 +109,7 @@ impl Fixture {
             node: None,
             wine: None,
             runtimes_dir: self.0.join("runtimes"),
+            provenance_dir: self.0.join("installs"),
             guard: None,
             app: AppInfo {
                 language: "en".into(),

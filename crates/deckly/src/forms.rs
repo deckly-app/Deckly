@@ -118,12 +118,70 @@ pub struct Place<'a> {
     pub state: &'a crate::runtime::Shared,
 }
 
+impl Place<'_> {
+    /// Where the running copy of the plugin came from: its secrets are
+    /// that copy's.
+    fn origin(&self) -> Option<secrets::Origin> {
+        self.host.and_then(|h| h.origin(self.plugin))
+    }
+}
+
 /// What happened in one frame.
 #[derive(Default)]
 pub struct Outcome {
     /// A secret changed: the settings look the same, but the plugin must
     /// hear of it.
     pub secret_changed: bool,
+}
+
+/// Says why this copy of a plugin gets nothing the plugin saved, with a
+/// button that passes the keys' settings on to it; true once pressed. The
+/// plugin starts again, so it hears of its keys anew.
+pub fn withheld_row(
+    ui: &mut Ui,
+    why: &str,
+    owner: secrets::Owner<'_>,
+    host: Option<&Host>,
+    state: &crate::runtime::Shared,
+) -> bool {
+    let mut allowed = false;
+    ui.vertical(|ui| {
+        ui.horizontal_top(|ui| {
+            ui.label(RichText::new(icon::LOCK_KEY).color(WARNING));
+            ui.add(egui::Label::new(RichText::new(why).color(WARNING)).wrap());
+        });
+        if owner.origin.is_some() {
+            ui.add(egui::Label::new(RichText::new(secrets::ALLOW_WHY).color(TEXT_DIM)).wrap());
+            if ui
+                .button(format!("{}  {}", icon::KEY, secrets::ALLOW))
+                .clicked()
+            {
+                allowed = allow(owner, host, state);
+            }
+        }
+    });
+    allowed
+}
+
+/// Lets a copy use the settings of the plugin's keys and starts it again;
+/// false, with a message to the user, when that cannot be remembered.
+pub fn allow(
+    owner: secrets::Owner<'_>,
+    host: Option<&Host>,
+    state: &crate::runtime::Shared,
+) -> bool {
+    match secrets::allow(owner) {
+        Ok(()) => {
+            if let Some(host) = host {
+                host.restart(owner.plugin);
+            }
+            true
+        }
+        Err(e) => {
+            crate::runtime::lock(state).notify(format!("This copy was not allowed: {e}"));
+            false
+        }
+    }
 }
 
 impl FormState {
@@ -206,6 +264,23 @@ impl FormState {
         if !settings.is_object() {
             *settings = Value::Object(Map::new());
         }
+        let origin = place.origin();
+        let owner = secrets::Owner::new(place.plugin, origin.as_ref());
+        let withheld = secrets::withheld(owner);
+        if let Some(why) = &withheld
+            && (origin.is_some() || form.secrets().next().is_some())
+        {
+            ui.label("");
+            if withheld_row(ui, why, owner, place.host, place.state) {
+                self.secrets.clear();
+                self.errors.clear();
+                outcome.secret_changed = true;
+            }
+            ui.end_row();
+        }
+        // A copy that gets no settings has none to edit. A key's stay
+        // editable while the plugin is only starting.
+        let locked = withheld.is_some() && (origin.is_some() || place.instance.is_none());
         for (index, field) in form.fields.iter().enumerate() {
             if !form.is_visible(index, settings) {
                 continue;
@@ -232,6 +307,9 @@ impl FormState {
                 }
             }
             ui.vertical(|ui| {
+                if locked {
+                    ui.disable();
+                }
                 self.field(ui, form, field, settings, place, &mut outcome);
                 self.below(ui, form, field, settings, place);
             });
@@ -280,7 +358,9 @@ impl FormState {
                 .cloned()
                 .map(Value::String)
                 .or_else(|| {
-                    match secrets::typed(secrets::ready(), place.plugin, settings, &field.key) {
+                    let origin = place.origin();
+                    let owner = secrets::Owner::new(place.plugin, origin.as_ref());
+                    match secrets::typed(secrets::ready(), owner, settings, &field.key) {
                         secrets::Peek::Ready(v) => Some(Value::String(v.unwrap_or_default())),
                         _ => None,
                     }
@@ -498,14 +578,19 @@ impl FormState {
     ) {
         let key = field.key.as_str();
         let vault = secrets::ready();
+        let origin = place.origin();
+        let owner = secrets::Owner::new(place.plugin, origin.as_ref());
         if let (Some(vault), Some(id)) = (vault, settings.get(key).and_then(secrets::reference_id))
-            && let Some(why) = vault.take_write_error(place.plugin, id)
+            && let Some(why) = vault.take_write_error(owner, id)
         {
             self.errors
                 .insert(key.to_owned(), format!("The secret was not stored: {why}"));
         }
-        let stored = secrets::typed(vault, place.plugin, settings, key);
+        let stored = secrets::typed(vault, owner, settings, key);
         let loading = stored == secrets::Peek::Loading;
+        // Said once, above the fields.
+        let withheld =
+            matches!(stored, secrets::Peek::Withheld(_)) || secrets::withheld(owner).is_some();
         let mut text = match (self.secrets.get(key), &stored) {
             (Some(t), _) => t.clone(),
             (None, secrets::Peek::Ready(t)) => t.clone().unwrap_or_default(),
@@ -514,7 +599,7 @@ impl FormState {
         let resp = ui
             .horizontal(|ui| {
                 let resp = ui.add_enabled(
-                    !loading,
+                    !loading && !withheld,
                     egui::TextEdit::singleline(&mut text)
                         .password(true)
                         .hint_text(RichText::new(&field.placeholder).color(TEXT_FAINT))
@@ -560,7 +645,7 @@ impl FormState {
         };
         // Returns at once: the store is written on the secrets thread, and
         // a write that fails comes back to this field.
-        match secrets::store_typed(vault, place.plugin, settings, key, &text, &id) {
+        match secrets::store_typed(vault, owner, settings, key, &text, &id) {
             Ok(()) => {
                 self.secrets.remove(key);
                 self.errors.remove(key);

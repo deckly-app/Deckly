@@ -1136,6 +1136,7 @@ name = "deckly-plugin-host"
 version = "0.0.6"
 dependencies = [
  "deckly-plugin-protocol",
+ "serde",
  "serde_json",
  "sha2",
  "tungstenite",
