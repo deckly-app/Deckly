@@ -274,8 +274,16 @@ The desktop keeps the Super key to itself, so hotkey recording cannot see it;
 use the Super checkbox next to Record.
 
 On macOS, Hotkey, Text and Multimedia need Deckly allowed under System
-Settings > Privacy & Security > Accessibility. macOS has no Stop media key, so
-that choice reports an error.
+Settings > Privacy & Security > Accessibility. **Multimedia → Stop** is
+disabled in the macOS editor. We found no public macOS API that sends Stop
+to the active player. Apple's [stopCommand](https://developer.apple.com/documentation/mediaplayer/mpremotecommandcenter/stopcommand)
+lets a player receive Stop, not send it to another app. Imported Stop keys
+keep their setting and report an error when pressed on macOS. Deckly never
+substitutes Play / Pause, which could resume paused playback.
+
+Tests cover the editor choices and importing Stop. The macOS test checks
+that Stop returns an error without sending a key. Playback with a real
+Mac player has not been tested.
 
 Tested on CachyOS with Hyprland: the virtual keyboard, XTEST through XWayland,
 media players and volume. The portal path was tested against a stand-in
