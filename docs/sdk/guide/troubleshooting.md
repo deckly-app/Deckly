@@ -98,3 +98,19 @@ to see its manifest, and test it with the [harness](testing.md).
 **Keys are slow to react.**
 A handler is blocking the plugin's one event thread. Move slow work to a
 thread of its own; see [Timers and threads](timers.md#slow-work-on-another-thread).
+
+**A `secret` field is empty and greyed out, and the form says its saved
+secrets belong to another copy.**
+Deckly gives a plugin's saved secrets only to copies from where they were
+saved: a development link, a copy installed by hand, or the Marketplace.
+After you link a plugin you also installed (or the other way round), its
+form asks first: **Let This Copy Use New Secrets** starts that copy with
+no secrets, and you enter them again. The other copy's secrets stay kept
+for it.
+
+**An installed plugin does not start: "its files changed since Deckly
+installed it".**
+Deckly checks an installed plugin's manifest, program and other files
+before each start. Install it again, or choose **Keep Changed Copy** in its
+menu. While you work on a plugin, link it with `deckly-cli dev` instead of
+editing the installed copy.

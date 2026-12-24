@@ -692,4 +692,68 @@ mod tests {
         assert_eq!(store.read("com.example.p").unwrap(), []);
         std::fs::remove_dir_all(root).unwrap();
     }
+
+    /// How long recording and checking take for a bundled plugin and for a
+    /// large unbundled Node.js tree. Run with
+    /// `cargo test --release -p deckly-plugin-host measure_check -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn measure_check() {
+        use std::time::Instant;
+        for (name, modules, module_bytes, program_bytes) in [
+            ("bundled", 50usize, 8 * 1024usize, 3 * 1024 * 1024usize),
+            ("node tree", 20_000, 8 * 1024, 3 * 1024 * 1024),
+            ("large program", 50, 8 * 1024, 100 * 1024 * 1024),
+        ] {
+            let root = temp(&format!("measure-{}", name.replace(' ', "-")));
+            let (dir, manifest) = plugin(&root);
+            std::fs::write(dir.join("bin/p.js"), vec![b'x'; program_bytes]).unwrap();
+            for i in 0..modules {
+                let sub = dir.join(format!("node_modules/m{}", i / 100));
+                std::fs::create_dir_all(&sub).unwrap();
+                std::fs::write(sub.join(format!("f{i}.js")), vec![b'y'; module_bytes]).unwrap();
+            }
+            let store = Store::new(root.join("records"));
+            let at = Instant::now();
+            let copy = record(&dir, &manifest, &Origin::Manual, None).unwrap();
+            let recorded = at.elapsed();
+            store.push("com.example.p", copy).unwrap();
+            let record_bytes = std::fs::metadata(root.join("records/com.example.p.json"))
+                .unwrap()
+                .len();
+            let at = Instant::now();
+            assert!(matches!(
+                store.check("com.example.p", &dir, &manifest),
+                Verdict::Same(..)
+            ));
+            let quick = at.elapsed();
+            // Every time changed (a restore from a backup): all read once.
+            let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+            for entry in store.read("com.example.p").unwrap()[0].files.iter() {
+                std::fs::File::options()
+                    .write(true)
+                    .open(join(&dir, &entry.0))
+                    .unwrap()
+                    .set_modified(later)
+                    .unwrap();
+            }
+            let at = Instant::now();
+            assert!(matches!(
+                store.check("com.example.p", &dir, &manifest),
+                Verdict::Same(..)
+            ));
+            let slow = at.elapsed();
+            let at = Instant::now();
+            store.check("com.example.p", &dir, &manifest);
+            let quick_again = at.elapsed();
+            eprintln!(
+                "{name}: {} files, {} MB, record {} KB: install-time hash {recorded:?}, \
+                 check {quick:?}, check after all times changed {slow:?}, then {quick_again:?}",
+                modules + 3,
+                (program_bytes + modules * module_bytes) / (1024 * 1024),
+                record_bytes / 1024,
+            );
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
 }
