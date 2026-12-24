@@ -6,7 +6,9 @@
 #![allow(clippy::unwrap_used, clippy::panic)] // Helpers of the tests fail the test.
 
 use deckly_plugin_host::proto::{PluginMessage, current_target, encode_message};
-use deckly_plugin_host::{AppInfo, Config, DevConfig, Host, HostEvent, Origin, Release, Status};
+use deckly_plugin_host::{
+    AppInfo, Config, DevConfig, Host, HostEvent, Origin, Release, SettingsGate, Status,
+};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
@@ -612,6 +614,27 @@ fn a_manifest_replaced_while_the_plugin_runs_is_not_shown() {
     deckly.refused(ID);
 }
 
+/// Regression: the refused copy's manifest was gone, so Restart did nothing,
+/// and left something behind that kept a rescan from starting it.
+#[test]
+fn restarting_a_refused_copy_whose_files_were_put_back_starts_it() {
+    let _one = one_at_a_time();
+    let f = Fixture::new("put-back");
+    f.install_first();
+    let program = f.installed(ID).join("run");
+    let good = std::fs::read(&program).unwrap();
+    std::fs::write(&program, "#!/bin/sh\nexit 0\n").unwrap();
+    let deckly = f.start();
+    deckly.refused(ID);
+    deckly.host.restart(ID);
+    deckly.host.reload("com.example.none").unwrap_err();
+    deckly.refused(ID);
+    std::fs::write(&program, good).unwrap();
+    deckly.host.restart(ID);
+    deckly.runs(ID);
+    assert!(!deckly.host.copy_changed(ID));
+}
+
 /// A Stream Deck plugin with a settings page. Its program only writes down
 /// how it was started; the test speaks for it.
 fn sdk_plugin(f: &Fixture) -> PathBuf {
@@ -652,7 +675,7 @@ fn instance() -> deckly_plugin_host::Instance {
 impl Fixture {
     /// Deckly with a stand-in for `deckly-web` that writes down what it is
     /// given.
-    fn start_with_pages(&self) -> (Deckly, PathBuf) {
+    fn start_with_pages(&self, gate: Option<SettingsGate>) -> (Deckly, PathBuf) {
         let helper = self.0.join("web");
         let opened = self.0.join("opened");
         let script = format!(
@@ -664,7 +687,11 @@ impl Fixture {
         let mut config = self.config();
         config.web_helper = Some(helper);
         let (tx, events) = channel();
-        let host = Host::start(config, tx).unwrap();
+        let host = match gate {
+            Some(gate) => Host::start_gated(config, tx, gate),
+            None => Host::start(config, tx),
+        };
+        let host = host.unwrap();
         (Deckly { host, events }, opened)
     }
 }
@@ -674,7 +701,7 @@ impl Fixture {
 fn a_replaced_settings_page_is_not_opened() {
     let _one = one_at_a_time();
     let f = Fixture::new("page");
-    let (deckly, opened) = f.start_with_pages();
+    let (deckly, opened) = f.start_with_pages(None);
     deckly.host.install(&sdk_plugin(&f)).unwrap();
     deckly.host.open_inspector(instance());
     wait(|| opened.is_file(), || "the page did not open".into());
@@ -695,6 +722,43 @@ fn a_replaced_settings_page_is_not_opened() {
     assert!(!opened.exists());
 }
 
+type Socket = tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>;
+
+/// Speaks for the process that wrote `args` (its port and its id).
+fn connect(port: &str, id: &str, event: &str) -> Socket {
+    let (mut socket, _) = tungstenite::connect(format!("ws://127.0.0.1:{port}")).unwrap();
+    say(&mut socket, serde_json::json!({"event": event, "uuid": id}));
+    socket
+}
+
+fn say(socket: &mut Socket, message: serde_json::Value) {
+    let message = tungstenite::Message::text(message.to_string());
+    socket.send(message).unwrap();
+}
+
+/// Waits for the plugin to start and speaks for it.
+fn sdk_connect(f: &Fixture, deckly: &Deckly) -> Socket {
+    let file = f.0.join("plugin-args");
+    wait(|| file.is_file(), || "it did not start".into());
+    let args = std::fs::read_to_string(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    let (port, id) = args.trim().split_once(' ').unwrap();
+    let socket = connect(port, id, "registerPlugin");
+    deckly.runs(ID);
+    socket
+}
+
+/// A gate that answers what the flag says.
+fn gate() -> (std::sync::Arc<std::sync::atomic::AtomicBool>, SettingsGate) {
+    let allowed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let answer = allowed.clone();
+    let gate: SettingsGate = std::sync::Arc::new(move |plugin, origin| {
+        assert_eq!((plugin, origin), (ID, &Origin::Manual));
+        answer.load(std::sync::atomic::Ordering::SeqCst)
+    });
+    (allowed, gate)
+}
+
 /// Regression: a Stream Deck plugin from another origin got the settings of
 /// the keys, tokens included.
 #[test]
@@ -702,24 +766,10 @@ fn a_copy_the_gate_refuses_hears_of_its_keys_without_their_settings() {
     use tungstenite::Message;
     let _one = one_at_a_time();
     let f = Fixture::new("gate");
-    let (deckly, opened) = f.start_with_pages();
-    let allowed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let answer = allowed.clone();
-    deckly
-        .host
-        .set_settings_gate(std::sync::Arc::new(move |plugin, origin| {
-            assert_eq!((plugin, origin), (ID, &Origin::Manual));
-            answer.load(std::sync::atomic::Ordering::SeqCst)
-        }));
+    let (allowed, gate) = gate();
+    let (deckly, opened) = f.start_with_pages(Some(gate));
     deckly.host.install(&sdk_plugin(&f)).unwrap();
-    let args = f.0.join("plugin-args");
-    wait(|| args.is_file(), || "it did not start".into());
-    let args = std::fs::read_to_string(args).unwrap();
-    let (port, token) = args.trim().split_once(' ').unwrap();
-    let (mut plugin, _) = tungstenite::connect(format!("ws://127.0.0.1:{port}")).unwrap();
-    let hello = serde_json::json!({"event": "registerPlugin", "uuid": token});
-    plugin.send(Message::text(hello.to_string())).unwrap();
-    deckly.runs(ID);
+    let mut plugin = sdk_connect(&f, &deckly);
 
     let mut heard = |event: &str| -> serde_json::Value {
         assert!(deckly.host.send(ID, instance().event(event)));
@@ -738,12 +788,64 @@ fn a_copy_the_gate_refuses_hears_of_its_keys_without_their_settings() {
     // Nor does its settings page get them.
     deckly.host.open_inspector(instance());
     wait(|| opened.is_file(), || "the page did not open".into());
-    assert!(
-        !std::fs::read_to_string(&opened)
-            .unwrap()
-            .contains("hunter2")
-    );
+    let args = std::fs::read_to_string(&opened).unwrap();
+    assert!(!args.contains("hunter2"));
 
     allowed.store(true, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(heard("keyDown")["payload"]["settings"]["token"], "hunter2");
+}
+
+/// Regression: a process started without settings could save what it made
+/// of them once its copy was allowed, before the restart.
+#[test]
+fn what_a_process_started_without_settings_saves_is_marked_until_it_restarts() {
+    let _one = one_at_a_time();
+    let f = Fixture::new("launch");
+    let (allowed, gate) = gate();
+    let (deckly, opened) = f.start_with_pages(Some(gate));
+    deckly.host.install(&sdk_plugin(&f)).unwrap();
+    let store =
+        |id: &str| serde_json::json!({"event": "setSettings", "context": id, "payload": {}});
+    let withheld = || {
+        let event = |e| match e {
+            HostEvent::Command { withheld, .. } => Some(("plugin", withheld)),
+            HostEvent::InspectorCommand { withheld, .. } => Some(("page", withheld)),
+            _ => None,
+        };
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if let Some(found) = event(deckly.events.recv_timeout(left).unwrap()) {
+                return found;
+            }
+        }
+    };
+    let open_page = || {
+        deckly.host.open_inspector(instance());
+        wait(|| opened.is_file(), || "the page did not open".into());
+        let args = std::fs::read_to_string(&opened).unwrap();
+        std::fs::remove_file(&opened).unwrap();
+        // inspector <page> <port> <id> ...
+        let args: Vec<&str> = args.split(' ').collect();
+        connect(args[2], args[3], "registerPropertyInspector")
+    };
+    let mut plugin = sdk_connect(&f, &deckly);
+    let mut page = open_page();
+    allowed.store(true, std::sync::atomic::Ordering::SeqCst);
+    say(&mut plugin, store("page.0"));
+    assert_eq!(withheld(), ("plugin", true));
+    say(&mut page, store("page.0"));
+    assert_eq!(withheld(), ("page", true));
+    // Nor may a page opened now, next to the same process.
+    let mut page = open_page();
+    say(&mut page, store("page.0"));
+    assert_eq!(withheld(), ("page", true));
+
+    deckly.host.restart(ID);
+    let mut plugin = sdk_connect(&f, &deckly);
+    say(&mut plugin, store("page.0"));
+    assert_eq!(withheld(), ("plugin", false));
+    let mut page = open_page();
+    say(&mut page, store("page.0"));
+    assert_eq!(withheld(), ("page", false));
 }

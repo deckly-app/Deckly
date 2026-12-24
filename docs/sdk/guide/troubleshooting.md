@@ -104,12 +104,13 @@ Deckly says that what it saved belongs to another copy.**
 Deckly gives what a plugin saved only to copies from where it was saved: a
 development link, a copy installed by hand, a changed copy you kept, or one
 Marketplace publisher. After you link a plugin you also installed (or the
-other way round), the new copy waits for you: choose **Let This Copy Use
-the Keys' Settings** in the key's settings, in the plugin's form or in its
-menu in the plugin list. It then gets the settings of its keys, and starts
-without secrets and global settings, which you enter again. The other
-copy's stay kept for it. Rebuilding a linked plugin, or installing a newer
-version by hand over one installed by hand, does not ask.
+other way round), the new copy waits for you: choose **Let This Copy Use the
+Keys' Settings** in the key's settings, in the plugin's form or in its menu
+in the plugin list. It then gets the settings of its keys, and starts
+without secrets and global settings, which you enter again. The other copy's
+are kept for its return, except that a changed copy you kept never comes
+back: what it saved stays on disk, unused. Rebuilding a linked plugin, or
+installing a newer version by hand over one installed by hand, does not ask.
 
 **An installed plugin does not start: "its files changed since Deckly
 installed it".**

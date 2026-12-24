@@ -299,7 +299,10 @@ Install records and saved settings by origin (T18):
   `dll`, `so`, `dylib`, `node`, `js`, `html`, `py`, `sh`, ...; the list is
   `CODE_EXTENSIONS`), a `package.json`, `*.deps.json` or
   `*.runtimeconfig.json`, or a file that starts like a program or with
-  `#!`. Everything else in such a copy may change: it may have been recorded
+  `#!`. A WebView2 data folder (`<program>.exe.WebView2`, the default name,
+  next to that program) is left out whole, because the browser replaces
+  scripts and libraries of its own in it. Everything else in such a copy may
+  change: it may have been recorded
   from a folder the plugin had already run in, where nothing tells a shipped
   data file from a log, a cache or a settings file of the plugin's own.
 - Names are recorded as the folder lists them, so a manifest that spells its
@@ -333,14 +336,14 @@ Install records and saved settings by origin (T18):
   looked at, because plugins write logs and caches into their folder (a
   program that loads extra files by name, such as a Windows program and a
   new DLL, can be swayed by them); neither are data files of a copy that is
-  not from the Marketplace, among them archives, compiled Python (`.pyc`)
-  and .NET `.config` files; a file other than the manifest and program whose
-  size and time were put back after a change passes; a program running as
-  the user can rewrite the record too; a change between the check and the
-  start runs. File names that are not valid text and symbolic links are not
-  recorded (installs copy regular files only). A plugin that rewrites its
-  own code, or a Marketplace plugin that rewrites any file it shipped with,
-  is refused at its next start.
+  not from the Marketplace, among them archives, compiled Python (`.pyc`),
+  .NET `.config` files and WebView2 data folders; a file other than the
+  manifest and program whose size and time were put back after a change
+  passes; a program running as the user can rewrite the record too; a change
+  between the check and the start runs. File names that are not valid text
+  and symbolic links are not recorded (installs copy regular files only). A
+  plugin that rewrites its own code, or a Marketplace plugin that rewrites
+  any file it shipped with, is refused at its next start.
 - Measured 2026-12-24 (release build, Linux, one run each, files in the
   page cache; `measure_check` in `provenance.rs`, ignored by default). A
   bundled plugin (53 files, 3 MB): check 1.5 ms, recording at install 2 ms.
@@ -356,12 +359,16 @@ Install records and saved settings by origin (T18):
 - What a plugin saved belongs to (plugin id, origin): its secrets, its
   global settings and the settings of its keys, for Stream Deck plugins and
   Deckly plugins alike. `secret-access.json` in the data folder says which
-  origin of each plugin may use them. The first origin to ask is allowed.
+  origin of each plugin may use them. The first origin to ask is allowed,
+  but never a changed copy the user kept.
   A copy from another origin starts, but is told of its keys with empty
-  settings (`Host::set_settings_gate`, and the settings filter for Deckly
+  settings (`Host::start_gated`, and the settings filter for Deckly
   plugins), gets empty global settings, and nothing it sends to be saved is
   stored. The plugin list and the key's settings say so and offer "Let This
-  Copy Use the Keys' Settings", which restarts the plugin.
+  Copy Use the Keys' Settings", which restarts the plugin. Whether a process
+  got settings is decided when it starts (`withheld` in `HostEvent`): until
+  the restart, what it or its settings page saves is still refused, since it
+  comes from the empty settings it was given.
 - Secrets and global settings are kept for each origin under names of its
   own: secrets as `<scope>/<id>`, global settings in
   `plugin-data/by-origin/<plugin id>.d/<scope>.json` (scope `manual`,
@@ -390,6 +397,9 @@ Install records and saved settings by origin (T18):
   settings without a question (never the secrets): Deckly cannot tell those
   from the keys of an imported profile waiting for their plugin. A plugin
   run as the user can also read Deckly's files directly.
+- Each changed copy the user keeps gets a new id, so what such a copy saved
+  is out of reach for good once it is replaced or changed again. Its secrets
+  stay in the secret store, and its global settings on disk and in backups.
 - A backup holds the global settings of every origin, under the same names,
   and no secrets or record of origins. Restored plugins are manual copies
   and get what a manual copy saved.

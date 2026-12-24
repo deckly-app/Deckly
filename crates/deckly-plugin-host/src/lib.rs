@@ -129,16 +129,21 @@ pub enum HostEvent {
     /// A plugin registered: tell it about the devices and its visible keys.
     Started(String),
     /// `origin` is that of the copy that sent it, which may no longer run
-    /// by the time the event is handled.
+    /// by the time the event is handled. `withheld` when the process that
+    /// sent it was started without the plugin's settings: what it saves
+    /// comes from empty ones, even if the copy was allowed them since.
     Command {
         plugin: String,
         origin: Option<Origin>,
+        withheld: bool,
         command: Command,
     },
     /// From the open property inspector, which belongs to `instance`.
+    /// `withheld` when it, or its plugin, was started without settings.
     InspectorCommand {
         plugin: String,
         origin: Option<Origin>,
+        withheld: bool,
         instance: Instance,
         command: Command,
     },
@@ -149,6 +154,8 @@ pub enum HostEvent {
 struct OpenInspector {
     plugin: String,
     origin: Option<Origin>,
+    /// Opened without the key's settings.
+    withheld: bool,
     instance: Instance,
     token: String,
 }
@@ -264,6 +271,25 @@ fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
 impl Host {
     /// Starts the WebSocket server and every installed plugin.
     pub fn start(config: Config, events: Sender<HostEvent>) -> std::io::Result<Self> {
+        Self::start_with(config, events, None)
+    }
+
+    /// [`Host::start`], with what decides whether a copy gets the settings
+    /// in the events for it and its property inspector. It is asked at each
+    /// start of a plugin too, so it is there before the first one.
+    pub fn start_gated(
+        config: Config,
+        events: Sender<HostEvent>,
+        gate: SettingsGate,
+    ) -> std::io::Result<Self> {
+        Self::start_with(config, events, Some(gate))
+    }
+
+    fn start_with(
+        config: Config,
+        events: Sender<HostEvent>,
+        gate: Option<SettingsGate>,
+    ) -> std::io::Result<Self> {
         std::fs::create_dir_all(&config.plugins_dir)?;
         std::fs::create_dir_all(&config.logs_dir)?;
         install::clean(&config.plugins_dir);
@@ -275,7 +301,10 @@ impl Host {
                 .unwrap_or_else(|p| p.into_inner())
                 .send(Ctl::Server(e));
         })?;
-        let shared = Arc::new(Mutex::new(Shared::default()));
+        let shared = Arc::new(Mutex::new(Shared {
+            gate,
+            ..Shared::default()
+        }));
         let host = Self {
             ctl,
             shared: shared.clone(),
@@ -373,12 +402,6 @@ impl Host {
     /// Deckly plugin.
     pub fn set_settings_filter(&self, filter: SettingsFilter) {
         lock(&self.shared).filter = Some(filter);
-    }
-
-    /// Sets what decides whether a Stream Deck plugin's copy, or its
-    /// property inspector, gets the settings in an event.
-    pub fn set_settings_gate(&self, gate: SettingsGate) {
-        lock(&self.shared).gate = Some(gate);
     }
 
     /// Sends a protocol message to a running Deckly plugin; false when it
@@ -729,6 +752,9 @@ struct Slot {
     retry_at: Option<Instant>,
     /// Where the copy started last came from.
     origin: Option<Origin>,
+    /// Whether it was started without the plugin's settings. Allowing it
+    /// later does not change that for the running process.
+    withheld: bool,
 }
 
 /// A plugin whose new copy is in place but has not started yet. Until then
@@ -1353,8 +1379,10 @@ impl Supervisor {
     /// Stops a plugin and starts it again; a development plugin from a
     /// fresh copy of its folder.
     fn restart(&mut self, id: &str) {
-        if !self.is_linked(id) && self.stuck.iter().any(|(r, _)| r.id() == id) {
-            // Tries to put its files right, and starts it if that works.
+        let stuck = self.stuck.iter().any(|(r, _)| r.id() == id);
+        if !self.is_linked(id) && (stuck || self.manifest(id).is_none()) {
+            // Tries to put its files right, or finds them put right (a copy
+            // refused for changed files), and starts it if that works.
             self.rescan();
             return;
         }
@@ -1431,8 +1459,11 @@ impl Supervisor {
     }
 
     fn launch(&mut self, id: &str) {
-        let slot = self.slots.entry(id.to_owned()).or_default();
-        slot.retry_at = None;
+        if let Some(slot) = self.slots.get_mut(id) {
+            slot.retry_at = None;
+        }
+        // Without a manifest no slot either: one would keep a rescan from
+        // starting the plugin once its files are right.
         let Some((dir, manifest)) = self.manifest(id) else {
             return;
         };
@@ -1443,7 +1474,11 @@ impl Supervisor {
         if let Some(p) = lock(&self.shared).plugins.iter_mut().find(|p| p.id == id) {
             p.provenance = Some(provenance);
         }
-        self.slots.entry(id.to_owned()).or_default().origin = Some(origin.clone());
+        let gate = lock(&self.shared).gate.clone();
+        let withheld = !may_have_settings(gate, id, Some(&origin));
+        let slot = self.slots.entry(id.to_owned()).or_default();
+        slot.origin = Some(origin.clone());
+        slot.withheld = withheld;
         if let Some(deckly) = manifest.deckly.clone() {
             self.launch_pipe(id, &dir, &deckly, origin);
             return;
@@ -1657,6 +1692,11 @@ impl Supervisor {
         self.slots.get(id).and_then(|s| s.origin.clone())
     }
 
+    /// Whether the copy of a plugin started last got none of its settings.
+    fn withheld(&self, id: &str) -> bool {
+        self.slots.get(id).is_none_or(|s| s.withheld)
+    }
+
     /// Whether `token` belongs to the running copy of plugin `id`.
     fn is_current(&self, id: &str, token: &str) -> bool {
         self.slots
@@ -1710,6 +1750,7 @@ impl Supervisor {
                     Ok(Some(command)) => self.emit(HostEvent::Command {
                         plugin: id.to_owned(),
                         origin: self.origin_of(id),
+                        withheld: self.withheld(id),
                         command,
                     }),
                     Ok(None) => {}
@@ -1978,6 +2019,10 @@ impl Supervisor {
                     if debug() {
                         self.note(&plugin, &format!("<- inspector {text}"));
                     }
+                    let page_withheld = lock(&self.shared)
+                        .inspector
+                        .as_ref()
+                        .is_none_or(|i| i.withheld);
                     match protocol::parse_command(&text) {
                         Ok(Command::SendToPlugin { payload, .. }) => {
                             let msg = protocol::forward(
@@ -1990,6 +2035,7 @@ impl Supervisor {
                         }
                         Ok(command) => self.emit(HostEvent::InspectorCommand {
                             origin: self.origin_of(&plugin),
+                            withheld: page_withheld,
                             plugin,
                             instance,
                             command,
@@ -2022,6 +2068,7 @@ impl Supervisor {
                     }
                     Ok(command) => self.emit(HostEvent::Command {
                         origin: self.origin_of(&id),
+                        withheld: self.withheld(&id),
                         plugin: id,
                         command,
                     }),
@@ -2115,7 +2162,10 @@ impl Supervisor {
         }
         let origin = self.origin_of(&id);
         let gate = lock(&self.shared).gate.clone();
-        if !may_have_settings(gate, &id, origin.as_ref()) {
+        // A page opened between the permission and the restart waits for the
+        // restart like its plugin.
+        let withheld = self.withheld(&id) || !may_have_settings(gate, &id, origin.as_ref());
+        if withheld {
             instance.settings = serde_json::json!({});
         }
         let token = uuid::Uuid::new_v4().simple().to_string();
@@ -2155,6 +2205,7 @@ impl Supervisor {
                 lock(&self.shared).inspector = Some(OpenInspector {
                     plugin: id,
                     origin,
+                    withheld,
                     instance,
                     token,
                 });

@@ -250,7 +250,8 @@ impl Access {
 
     /// The scope of an owner's secrets: `Ok(None)` for names without one.
     /// The first origin to ask is allowed, unless the plugin has global
-    /// settings from before origins were told apart: those are another's.
+    /// settings from before origins were told apart: those are another's. So
+    /// is all a changed copy the user kept finds, which is never the first.
     fn scope(&mut self, owner: Owner<'_>, ask: bool) -> Result<Option<String>, String> {
         if let Some(why) = &self.broken {
             return Err(format!(
@@ -267,7 +268,9 @@ impl Access {
             Some(allowed) => allowed.clone(),
             // Nowhere to remember a choice: only what was always allowed.
             None if !remembered => grant.legacy().to_owned(),
-            None if key != grant.legacy() && crate::plugins::has_older_global(owner.plugin) => {
+            None if matches!(origin, Origin::Kept { .. })
+                || (key != grant.legacy() && crate::plugins::has_older_global(owner.plugin)) =>
+            {
                 grant.legacy().to_owned()
             }
             None if !ask => key.clone(),
@@ -386,9 +389,10 @@ fn access() -> &'static Arc<Mutex<Access>> {
 /// What the button that calls [`allow`] says.
 pub const ALLOW: &str = "Let This Copy Use the Keys' Settings";
 /// What it does, in full.
-pub const ALLOW_WHY: &str = "Once allowed, this copy gets the settings of all the plugin's keys, with anything \
-     private another copy saved in them, such as a login. The plugin's secrets and shared \
-     settings are not passed on: enter them again. They stay kept for the other copy.";
+pub const ALLOW_WHY: &str = "Once allowed, this copy gets the settings of all the plugin's keys, \
+     with anything private another copy saved in them, such as a login. The plugin's secrets \
+     and shared settings are not passed on: enter them again. Those of other copies are not \
+     deleted.";
 
 /// Why a copy of a plugin gets nothing the plugin saved; `None` when it does
 /// (or will, as the first to ask).
@@ -1286,6 +1290,12 @@ mod tests {
         );
         assert!(vault.withheld(one).is_some());
         assert!(vault.get(one, "a").is_err());
+        // Even when no copy has asked yet: the keys may hold settings.
+        let unasked = Owner::new("com.example.unasked", one.origin);
+        assert!(vault.withheld(unasked).is_some());
+        let mut settings = json!({"token": "t"});
+        send(vault, unasked, &mut settings);
+        assert_eq!(settings, json!({}));
         vault.allow(one).unwrap();
         assert_eq!(vault.get(one, "a").unwrap(), None);
         assert!(vault.withheld(two).unwrap().contains("earlier"));

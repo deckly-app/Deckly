@@ -35,6 +35,9 @@
 //! - Data files of a copy that is not from the Marketplace: pictures,
 //!   settings, archives, compiled Python (`.pyc`), .NET `.config` files. A
 //!   program can be swayed by what it reads from them.
+//! - What a program of such a copy keeps in its WebView2 folder
+//!   (`<program>.exe.WebView2` next to it): the browser replaces scripts
+//!   and libraries of its own in there.
 //! - A file other than the manifest and the program that was changed while
 //!   its size and modification time were put back passes.
 //! - The record is as safe as the user's own files: a program running as
@@ -396,6 +399,19 @@ fn scan(dir: &Path, bind: &Bind<'_>) -> Result<Vec<File>, String> {
     Ok(files)
 }
 
+/// Whether the folder `name` in `dir` is where WebView2 keeps the browser
+/// data of a program next to it: by default `<program>.exe.WebView2`
+/// (learn.microsoft.com/microsoft-edge/webview2/concepts/user-data-folder).
+/// The browser downloads and replaces scripts and libraries of its own in
+/// there.
+fn is_webview_data(dir: &Path, name: &str) -> bool {
+    let name = name.to_lowercase();
+    name.strip_suffix(".webview2")
+        .filter(|program| program.ends_with(".exe"))
+        .and_then(|program| on_disk(dir, program))
+        .is_some_and(|program| dir.join(program).is_file())
+}
+
 fn walk(
     dir: &Path,
     prefix: &str,
@@ -426,6 +442,12 @@ fn walk(
             format!("{prefix}/{name}")
         };
         if kind.is_dir() {
+            if let Bind::Code(named) = bind
+                && is_webview_data(dir, &name)
+                && !named.iter().any(|n| n.starts_with(&format!("{rel}/")))
+            {
+                continue;
+            }
             walk(&path, &rel, depth + 1, bind, seen, files)?;
         } else if kind.is_file() {
             *seen += 1;
@@ -912,6 +934,32 @@ mod tests {
             store.check("com.example.p", &dir, &manifest),
             Verdict::Changed(_)
         ));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Regression: the browser's own scripts and libraries in there were
+    /// bound, and its next update stopped the plugin.
+    #[test]
+    fn browser_data_next_to_a_program_is_not_bound() {
+        let root = temp("webview");
+        let (dir, manifest) = plugin(&root);
+        std::fs::write(dir.join("bin/Tool.exe"), b"MZ").unwrap();
+        for folder in ["bin/Tool.exe.WebView2", "Other.exe.WebView2"] {
+            let folder = dir.join(folder).join("EBWebView/Component/1.0");
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("x.dll"), b"MZ").unwrap();
+        }
+        let holds = |origin: &Origin, folder: &str| {
+            let copy = record(&dir, &manifest, origin, None).unwrap();
+            copy.files.iter().any(|f| f.0.starts_with(folder))
+        };
+        assert!(holds(&Origin::Manual, "bin/Tool.exe"));
+        assert!(!holds(&Origin::Manual, "bin/Tool.exe.WebView2/"));
+        // Only next to its program, so the name alone hides no code.
+        assert!(holds(&Origin::Manual, "Other.exe.WebView2/"));
+        // A verified package is bound as it was shipped.
+        let acme = Origin::marketplace("acme").unwrap();
+        assert!(holds(&acme, "bin/Tool.exe.WebView2/"));
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -509,14 +509,24 @@ impl Worker {
             HostEvent::Command {
                 plugin,
                 origin,
+                withheld,
                 command,
-            } => self.command(&plugin, origin.as_ref(), command),
+            } => {
+                if !self.refuses(&plugin, origin.as_ref(), withheld, &command) {
+                    self.command(&plugin, origin.as_ref(), command);
+                }
+            }
             HostEvent::InspectorCommand {
                 plugin,
                 origin,
+                withheld,
                 instance,
                 command,
-            } => self.inspector_command(&plugin, origin.as_ref(), &instance, command),
+            } => {
+                if !self.refuses(&plugin, origin.as_ref(), withheld, &command) {
+                    self.inspector_command(&plugin, origin.as_ref(), &instance, command);
+                }
+            }
         }
     }
 
@@ -626,20 +636,28 @@ impl Worker {
     }
 
     /// Whether a command would store settings from a copy that may not have
-    /// the plugin's. Such a copy got empty ones, and storing what it makes
-    /// of them would lose the other copy's.
-    fn refuses(&mut self, plugin: &str, origin: Option<&Origin>, command: &Command) -> bool {
+    /// the plugin's, or from a process started (`withheld`) before the copy
+    /// was allowed them. It got empty ones, and storing what it makes of
+    /// them would lose the ones there are.
+    fn refuses(
+        &mut self,
+        plugin: &str,
+        origin: Option<&Origin>,
+        withheld: bool,
+        command: &Command,
+    ) -> bool {
         let stores = matches!(
             command,
             Command::SetSettings { .. } | Command::SetGlobalSettings { .. }
         );
-        if !stores || secrets::may_use(secrets::Owner::new(plugin, origin)) {
+        if !stores || (!withheld && secrets::may_use(secrets::Owner::new(plugin, origin))) {
             return false;
         }
         if self.refused.insert(plugin.to_owned()) {
             self.log(
                 plugin,
-                "its settings are not stored until you let this copy use the keys' settings",
+                "its settings are not stored until you let this copy use the keys' settings \
+                 and it has started again",
             );
         }
         true
@@ -648,9 +666,6 @@ impl Worker {
     /// `origin` is that of the copy that sent the command: the settings and
     /// secrets in what it sends are that copy's.
     fn command(&mut self, plugin: &str, origin: Option<&Origin>, command: Command) {
-        if self.refuses(plugin, origin, &command) {
-            return;
-        }
         let owner = secrets::Owner::new(plugin, origin);
         match command {
             Command::SetTitle {
@@ -897,9 +912,6 @@ impl Worker {
         instance: &Instance,
         command: Command,
     ) {
-        if self.refuses(plugin, origin, &command) {
-            return;
-        }
         let owner = secrets::Owner::new(plugin, origin);
         let context = &instance.context;
         match command {
@@ -1497,17 +1509,36 @@ mod tests {
             let s = runtime::lock(&w.state);
             s.key_at(&key).unwrap().settings
         };
-        let save = |w: &mut Worker, origin: &Origin, token: &str| {
+        // `withheld`: from a process started without settings.
+        let save = |w: &mut Worker, origin: &Origin, withheld: bool, token: &str| {
             let settings = json!({"token": token});
             let command = Command::SetGlobalSettings {
                 settings: settings.clone(),
             };
-            w.command(plugin, Some(origin), command);
+            let sent = |command| HostEvent::Command {
+                plugin: plugin.into(),
+                origin: Some(origin.clone()),
+                withheld,
+                command,
+            };
+            w.handle(sent(command));
             let command = Command::SetSettings {
                 context: key.clone(),
-                settings,
+                settings: settings.clone(),
             };
-            w.command(plugin, Some(origin), command);
+            w.handle(sent(command));
+            // And from its settings page.
+            let instance = {
+                let s = runtime::lock(&w.state);
+                s.instance(&key, &s.key_at(&key).unwrap())
+            };
+            w.handle(HostEvent::InspectorCommand {
+                plugin: plugin.into(),
+                origin: Some(origin.clone()),
+                withheld,
+                instance,
+                command: Command::SetGlobalSettings { settings },
+            });
         };
         let acme = Origin::marketplace("acme").unwrap();
         let old = secrets::Owner::new(plugin, Some(&Origin::Manual));
@@ -1516,12 +1547,12 @@ mod tests {
         // The copy that was there before goes on with the file from before.
         store_global(old, &json!({"token": "before"})).unwrap();
         assert!(has_older_global(plugin));
-        save(&mut worker, &Origin::Manual, "old");
+        save(&mut worker, &Origin::Manual, false, "old");
         assert_eq!(load_global(old), json!({"token": "old"}));
         assert_eq!(key_settings(&worker), json!({"token": "old"}));
 
         assert_eq!(load_global(new), json!({}));
-        save(&mut worker, &acme, "new");
+        save(&mut worker, &acme, true, "new");
         assert_eq!(load_global(old), json!({"token": "old"}));
         assert_eq!(key_settings(&worker), json!({"token": "old"}));
 
@@ -1530,11 +1561,21 @@ mod tests {
         secrets::allow(new).unwrap();
         assert_eq!(load_global(new), json!({}));
         assert_eq!(load_global(old), json!({}));
-        save(&mut worker, &acme, "new");
+        // Until it restarts, it still works with the empty settings it got.
+        save(&mut worker, &acme, true, "too soon");
+        assert_eq!(load_global(new), json!({}));
+        assert_eq!(key_settings(&worker), json!({"token": "old"}));
+        save(&mut worker, &acme, false, "new");
         assert_eq!(load_global(new), json!({"token": "new"}));
         assert_eq!(key_settings(&worker), json!({"token": "new"}));
+        // What the first copy sent before it was replaced comes too late.
+        save(&mut worker, &Origin::Manual, false, "late");
+        assert_eq!(key_settings(&worker), json!({"token": "new"}));
+        // The same when that copy comes back.
         secrets::allow(old).unwrap();
+        save(&mut worker, &Origin::Manual, true, "too soon");
         assert_eq!(load_global(old), json!({"token": "old"}));
+        assert_eq!(key_settings(&worker), json!({"token": "new"}));
         worker.host.shutdown();
     }
 
