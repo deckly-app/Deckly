@@ -139,7 +139,7 @@ impl Window {
         };
         let concerns = details.map(|d| self.manager.review(copy, plugin, d));
         let review = concerns.as_ref().is_some_and(|c| !c.is_empty());
-        let blocked = self.blocked().or_else(|| match &self.details {
+        let blocked = self.blocked().or(match &self.details {
             Some((_, Slot::Ready(_))) => None,
             Some((_, Slot::Failed(_))) => {
                 Some("What this version declares could not be loaded, so it cannot be compared.")

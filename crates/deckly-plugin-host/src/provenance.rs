@@ -585,7 +585,7 @@ pub(crate) fn record(
 #[derive(Debug, PartialEq)]
 pub(crate) enum Verdict {
     /// One of the recorded copies, and how many copies the record holds.
-    Same(Copy, usize),
+    Same(Box<Copy>, usize),
     /// Nothing recorded for this plugin.
     Unrecorded,
     /// The files differ from every recorded copy; why, in plain words.
@@ -778,7 +778,7 @@ impl Store {
         let mut first_why = None;
         for (i, copy) in copies.iter().enumerate().rev() {
             match compare(dir, manifest, copy) {
-                Ok(None) => return Verdict::Same(copy.clone(), copies.len()),
+                Ok(None) => return Verdict::Same(Box::new(copy.clone()), copies.len()),
                 Ok(Some(fresh)) => {
                     let mut updated = copies.clone();
                     if let Some(slot) = updated.get_mut(i) {
@@ -786,7 +786,7 @@ impl Store {
                     }
                     // Only a quicker next check depends on this.
                     let _ = self.write(id, &updated);
-                    return Verdict::Same(fresh, copies.len());
+                    return Verdict::Same(Box::new(fresh), copies.len());
                 }
                 Err(why) => {
                     first_why.get_or_insert(why);
@@ -914,7 +914,7 @@ mod tests {
         store.push("com.example.p", copy.clone()).unwrap();
         assert_eq!(
             store.check("com.example.p", &dir, &manifest),
-            Verdict::Same(copy.clone(), 1)
+            Verdict::Same(Box::new(copy.clone()), 1)
         );
         assert_eq!(
             copy.provenance().unwrap(),
