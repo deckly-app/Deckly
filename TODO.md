@@ -39,7 +39,12 @@ Planned features, chosen by the project owner on 2026-11-02.
 
 ## Actions
 
-- [ ] Close
+- [x] Close
+      Done: closes an application's windows as their close button would, or
+      ends a program that has none. Official Close keys are imported. GNOME
+      on Wayland lets Deckly close only XWayland windows; other programs get
+      the request to end there. Force quit, which the official action has
+      too, is not built.
 - [ ] Hotkey Switch
 - [ ] Timer
 - [ ] Play Audio
