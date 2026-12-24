@@ -21,6 +21,7 @@ Commands:
   validate        Check the plugin folder and start the plugin once
   pack            Validate, then make target/deckly/<id>-<version>-<target>.decklyPlugin
   release [bump]  Preview a new version, then release it on your GitHub repository
+  publish         Preview a finished release, then submit it to the Marketplace
   log             Print the plugin's log (-f to follow it)
   doctor          Say what this computer has and lacks for making plugins
   help [command]  Show this, or a command's options
@@ -84,6 +85,33 @@ each approval that is needed.
                                   Create this public repository and publish the
                                   files and history in the preview
   --approve-release <version>     Commit, tag and push this version
+  -p, --package <name>            The plugin's package, in a workspace with several
+";
+
+const PUBLISH_HELP: &str = "\
+deckly-cli publish [options]
+
+Proposes a release that is finished on GitHub to the Deckly Marketplace. Run
+`deckly-cli release` first; approving a release is not approving this.
+
+It takes the version in Cargo.toml, downloads its package from the GitHub
+release, checks it, and reads the listing (marketplace/) at the released
+commit. Files that are not in that commit are never used. Then it shows the
+exact record and images, the change since the last published version, and
+where they go. Until you approve, nothing changes on GitHub.
+
+After approval it pushes to one branch of your own fork of the registry and
+opens a pull request, or updates the one you have open for this plugin. All
+of that is public. A maintainer reviews it before anything is listed.
+
+It uses your gh login (gh auth login) and never asks for a token. If it is
+interrupted, run it again: it looks at what is there and continues.
+
+Without a terminal it asks nothing and changes nothing, unless the flag
+gives the approval.
+
+  --dry-run                       Check and preview, then stop
+  --approve-submission <version>  Submit this version, as in the preview
   -p, --package <name>            The plugin's package, in a workspace with several
 ";
 
@@ -267,6 +295,13 @@ pub struct ReleaseArgs {
     pub dry_run: bool,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct PublishArgs {
+    pub package: Option<String>,
+    pub approve_submission: Option<semver::Version>,
+    pub dry_run: bool,
+}
+
 #[derive(Debug)]
 pub enum Command {
     Help(String),
@@ -286,6 +321,7 @@ pub enum Command {
     Doctor(Common),
     MarketplaceInit(Common),
     Release(ReleaseArgs),
+    Publish(PublishArgs),
     Validate {
         common: Common,
         start: bool,
@@ -307,6 +343,7 @@ fn help_for(command: &str) -> Result<String, String> {
     let (usage, extra) = match command {
         "create" | "new" => return Ok(CREATE_HELP.to_owned()),
         "release" => return Ok(RELEASE_HELP.to_owned()),
+        "publish" => return Ok(PUBLISH_HELP.to_owned()),
         "dev" => (
             "deckly-cli dev [options]\n\nBuilds the plugin, links it into Deckly and restarts it there; then\n\
              rebuilds and restarts it on every save of src/, assets/ or Cargo.toml,\n\
@@ -394,6 +431,9 @@ fn parse_inner(mut p: Parser) -> Result<Command, lexopt::Error> {
     if command == "release" {
         return parse_release(p);
     }
+    if command == "publish" {
+        return parse_publish(p);
+    }
     help_for(&command).map_err(lexopt::Error::from)?;
     let mut common = Common::default();
     let mut positional: Option<String> = None;
@@ -479,13 +519,7 @@ fn parse_release(mut p: Parser) -> Result<Command, lexopt::Error> {
                 a.approve_repository = Some(repository(p.value()?)?);
             }
             Arg::Long("approve-release") => {
-                let v = string(p.value()?)?;
-                let version = semver::Version::parse(&v).map_err(|_| {
-                    lexopt::Error::from(format!(
-                        "--approve-release takes the version in the preview, such as 0.0.2, not {v:?}"
-                    ))
-                })?;
-                a.approve_release = Some(version);
+                a.approve_release = Some(approved("--approve-release", p.value()?)?);
             }
             Arg::Value(v) if a.bump.is_none() => {
                 let v = string(v)?;
@@ -499,6 +533,34 @@ fn parse_release(mut p: Parser) -> Result<Command, lexopt::Error> {
         }
     }
     Ok(Command::Release(a))
+}
+
+/// The version that an approval is for.
+fn approved(flag: &str, value: OsString) -> Result<semver::Version, lexopt::Error> {
+    let v = string(value)?;
+    semver::Version::parse(&v).map_err(|_| {
+        lexopt::Error::from(format!(
+            "{flag} takes the version in the preview, such as 0.0.2, not {v:?}"
+        ))
+    })
+}
+
+fn parse_publish(mut p: Parser) -> Result<Command, lexopt::Error> {
+    let mut a = PublishArgs::default();
+    while let Some(arg) = p.next()? {
+        match arg {
+            Arg::Short('h') | Arg::Long("help") => {
+                return Ok(Command::Help(PUBLISH_HELP.to_owned()));
+            }
+            Arg::Short('p') | Arg::Long("package") => a.package = Some(string(p.value()?)?),
+            Arg::Long("dry-run") => a.dry_run = true,
+            Arg::Long("approve-submission") => {
+                a.approve_submission = Some(approved("--approve-submission", p.value()?)?);
+            }
+            other => return Err(other.unexpected()),
+        }
+    }
+    Ok(Command::Publish(a))
 }
 
 fn parse_create(mut p: Parser) -> Result<Command, lexopt::Error> {
@@ -627,6 +689,24 @@ mod tests {
             &["release", "--approve-release", "patch"],
             &["release", "--approve-repository", "clock"],
             &["release", "patch", "minor"],
+        ] {
+            assert!(parse_str(wrong).is_err(), "{wrong:?}");
+        }
+    }
+
+    #[test]
+    fn a_submission_has_an_approval_of_its_own() {
+        let Ok(Command::Publish(a)) = parse_str(&["publish", "--approve-submission", "0.0.2"])
+        else {
+            panic!("publish");
+        };
+        assert_eq!(a.approve_submission, Some(semver::Version::new(0, 0, 2)));
+        for wrong in [
+            &["publish", "--approve-release", "0.0.2"][..],
+            &["publish", "--yes"],
+            &["publish", "0.0.2"],
+            &["publish", "--approve-submission", "latest"],
+            &["release", "patch", "--approve-submission", "0.0.2"],
         ] {
             assert!(parse_str(wrong).is_err(), "{wrong:?}");
         }

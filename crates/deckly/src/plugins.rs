@@ -1482,9 +1482,11 @@ mod tests {
             .args(["--exact", "plugins::tests::on_a_small_file_limit"])
             .args(["--ignored", "--nocapture"])
             .env("DECKLY_SMALL_FILE_LIMIT", "1")
-            .status()
+            // Not inherited: when this output goes to a file that is over
+            // the limit already, the other process could not write there.
+            .output()
             .unwrap();
-        assert!(done.success());
+        assert!(done.status.success(), "{done:?}");
     }
 
     #[test]

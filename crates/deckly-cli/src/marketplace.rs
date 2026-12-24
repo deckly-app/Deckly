@@ -1,5 +1,6 @@
 //! Local, author-supplied fields from the Marketplace registry release record.
 //! Identity comes from the plugin. No remote, release or review is implied.
+//! `publish` completes them to the whole record with `Listing::record`.
 
 use deckly_plugin_protocol::Manifest;
 use semver::Version;
@@ -167,7 +168,7 @@ fn list<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
 
 #[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
-struct Listing {
+pub struct Listing {
     summary: String,
     description: String,
     #[serde(deserialize_with = "categories")]
@@ -241,7 +242,7 @@ struct Image {
     redistributable: bool,
 }
 
-fn read_file(path: &Path, max: u64) -> Result<Vec<u8>, String> {
+pub fn read_file(path: &Path, max: u64) -> Result<Vec<u8>, String> {
     let metadata = unlinked(path).map_err(|e| e.to_string())?;
     if !metadata.is_file() {
         return Err("expected a regular file, not a link".into());
@@ -292,7 +293,7 @@ fn install_draft(dir: &Path, path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-const RECORD_LIMIT: u64 = 256 * 1024;
+pub const RECORD_LIMIT: u64 = 256 * 1024;
 
 fn read_listing(path: &Path) -> Result<Listing, String> {
     let bytes =
@@ -312,6 +313,14 @@ pub fn validate(project: &Path, manifest: &Manifest) -> Result<(), String> {
     println!(
         "Not checked (requires a published release): publisher identity, v<version> tag, source revision, package hashes, sizes, target coverage and final release record size."
     );
+    check(project, manifest)?;
+    println!("Local Marketplace checks passed.");
+    Ok(())
+}
+
+/// Reads and checks the listing in the folder of a project. Problems are
+/// printed.
+pub fn check(project: &Path, manifest: &Manifest) -> Result<Listing, String> {
     let dir = project.join("marketplace");
     let listing = directory(&dir)
         .and_then(|()| read_listing(&dir.join("listing.json")))
@@ -330,8 +339,191 @@ pub fn validate(project: &Path, manifest: &Manifest) -> Result<(), String> {
     if report.errors > 0 {
         return Err(format!("fix {} local Marketplace error(s)", report.errors));
     }
-    println!("Local Marketplace checks passed.");
-    Ok(())
+    Ok(listing)
+}
+
+/// One image of a listing, as the registry records it.
+pub struct Picture {
+    /// Its name in the registry.
+    pub file: String,
+    pub bytes: Vec<u8>,
+    pub sha256: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// What a finished release adds to a listing.
+pub struct Facts<'a> {
+    pub manifest: &'a Manifest,
+    pub repository: &'a str,
+    pub revision: &'a str,
+    /// The package's address, size and SHA-256.
+    pub url: &'a str,
+    pub bytes: u64,
+    pub sha256: &'a str,
+}
+
+/// The lowercase SHA-256 of `bytes`.
+pub fn sha256(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::digest(bytes);
+    hash.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+impl Listing {
+    fn images(&self) -> impl Iterator<Item = &Image> {
+        let media = &self.media;
+        std::iter::once(&media.icon)
+            .chain(&media.screenshots)
+            .chain(&media.banner)
+    }
+
+    /// Every target, of all packages.
+    pub fn targets(&self) -> BTreeSet<&str> {
+        let targets = self.packages.iter().flat_map(|p| &p.targets);
+        targets.map(|t| t.target.as_str()).collect()
+    }
+
+    /// The images of a listing that passed `check`: the icon, the
+    /// screenshots, the banner.
+    pub fn pictures(&self, project: &Path) -> Result<Vec<Picture>, String> {
+        let dir = project.join("marketplace").join("media");
+        self.images()
+            .map(|image| {
+                let bytes = read_file(&dir.join(&image.file), 5_000_000)?;
+                let (width, height) = check_png(&bytes)?;
+                Ok(Picture {
+                    file: image.file.clone(),
+                    sha256: sha256(&bytes),
+                    bytes,
+                    width,
+                    height,
+                })
+            })
+            .collect()
+    }
+
+    /// The registry's release record, as its file. `pictures` are those of
+    /// this listing, maybe with other names.
+    pub fn record(&self, facts: &Facts, pictures: &[Picture]) -> Result<String, String> {
+        #[derive(serde::Serialize)]
+        struct Record<'a> {
+            id: &'a str,
+            version: &'a str,
+            review: &'a str,
+            name: &'a str,
+            summary: &'a str,
+            description: &'a str,
+            license: &'a str,
+            categories: &'a [String],
+            tags: &'a [String],
+            actions: Vec<Action<'a>>,
+            deckly: &'a Range,
+            protocol: u32,
+            source: Source<'a>,
+            packages: [Released<'a>; 1],
+            changelog: &'a str,
+            access: &'a [Access],
+            paid_services: &'a [String],
+            support_url: &'a str,
+            media: Pictures<'a>,
+        }
+        #[derive(serde::Serialize)]
+        struct Action<'a> {
+            id: &'a str,
+            name: &'a str,
+        }
+        #[derive(serde::Serialize)]
+        struct Source<'a> {
+            repository: &'a str,
+            revision: &'a str,
+        }
+        #[derive(serde::Serialize)]
+        struct Released<'a> {
+            url: &'a str,
+            bytes: u64,
+            sha256: &'a str,
+            targets: Vec<&'a Target>,
+        }
+        #[derive(serde::Serialize)]
+        struct Pictures<'a> {
+            icon: Recorded<'a>,
+            screenshots: Vec<Recorded<'a>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            banner: Option<Recorded<'a>>,
+        }
+        #[derive(serde::Serialize)]
+        struct Recorded<'a> {
+            file: &'a str,
+            sha256: &'a str,
+            bytes: usize,
+            width: u32,
+            height: u32,
+            redistributable: bool,
+        }
+
+        let mut images = self.images().zip(pictures).map(|(image, p)| Recorded {
+            file: &p.file,
+            sha256: &p.sha256,
+            bytes: p.bytes.len(),
+            width: p.width,
+            height: p.height,
+            redistributable: image.redistributable,
+        });
+        let media = Pictures {
+            icon: images.next().ok_or("the listing has no icon")?,
+            screenshots: images.by_ref().take(self.media.screenshots.len()).collect(),
+            banner: images.next(),
+        };
+        let m = facts.manifest;
+        let record = Record {
+            id: &m.id,
+            version: &m.version,
+            review: "pending",
+            name: &m.name,
+            summary: &self.summary,
+            description: &self.description,
+            license: &m.license,
+            categories: &self.categories,
+            tags: &self.tags,
+            actions: m
+                .actions
+                .iter()
+                .map(|a| Action {
+                    id: &a.id,
+                    name: &a.name,
+                })
+                .collect(),
+            deckly: &self.deckly,
+            protocol: m.protocol,
+            source: Source {
+                repository: facts.repository,
+                revision: facts.revision,
+            },
+            // The shared build joins all systems into one file, however the
+            // listing groups them.
+            packages: [Released {
+                url: facts.url,
+                bytes: facts.bytes,
+                sha256: facts.sha256,
+                targets: self.packages.iter().flat_map(|p| &p.targets).collect(),
+            }],
+            changelog: &self.changelog,
+            access: &self.access,
+            paid_services: &self.paid_services,
+            support_url: &self.support_url,
+            media,
+        };
+        let text = serde_json::to_string_pretty(&record).map_err(|e| e.to_string())? + "\n";
+        if text.len() as u64 > RECORD_LIMIT {
+            return Err(format!(
+                "the release record is {} bytes, and the Marketplace takes at most \
+                 {RECORD_LIMIT}; shorten the listing's texts and release a new version",
+                text.len()
+            ));
+        }
+        Ok(text)
+    }
 }
 
 #[derive(Default)]
