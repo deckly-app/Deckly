@@ -1,4 +1,4 @@
-//! Runs `git` and `gh` for `release`. Neither may wait for an answer that
+//! Runs `git` and `gh` for `release` and `publish`. Neither may wait for an answer that
 //! nobody can give: they get no input, prompts are off, and each has a time
 //! limit. Their logins are the author's own; this tool never sees a token.
 
@@ -303,6 +303,13 @@ pub enum Answer {
     NotFound,
 }
 
+/// Who `gh` is logged in as. A name can change hands, the number cannot.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Account {
+    pub login: String,
+    pub id: u64,
+}
+
 /// The author's `gh`, always for github.com.
 pub struct Gh {
     pub dir: PathBuf,
@@ -331,7 +338,7 @@ impl Gh {
         }
         capture(c, Vec::new(), NETWORK).map_err(|e| {
             if e.starts_with("cannot run") {
-                "the GitHub CLI `gh` is needed to release; install it from \
+                "the GitHub CLI `gh` is needed for this; install it from \
                  https://cli.github.com, run `gh auth login`, and run this again"
                     .into()
             } else {
@@ -342,9 +349,20 @@ impl Gh {
 
     /// The name `gh` is logged in as.
     pub fn login(&self) -> Result<String, String> {
-        let out = self.run(&["api", "user", "--jq", ".login"])?;
+        Ok(self.account()?.login)
+    }
+
+    pub fn account(&self) -> Result<Account, String> {
+        let out = self.run(&["api", "user"])?;
         if out.ok {
-            return Ok(clean_line(&out.text()));
+            let user: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+            return match (user["login"].as_str(), user["id"].as_u64()) {
+                (Some(login), Some(id)) => Ok(Account {
+                    login: clean_line(login),
+                    id,
+                }),
+                _ => Err("cannot read GitHub's answer to who you are".into()),
+            };
         }
         let problem = out.problem();
         // gh ends with 4 when it has no login at all.
@@ -370,6 +388,23 @@ impl Gh {
             return Ok(Answer::NotFound);
         }
         Err(format!("GitHub did not answer: {problem}"))
+    }
+
+    /// Asks GitHub to make something. After an error it may still have done
+    /// so: look before asking again.
+    pub fn post(&self, path: &str, fields: &[&str]) -> Result<serde_json::Value, String> {
+        let mut args = vec!["api", "--method", "POST", path];
+        for field in fields {
+            // `true` and `false` become JSON ones, and nothing else is read.
+            let typed = field.ends_with("=true") || field.ends_with("=false");
+            args.extend([if typed { "-F" } else { "-f" }, field]);
+        }
+        let out = self.run(&args)?;
+        if !out.ok {
+            return Err(format!("GitHub refused or did not answer: {}", out.problem()));
+        }
+        serde_json::from_slice(&out.stdout)
+            .map_err(|e| format!("cannot read GitHub's answer: {e}"))
     }
 }
 

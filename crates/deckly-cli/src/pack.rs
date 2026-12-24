@@ -45,6 +45,22 @@ pub fn command(common: &Common, merge: Vec<PathBuf>, out: Option<PathBuf>) -> Re
     Ok(())
 }
 
+/// What a plugin file holds: its manifest and the names of its files.
+pub struct Contents {
+    pub manifest: Manifest,
+    pub files: std::collections::BTreeSet<String>,
+}
+
+/// Reads a plugin file of at most `max` bytes when unpacked. Nothing is
+/// written to disk.
+pub fn contents(path: &Path, max: u64) -> Result<Contents, String> {
+    let (_, manifest, files) = read_file(path, max)?;
+    Ok(Contents {
+        manifest,
+        files: files.into_keys().collect(),
+    })
+}
+
 /// One file in a plugin file: its bytes and whether it is a program.
 struct Entry {
     bytes: Vec<u8>,
@@ -138,7 +154,10 @@ fn write_zip(out: &Path, id: &str, files: &BTreeMap<String, Entry>) -> Result<()
 }
 
 /// Reads a plugin file: its plugin id, manifest and files.
-fn read_file(path: &Path) -> Result<(String, Manifest, BTreeMap<String, Entry>), String> {
+fn read_file(
+    path: &Path,
+    max: u64,
+) -> Result<(String, Manifest, BTreeMap<String, Entry>), String> {
     let name = path.display();
     let file = File::open(path).map_err(|e| format!("cannot open {name}: {e}"))?;
     let mut zip =
@@ -175,11 +194,11 @@ fn read_file(path: &Path) -> Result<(String, Manifest, BTreeMap<String, Entry>),
         }
         let mut bytes = Vec::new();
         (&mut entry)
-            .take(MAX_BYTES - total + 1)
+            .take(max.saturating_sub(total) + 1)
             .read_to_end(&mut bytes)
             .map_err(|e| format!("cannot read {name}: {e}"))?;
         total += bytes.len() as u64;
-        if total > MAX_BYTES {
+        if total > max {
             return Err(format!("{name} is too large"));
         }
         let executable = entry.unix_mode().is_some_and(|m| m & 0o111 != 0);
@@ -204,7 +223,7 @@ fn read_file(path: &Path) -> Result<(String, Manifest, BTreeMap<String, Entry>),
 pub fn merge_files(inputs: &[PathBuf], out: Option<PathBuf>) -> Result<PathBuf, String> {
     let mut merged: Option<(String, Manifest, BTreeMap<String, Entry>)> = None;
     for input in inputs {
-        let (id, manifest, files) = read_file(input)?;
+        let (id, manifest, files) = read_file(input, MAX_BYTES)?;
         let Some((_, all, all_files)) = &mut merged else {
             merged = Some((id, manifest, files));
             continue;
@@ -300,7 +319,7 @@ mod tests {
         let b = root.join("b.decklyPlugin");
         pack(&linux, "com.example.a", &a).unwrap();
         pack(&mac, "com.example.a", &b).unwrap();
-        let (id, m, files) = read_file(&a).unwrap();
+        let (id, m, files) = read_file(&a, MAX_BYTES).unwrap();
         assert_eq!(id, "com.example.a");
         assert_eq!(m.programs.len(), 1);
         assert!(files["bin/x86_64-unknown-linux-gnu/a"].executable);
@@ -308,7 +327,7 @@ mod tests {
 
         let out = merge_files(&[a.clone(), b], None).unwrap();
         assert_eq!(out, root.join("com.example.a-1.0.0.decklyPlugin"));
-        let (_, m, files) = read_file(&out).unwrap();
+        let (_, m, files) = read_file(&out, MAX_BYTES).unwrap();
         assert_eq!(m.programs.len(), 2);
         assert!(files.contains_key("bin/aarch64-apple-darwin/a"));
         assert!(files.contains_key("bin/x86_64-unknown-linux-gnu/a"));

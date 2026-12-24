@@ -21,8 +21,8 @@ use std::process::{Command, Stdio};
 const MAX_CHANGES: usize = 50;
 
 /// Where the release goes.
-struct Target {
-    slug: Slug,
+pub struct Target {
+    pub slug: Slug,
     /// The git remote; `None` when the repository has to be created.
     remote: Option<String>,
     /// Another address that git pushes to, set in its settings.
@@ -31,9 +31,9 @@ struct Target {
 
 /// The branches and tags on GitHub, each with its commit.
 #[derive(Default, PartialEq)]
-struct Refs {
-    heads: BTreeMap<String, String>,
-    tags: BTreeMap<String, String>,
+pub struct Refs {
+    pub heads: BTreeMap<String, String>,
+    pub tags: BTreeMap<String, String>,
 }
 
 /// The author's repository as it is now.
@@ -282,7 +282,7 @@ fn find_target(
              in its Actions tab"
         );
     }
-    let refs = refs(git, &target)?;
+    let refs = known(git, &target)?;
     // An empty repository takes any branch as its first.
     let default = repo["default_branch"].as_str().unwrap_or_default();
     if !refs.heads.is_empty() && default != state.branch {
@@ -297,7 +297,7 @@ fn find_target(
 }
 
 /// The git remote on GitHub, if there is any remote.
-fn remote(git: &Git) -> Result<Option<Target>, String> {
+pub fn remote(git: &Git) -> Result<Option<Target>, String> {
     let names = git.text(&["remote"])?;
     let names: Vec<&str> = names.lines().collect();
     let name = match names.as_slice() {
@@ -352,10 +352,8 @@ fn remote(git: &Git) -> Result<Option<Target>, String> {
     }))
 }
 
-fn refs(git: &Git, target: &Target) -> Result<Refs, String> {
-    let Some(remote) = &target.remote else {
-        return Ok(Refs::default());
-    };
+/// The branches and tags of a remote, given by its name or address.
+pub fn refs(git: &Git, remote: &str) -> Result<Refs, String> {
     let out = git
         .network(&["ls-remote", "--heads", "--tags", remote])
         .map_err(|e| login_help(&e))?;
@@ -373,6 +371,13 @@ fn refs(git: &Git, target: &Target) -> Result<Refs, String> {
         }
     }
     Ok(refs)
+}
+
+fn known(git: &Git, target: &Target) -> Result<Refs, String> {
+    match &target.remote {
+        Some(remote) => refs(git, remote),
+        None => Ok(Refs::default()),
+    }
 }
 
 fn local_tag(git: &Git, tag: &str) -> Result<Option<String>, String> {
@@ -690,7 +695,7 @@ fn check_copy(
 
 /// A path as text for git and Cargo, without Windows' `\\?\` form, which
 /// git misreads.
-fn plain(path: &Path) -> String {
+pub fn plain(path: &Path) -> String {
     let text = path.to_string_lossy().into_owned();
     if cfg!(windows)
         && let Some(rest) = text.strip_prefix(r"\\?\")
@@ -993,7 +998,7 @@ fn people(e: &Exposure) {
     }
 }
 
-fn count(n: usize, what: &str) -> String {
+pub fn count(n: usize, what: &str) -> String {
     format!("{n} {what}{}", if n == 1 { "" } else { "s" })
 }
 
@@ -1064,7 +1069,7 @@ fn apply(git: &Git, gh: &Gh, plan: &Plan) -> Result<(), String> {
     let (state, tag, slug) = (&plan.state, &plan.tag, &plan.target.slug);
     // The approval was for what the preview showed.
     let now = self::state(git)?;
-    if now.head != state.head || now.branch != state.branch || refs(git, &plan.target)? != plan.refs
+    if now.head != state.head || now.branch != state.branch || known(git, &plan.target)? != plan.refs
     {
         return Err(
             "the repository changed after the preview, so nothing was done; run this again".into(),
@@ -1212,7 +1217,7 @@ fn create(git: &Git, gh: &Gh, plan: &Plan) -> Result<String, String> {
 }
 
 /// A failed git connection, with what usually helps.
-fn login_help(problem: &str) -> String {
+pub fn login_help(problem: &str) -> String {
     let lower = problem.to_ascii_lowercase();
     let help = if lower.contains("workflow") && lower.contains("scope") {
         "gh's login may not change workflows yet: run `gh auth refresh -s workflow`"
@@ -1248,39 +1253,48 @@ fn report(gh: &Gh, slug: &Slug, tag: &str) -> Result<(), String> {
         if packed && release["draft"] != true {
             println!(
                 "{tag} is released: https://github.com/{slug}/releases/tag/{tag}\nIt was not \
-                 submitted to the Deckly Marketplace. For newer changes, release patch, minor \
-                 or major."
+                 submitted to the Deckly Marketplace. `deckly-cli publish` previews that. For \
+                 newer changes, release patch, minor or major."
             );
             return Ok(());
         }
     }
+    Err(unfinished(slug, tag, &latest_run(gh, slug, tag)?))
+}
+
+/// The newest run of the release workflow for a tag, or null.
+pub fn latest_run(gh: &Gh, slug: &Slug, tag: &str) -> Result<Value, String> {
     let runs = gh.get(&format!(
         "repos/{slug}/actions/workflows/release.yml/runs?branch={tag}&per_page=1"
     ))?;
-    let run = match &runs {
+    Ok(match &runs {
         Answer::Found(runs) => runs["workflow_runs"][0].clone(),
         Answer::NotFound => Value::Null,
-    };
+    })
+}
+
+/// Why a tag that is on GitHub has no package, and what to do.
+pub fn unfinished(slug: &Slug, tag: &str, run: &Value) -> String {
     let Some(id) = run["id"].as_u64() else {
-        return Err(format!(
+        return format!(
             "{tag} is on GitHub, but no build has started for it. Check that Actions are on in \
              the repository's settings, then start it: gh workflow run release.yml --ref {tag} \
              -R {slug}"
-        ));
+        );
     };
     let link = format!("https://github.com/{slug}/actions/runs/{id}");
     if run["status"] != "completed" {
-        return Err(format!(
+        return format!(
             "{tag} is not released yet: GitHub is still building it. Watch {link}, or ask again \
              later"
-        ));
+        );
     }
-    Err(format!(
+    format!(
         "{tag} is not released: its build ended without a package ({}). See {link}\nIf GitHub \
          had a passing problem, start it again: gh run rerun {id} -R {slug}\nIf the plugin needs \
          a fix, commit it and run `deckly-cli release patch`; {tag} is public and stays as it is",
         clean_line(run["conclusion"].as_str().unwrap_or("unknown"))
-    ))
+    )
 }
 
 #[cfg(test)]
