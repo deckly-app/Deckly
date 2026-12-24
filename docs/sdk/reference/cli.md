@@ -201,7 +201,9 @@ publisher.
    from GitHub. A build that is missing, running or failed, a draft or a
    pre-release is refused with the next step. It checks the package's ID,
    version, protocol, programs and hash, and GitHub's signed evidence that an
-   approved build made it from the tagged commit.
+   approved build made it from the tagged commit. A suspended plugin takes no
+   submissions, and a revoked version needs a new one; both are refused with
+   the maintainers' public reason.
 2. **Read the listing** at the tagged commit. Later edits and uncommitted
    files are never used; a different text needs a new version.
 3. **Preview.** It prints the exact files, images, accounts and the pull

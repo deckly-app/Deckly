@@ -421,11 +421,8 @@ fn a_repeat_changes_nothing_and_a_new_version_replaces_the_candidate() {
     w.stays(&next, 0, &["submitted already"]);
 }
 
-#[test]
-fn an_update_shows_every_change_since_the_published_version() {
-    let w = World::ready("update");
-    w.publish(&APPROVE).says(0, &[]);
-    // A maintainer approves it.
+/// A maintainer approves the candidate and closes its pull request.
+fn approve(w: &World, version: &str, number: u32) {
     let work = w.root.join("registry");
     let fork = w.remote("ada/marketplace");
     let out = w.git_in(
@@ -433,12 +430,99 @@ fn an_update_shows_every_change_since_the_published_version() {
         &["pull", "-q", "--no-edit", fork.to_str().unwrap(), BRANCH],
     );
     assert!(out.status.success(), "{out:?}");
-    let file = format!("plugins/{ID}/releases/0.0.1.json");
+    let file = format!("plugins/{ID}/releases/{version}.json");
     let record = fs::read_to_string(work.join(&file)).unwrap();
     w.registry(&[(&file, &record.replace("\"pending\"", "\"approved\""))]);
-    let pull = w.root.join("github/pulls/1");
+    let pull = w.root.join(format!("github/pulls/{number}"));
     let closed = fs::read_to_string(&pull).unwrap().replace("open", "merged");
     fs::write(pull, closed).unwrap();
+}
+
+/// A maintainer records a decision about the plugin.
+fn decide(w: &World, number: u32, mut record: Value) {
+    record["id"] = ID.into();
+    record["account"] = 11.into();
+    record["at"] = format!("2026-02-{number:02}T10:00:00Z").into();
+    let file = format!("plugins/{ID}/states/{number}.json");
+    w.registry(&[(&file, &record.to_string())]);
+}
+
+#[test]
+fn a_suspended_plugin_takes_no_submission_until_that_is_lifted() {
+    let w = World::ready("suspended");
+    w.publish(&APPROVE).says(0, &[]);
+    approve(&w, "0.0.1", 1);
+    w.release_version("0.0.2");
+    let next = ["--approve-submission", "0.0.2"];
+    let suspended = json!({"state": "suspended", "change": "set", "reason": "Under review."});
+    decide(&w, 1, suspended);
+    let parts = [
+        "has suspended com.example.clock",
+        "Under review.",
+        "https://github.com/deckly-app/marketplace/issues/new",
+        "Nothing was changed",
+    ];
+    w.stays(&next, 1, &parts);
+    w.stays(&["--dry-run"], 1, &parts);
+    decide(
+        &w,
+        2,
+        json!({"state": "suspended", "change": "lift", "reason": "Fine."}),
+    );
+    decide(
+        &w,
+        3,
+        json!({"state": "deprecated", "change": "set", "reason": "Old."}),
+    );
+    let ran = w.publish(&next);
+    ran.says(
+        0,
+        &[
+            "the plugin is deprecated in the Marketplace: Old.",
+            "/pull/2",
+        ],
+    );
+    // The decisions themselves are not part of a submission.
+    assert!(w.proposed().iter().all(|f| !f.contains("/states/")));
+}
+
+#[test]
+fn a_revoked_release_is_not_published_and_does_not_come_back() {
+    let w = World::ready("revoked");
+    let revoke = |number, version: &str| {
+        let sha256 = hex(&package(version));
+        decide(
+            &w,
+            number,
+            json!({"state": "revoked", "change": "set", "reason": "It leaks keys.",
+                   "version": version, "packages": [sha256]}),
+        );
+    };
+    w.publish(&APPROVE).says(0, &[]);
+    approve(&w, "0.0.1", 1);
+    w.release_version("0.0.2");
+    let second = ["--approve-submission", "0.0.2"];
+    w.publish(&second).says(0, &["/pull/2"]);
+    approve(&w, "0.0.2", 2);
+    revoke(1, "0.0.2");
+    w.stays(
+        &second,
+        1,
+        &["revoked version 0.0.2", "It leaks keys.", "release patch"],
+    );
+    // Compared with the one that users still have.
+    w.release_version("0.0.3");
+    w.stays(&["--dry-run"], 0, &["0.0.3 (published now: 0.0.1)"]);
+    revoke(2, "0.0.1");
+    w.publish(&["--approve-submission", "0.0.3"])
+        .says(0, &["0.0.3 (no version is published now)", "/pull/3"]);
+}
+
+#[test]
+fn an_update_shows_every_change_since_the_published_version() {
+    let w = World::ready("update");
+    w.publish(&APPROVE).says(0, &[]);
+    approve(&w, "0.0.1", 1);
     w.stays(
         &APPROVE,
         1,

@@ -20,6 +20,8 @@ pub const REGISTRY: &str = "deckly-app/marketplace";
 /// Entries on one page of GitHub's lists, the most it gives, and pages read.
 const PAGE: usize = 100;
 const MAX_PAGES: usize = 10;
+/// Records of what maintainers decided about one plugin, as in the registry.
+const MAX_STATES: usize = 1_000;
 
 /// `policy.json`, as far as an author needs it.
 #[derive(Deserialize)]
@@ -64,6 +66,25 @@ pub struct Known {
     pub version: Version,
     review: String,
     pub revision: String,
+}
+
+/// `states/<n>.json`, as far as an author needs it.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct StateRecord {
+    state: String,
+    change: String,
+    /// Public: users see it.
+    reason: String,
+    version: String,
+}
+
+/// What maintainers decided about a plugin after its approvals.
+#[derive(Default)]
+pub struct States {
+    /// Each state in force with its reason, safe to print.
+    in_force: BTreeMap<&'static str, String>,
+    revoked: BTreeMap<Version, String>,
 }
 
 /// A clone of the registry at the tip of its default branch.
@@ -140,14 +161,16 @@ impl Registry {
         ])
         .map_err(|e| release::login_help(&e))?;
         git.dir = git.dir.join("registry");
-        let own = format!("/plugins/{id}/releases/");
+        let releases = format!("/plugins/{id}/releases/");
+        let states = format!("/plugins/{id}/states/");
         git.run(&[
             "sparse-checkout",
             "set",
             "--no-cone",
             "/policy.json",
             "/plugins/*/plugin.json",
-            &own,
+            &releases,
+            &states,
         ])?;
         let tip = git.text(&["rev-parse", "HEAD^{commit}"])?;
         git.network(&["checkout", "-q", "--detach", &tip])?;
@@ -188,18 +211,98 @@ impl Registry {
         }
         Ok(all)
     }
+
+    /// What maintainers decided about a plugin. Most plugins have nothing.
+    pub fn states(&self, id: &str) -> Result<States, String> {
+        States::read(&self.git.dir, &format!("plugins/{id}/states"))
+    }
 }
 
-/// The newest approved release: what users have now.
-pub fn published(releases: &[Known]) -> Option<&Known> {
+impl States {
+    fn read(top: &Path, folder: &str) -> Result<Self, String> {
+        let dir = top.join(folder);
+        let mut states = Self::default();
+        let wrong = |e: String| format!("cannot read {folder} of the registry: {e}");
+        match std::fs::symlink_metadata(&dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(states),
+            Err(e) => return Err(wrong(e.to_string())),
+            Ok(found) if !found.is_dir() => return Err(wrong("it is not a folder".into())),
+            Ok(_) => {}
+        }
+        let entries = std::fs::read_dir(&dir).map_err(|e| wrong(e.to_string()))?;
+        let count = entries.take(MAX_STATES + 1).count();
+        if count > MAX_STATES {
+            return Err(wrong(format!("it has more than {MAX_STATES} records")));
+        }
+        // By number, and all of them: a missing one is an error.
+        for n in 1..=count {
+            let file = format!("{folder}/{n}.json");
+            states
+                .add(json(top, &file)?)
+                .map_err(|e| format!("{file} of the registry {e}"))?;
+        }
+        Ok(states)
+    }
+
+    fn add(&mut self, record: StateRecord) -> Result<(), String> {
+        let known = ["unlisted", "deprecated", "suspended", "revoked"];
+        let state = known.into_iter().find(|s| *s == record.state);
+        let (Some(state), "set" | "lift") = (state, record.change.as_str()) else {
+            return Err(format!(
+                "has a decision that this deckly-cli does not know ({} {}); install a newer one. \
+                 Nothing was changed",
+                clean_line(&record.change),
+                clean_line(&record.state)
+            ));
+        };
+        let reason = clean_line(&record.reason);
+        if state == "revoked" {
+            // For good, so nothing lifts it.
+            let version =
+                Version::parse(&record.version).map_err(|e| format!("revokes no version: {e}"))?;
+            self.revoked.insert(version, reason);
+        } else if record.change == "set" {
+            self.in_force.insert(state, reason);
+        } else {
+            self.in_force.remove(state);
+        }
+        Ok(())
+    }
+
+    /// A suspended plugin takes no submissions. Other states only get a note.
+    pub fn accepts(&self, id: &str) -> Result<Vec<String>, String> {
+        if let Some(reason) = self.in_force.get("suspended") {
+            return Err(format!(
+                "the Marketplace has suspended {id} and takes no new release of it until a \
+                 maintainer lifts that. The public reason: {reason}\nAsk about it at {}. Nothing \
+                 was changed",
+                issues()
+            ));
+        }
+        let notes = self.in_force.iter();
+        Ok(notes
+            .map(|(state, reason)| format!("the plugin is {state} in the Marketplace: {reason}"))
+            .collect())
+    }
+}
+
+/// The newest approved release that is not revoked: what users have now.
+pub fn published<'a>(releases: &'a [Known], states: &States) -> Option<&'a Known> {
     releases
         .iter()
-        .filter(|r| r.review == "approved")
+        .filter(|r| r.review == "approved" && !states.revoked.contains_key(&r.version))
         .max_by(|a, b| a.version.cmp(&b.version))
 }
 
 /// Whether this version may still be proposed.
-pub fn undecided(releases: &[Known], version: &Version) -> Result<(), String> {
+pub fn undecided(releases: &[Known], states: &States, version: &Version) -> Result<(), String> {
+    if let Some(reason) = states.revoked.get(version) {
+        return Err(format!(
+            "the Marketplace has revoked version {version} for good. The public reason: \
+             {reason}\nFix it, release a new version with `deckly-cli release patch`, then submit \
+             that. Nothing was changed"
+        ));
+    }
     match releases.iter().find(|r| r.version == *version) {
         Some(r) if r.review == "approved" => Err(format!(
             "version {version} is published in the Marketplace already; there is nothing to \
@@ -1025,14 +1128,64 @@ mod tests {
             known("0.0.11", "rejected"),
             known("0.0.12", "pending"),
         ];
-        assert_eq!(published(&all).unwrap().version, Version::new(0, 0, 10));
-        assert!(published(&all[2..]).is_none());
+        let none = States::default();
+        let newest = published(&all, &none).unwrap();
+        assert_eq!(newest.version, Version::new(0, 0, 10));
+        assert!(published(&all[2..], &none).is_none());
         for (patch, says) in [(10, "published"), (11, "rejected")] {
-            let e = undecided(&all, &Version::new(0, 0, patch)).unwrap_err();
+            let e = undecided(&all, &none, &Version::new(0, 0, patch)).unwrap_err();
             assert!(e.contains(says) && e.contains("release patch"), "{e}");
         }
-        assert!(undecided(&all, &Version::new(0, 0, 12)).is_ok());
-        assert!(undecided(&all, &Version::new(0, 0, 13)).is_ok());
+        assert!(undecided(&all, &none, &Version::new(0, 0, 12)).is_ok());
+        assert!(undecided(&all, &none, &Version::new(0, 0, 13)).is_ok());
+    }
+
+    #[test]
+    fn states_are_read_by_number_and_never_guessed() {
+        let top = tempfile::tempdir().unwrap();
+        let folder = top.path().join("states");
+        let read = || States::read(top.path(), "states");
+        assert!(read().unwrap().accepts("a").unwrap().is_empty());
+        std::fs::create_dir(&folder).unwrap();
+        let write = |n: usize, text: &str| {
+            std::fs::write(folder.join(format!("{n}.json")), text).unwrap();
+        };
+        // Set by odd records and lifted by even ones; by name, 9 is last.
+        for n in 1..=10 {
+            let change = if n % 2 == 1 { "set" } else { "lift" };
+            write(
+                n,
+                &format!(r#"{{"state":"suspended","change":"{change}","reason":"No\u001b."}}"#),
+            );
+        }
+        assert!(read().unwrap().accepts("a").unwrap().is_empty());
+        write(
+            11,
+            r#"{"state":"suspended","change":"set","reason":"No\u001b."}"#,
+        );
+        let e = read().unwrap().accepts("a").unwrap_err();
+        assert!(e.contains("No\u{fffd}.") && e.contains("issues/new"), "{e}");
+        for (text, says) in [
+            (
+                r#"{"state":"frozen","change":"set"}"#,
+                "install a newer one",
+            ),
+            (
+                r#"{"state":"suspended","change":"pause"}"#,
+                "install a newer one",
+            ),
+            (
+                r#"{"state":"revoked","change":"set"}"#,
+                "revokes no version",
+            ),
+            ("[", "cannot read states/12.json"),
+        ] {
+            write(12, text);
+            let e = read().err().unwrap();
+            assert!(e.contains(says), "{e}");
+        }
+        std::fs::remove_file(folder.join("3.json")).unwrap();
+        assert!(read().err().unwrap().contains("cannot read states/3.json"));
     }
 
     fn registry(publishers: &str, plugins: &[(&str, &str, &str)]) -> Registry {

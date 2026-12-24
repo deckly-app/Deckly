@@ -115,7 +115,11 @@ pub fn command(args: &PublishArgs) -> Result<(), String> {
         Registry::load(clean_git(), branch, &id)
     })?;
     let releases = registry.releases(&id)?;
-    registry::undecided(&releases, &version)?;
+    let states = registry.states(&id)?;
+    for note in states.accepts(&id)? {
+        println!("  note    {note}");
+    }
+    registry::undecided(&releases, &states, &version)?;
     let publisher = registry.publisher(&id, &manifest.author, &repository, &me)?;
     let evidence = crate::step("check where the package was built", || {
         built(&gh, &package, &slug, &revision, registry.builders())
@@ -169,7 +173,7 @@ pub fn command(args: &PublishArgs) -> Result<(), String> {
         }
         replaces = registry.proposed(head, &id)?;
     }
-    let last = registry::published(&releases);
+    let last = registry::published(&releases, &states);
     let changes = match last {
         Some(last) => Some((
             last.version.clone(),
@@ -597,7 +601,10 @@ fn preview(registry: &Registry, plan: &Plan) {
         "Version",
         match &plan.changes {
             Some((last, _)) => format!("{} (published now: {last})", released.version),
-            None => format!("{} (first in the Marketplace)", released.version),
+            None if plan.publisher.new => {
+                format!("{} (first in the Marketplace)", released.version)
+            }
+            None => format!("{} (no version is published now)", released.version),
         },
     );
     row(

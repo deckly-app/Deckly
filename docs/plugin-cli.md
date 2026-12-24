@@ -91,6 +91,11 @@ satisfy are the registry's (`docs/registry.md` there). Decisions behind it:
   by any confirmed publisher); one by a stranger is only mentioned.
 - **The checks here save a round trip and decide nothing.** The registry
   repeats them and adds license, archive, program and dependency checks.
+- **Maintainers' decisions** (`states/<n>.json`) are read by number, up to the
+  last. A suspension stops the command, a revoked release is not "published",
+  and a kind of decision this version does not know is an error, never
+  ignored. A revoked package cannot come back under another version: the
+  version in it has to match.
 - The listing may group systems into several packages, but the shared build
   makes one file, so the record has one package with all targets.
 - An image that changed under the same name gets part of its hash in the name:
