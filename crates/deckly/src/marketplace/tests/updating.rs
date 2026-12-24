@@ -379,6 +379,7 @@ fn copies_from_elsewhere_and_older_versions_get_no_update() {
     rig.check_now();
     let texts = rig.screen.open(TIMER);
     assert!(!texts.contains("is available"), "{texts}");
+    assert!(!texts.contains("(1 update)"), "{texts}");
     assert_eq!(rig.count(), 0);
     let why = rig.update_past_the_window(TIMER, Vec::new()).unwrap();
     assert!(why.contains("added from a file or folder"), "{why}");
@@ -394,6 +395,7 @@ fn copies_from_elsewhere_and_older_versions_get_no_update() {
     rig.check_now();
     let texts = rig.screen.open(TIMER);
     assert!(!texts.contains("is available"), "{texts}");
+    assert!(!texts.contains("(1 update)"), "{texts}");
     assert_eq!(rig.count(), 0);
     let why = rig.update_past_the_window(TIMER, Vec::new()).unwrap();
     assert!(!why.is_empty());
