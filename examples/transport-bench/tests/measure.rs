@@ -108,6 +108,7 @@ fn start(kind: Kind) -> Result<(Host, Receiver<HostEvent>, PathBuf), String> {
             node: None,
             wine: None,
             runtimes_dir: root.join("runtimes"),
+            provenance_dir: root.join("installs"),
             guard: None,
             app: AppInfo {
                 language: "en".into(),

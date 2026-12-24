@@ -60,6 +60,7 @@ fn start_with(root: &Path, dev: Option<DevConfig>) -> (Host, Receiver<HostEvent>
             node: None,
             wine: None,
             runtimes_dir: root.join("runtimes"),
+            provenance_dir: root.join("installs"),
             guard: None,
             app: AppInfo {
                 language: "en".into(),
@@ -226,8 +227,9 @@ fn forms_reach_the_plugin_through_the_real_host() {
     install(&root);
     let (host, rx) = start(&root);
     // The app puts secrets back here; this filter marks the label instead.
-    host.set_settings_filter(std::sync::Arc::new(|plugin, settings| {
+    host.set_settings_filter(std::sync::Arc::new(|plugin, origin, settings| {
         assert_eq!(plugin, PLUGIN);
+        assert_eq!(*origin, deckly_plugin_host::Origin::Manual);
         if let Some(o) = settings.as_object_mut() {
             o.insert("label".into(), json!("Filtered"));
         }

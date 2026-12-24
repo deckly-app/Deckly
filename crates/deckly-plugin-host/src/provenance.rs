@@ -1,0 +1,1105 @@
+//! Where each installed plugin came from, and the check before each start
+//! that its files are still the ones Deckly installed.
+//!
+//! Every installed copy has a record in a folder of its own, outside the
+//! plugins folder (`Config::provenance_dir`, one `<plugin id>.json` each).
+//! A record names the copy's [`Origin`] (a Marketplace publisher, a copy
+//! installed by hand, a changed copy the user kept, or a development link),
+//! its version, the SHA-256 of the package it came from where there was
+//! one, and the files it is bound to: path, size, modification time and
+//! SHA-256 of each.
+//!
+//! Which files a copy is bound to:
+//! - A Marketplace copy: every file of the package. Deckly knows that all
+//!   of them were shipped.
+//! - Any other copy: its manifest, its program, its settings pages, and
+//!   every other file that is code ([`is_code`]: by its name, or because it
+//!   starts like a program or a script). Such a copy may be recorded from a
+//!   folder the plugin already ran in, where nothing tells a shipped data
+//!   file from a log, a cache or a settings file of the plugin's own, so
+//!   those are left out and may change.
+//! - A development link: nothing. The linked folder is the source.
+//!
+//! Before a copy starts, [`Store::check`] reads the manifest and the
+//! program it names in full and compares their SHA-256 with the record.
+//! Every other recorded file is only looked at (size and modification time)
+//! and read in full only when those differ, so a large Node.js tree does
+//! not cost a full read on each start. A copy whose files differ is not
+//! started and nothing of it reaches the app; the user can install it again
+//! or keep it as it is, which records it as a changed copy the user kept.
+//!
+//! What the check does not catch, and why:
+//! - Files added to the folder after it was recorded are not looked at:
+//!   plugins write logs and caches there. A program that loads extra files
+//!   by name (a Windows program next to a new DLL) can be swayed by them.
+//! - Data files of a copy that is not from the Marketplace: pictures,
+//!   settings, archives, compiled Python (`.pyc`), .NET `.config` files. A
+//!   program can be swayed by what it reads from them.
+//! - What a program of such a copy keeps in its WebView2 folder
+//!   (`<program>.exe.WebView2` next to it): the browser replaces scripts
+//!   and libraries of its own in there.
+//! - A file other than the manifest and the program that was changed while
+//!   its size and modification time were put back passes.
+//! - The record is as safe as the user's own files: a program running as
+//!   the user can rewrite it along with the plugin.
+//! - A file changed between the check and the start runs as changed.
+//!
+//! File names that are not valid text are left out of a record, and so are
+//! symbolic links: neither comes from an install, which copies regular
+//! files only.
+
+use crate::manifest::{Entry, Manifest, find_file, valid_uuid};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
+use std::fmt;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+/// Version of the record files.
+const FORMAT: u32 = 1;
+/// A record larger than this is not read.
+const MAX_RECORD_BYTES: u64 = 32 * 1024 * 1024;
+/// Copies one record keeps: the installed one, a replacement waiting to
+/// start, and one spare for a replacement that was interrupted.
+const MAX_COPIES: usize = 3;
+/// Longest version text kept.
+const MAX_VERSION_BYTES: usize = 128;
+
+/// Who stands behind an installed copy of a plugin. Two copies with the
+/// same plugin id but another origin are different plugins as far as their
+/// saved secrets go.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Origin {
+    /// From the Marketplace, published by this publisher (its id, in lower
+    /// case).
+    Marketplace { publisher: String },
+    /// Installed from a file or folder the user picked, restored from a
+    /// backup, or found in the plugins folder. Nothing proves who made such
+    /// a copy, so all of them with one plugin id count as one origin.
+    Manual,
+    /// An installed copy whose files changed and which the user kept as it
+    /// was. Each one kept is an origin of its own: nobody vouches for what
+    /// changed it.
+    Kept { id: String },
+    /// A folder linked by the plugin tool.
+    Development,
+}
+
+impl Origin {
+    /// A Marketplace publisher, by its id; `None` for an id that is not
+    /// one. Publisher ids follow the rule of plugin ids and are compared
+    /// ignoring case.
+    pub fn marketplace(publisher: &str) -> Option<Self> {
+        valid_uuid(publisher).then(|| Origin::Marketplace {
+            publisher: publisher.to_ascii_lowercase(),
+        })
+    }
+
+    /// A changed copy the user keeps now.
+    pub(crate) fn kept() -> Self {
+        Origin::Kept {
+            id: uuid::Uuid::new_v4().simple().to_string(),
+        }
+    }
+
+    /// The publisher of a Marketplace copy.
+    pub fn publisher(&self) -> Option<&str> {
+        match self {
+            Origin::Marketplace { publisher } => Some(publisher),
+            _ => None,
+        }
+    }
+
+    /// A stable name for keeping in files: `manual`, `development`,
+    /// `kept:<id>` or `marketplace:<publisher>`.
+    pub fn key(&self) -> String {
+        match self {
+            Origin::Marketplace { publisher } => format!("marketplace:{publisher}"),
+            Origin::Manual => "manual".into(),
+            Origin::Kept { id } => format!("kept:{id}"),
+            Origin::Development => "development".into(),
+        }
+    }
+
+    /// The origin a [`Origin::key`] names.
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "manual" => Some(Origin::Manual),
+            "development" => Some(Origin::Development),
+            _ => match key.strip_prefix("kept:") {
+                Some(id) => {
+                    let plain = id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit());
+                    plain.then(|| Origin::Kept { id: id.to_owned() })
+                }
+                None => Self::marketplace(key.strip_prefix("marketplace:")?),
+            },
+        }
+    }
+}
+
+/// The copy in words: "the copy from the Marketplace publisher acme", "the
+/// copy installed by hand".
+impl fmt::Display for Origin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Origin::Marketplace { publisher } => {
+                write!(f, "the copy from the Marketplace publisher {publisher}")
+            }
+            Origin::Manual => write!(f, "the copy installed by hand"),
+            Origin::Kept { .. } => write!(f, "a changed copy you kept"),
+            Origin::Development => write!(f, "the copy linked for development"),
+        }
+    }
+}
+
+/// A Marketplace release, as the catalog that approved it describes it.
+/// The caller has verified the catalog; [`crate::Host::install_release`]
+/// checks the package against this before anything of it is used.
+#[derive(Clone, Debug)]
+pub struct Release {
+    pub plugin: String,
+    /// The publisher the catalog confirms.
+    pub publisher: String,
+    pub version: String,
+    /// SHA-256 of the package file, in hex.
+    pub sha256: String,
+    /// Size of the package file in bytes.
+    pub size: u64,
+}
+
+/// What Deckly recorded about an installed copy.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Provenance {
+    pub origin: Origin,
+    pub version: String,
+    /// SHA-256 of the package it was installed from, in hex; `None` for a
+    /// folder, or a copy installed before Deckly kept records.
+    pub package_sha256: Option<String>,
+}
+
+/// One file of a copy: path inside the plugin folder (`/` between parts),
+/// size, modification time (nanoseconds since 1970) and SHA-256 in hex.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct File(String, u64, u64, String);
+
+/// One recorded copy of a plugin.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Copy {
+    /// Names this record entry, to keep or drop it once a replacement ends.
+    pub id: String,
+    origin: String,
+    version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    package_sha256: Option<String>,
+    /// The manifest file and the program, as paths in `files`.
+    manifest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    program: Option<String>,
+    files: Vec<File>,
+}
+
+impl Copy {
+    /// Whether the copy is bound to the file at `path` in its folder `dir`.
+    pub fn holds(&self, dir: &Path, path: &Path) -> bool {
+        named_on_disk(dir, path).is_some_and(|rel| self.files.iter().any(|f| f.0 == rel))
+    }
+
+    pub fn origin(&self) -> Option<Origin> {
+        Origin::from_key(&self.origin)
+    }
+
+    pub fn provenance(&self) -> Option<Provenance> {
+        Some(Provenance {
+            origin: self.origin()?,
+            version: self.version.clone(),
+            package_sha256: self.package_sha256.clone(),
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Record {
+    format: u32,
+    plugin: String,
+    copies: Vec<Copy>,
+}
+
+/// The manifest file of a plugin folder, as the folder names it.
+fn manifest_file(dir: &Path, manifest: &Manifest) -> Option<String> {
+    let name = if manifest.deckly.is_some() {
+        deckly_plugin_protocol::MANIFEST_FILE
+    } else {
+        "manifest.json"
+    };
+    on_disk(dir, name)
+}
+
+/// The program a start would run, as a path inside `dir`; `None` when
+/// there is none to run here.
+fn program_file(dir: &Path, manifest: &Manifest) -> Result<Option<String>, String> {
+    let path = match &manifest.deckly {
+        Some(m) => crate::pipe::program(dir, m).ok(),
+        None => manifest.entry(dir).ok().map(|entry| match entry {
+            Entry::Node(p) | Entry::Native(p) | Entry::Windows(p) | Entry::Html(p) => p,
+        }),
+    };
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let name = named_on_disk(dir, &path);
+    name.map(Some)
+        .ok_or_else(|| "its program is not a file Deckly can name".into())
+}
+
+/// The settings pages (HTML) the manifest names, as paths inside `dir`.
+fn pages(dir: &Path, manifest: &Manifest) -> BTreeSet<String> {
+    let named: BTreeSet<&str> = manifest
+        .actions
+        .iter()
+        .map(|a| a.property_inspector.as_str())
+        .chain([manifest.property_inspector.as_str()])
+        .filter(|p| !p.is_empty())
+        .collect();
+    named
+        .into_iter()
+        .filter_map(|p| named_on_disk(dir, &find_file(dir, p)?))
+        .collect()
+}
+
+/// `path`, inside `dir`, as a path in a record.
+fn named_on_disk(dir: &Path, path: &Path) -> Option<String> {
+    let rel = path.strip_prefix(dir).ok()?;
+    let parts: Option<Vec<&str>> = rel.components().map(|c| c.as_os_str().to_str()).collect();
+    on_disk(dir, &parts?.join("/"))
+}
+
+/// A path inside `dir` with every part named as the folder lists it. On the
+/// disks of Windows and macOS `Bin/Plugin.exe` also opens `bin/plugin.exe`,
+/// so a name that opens a file need not be the one a scan finds.
+fn on_disk(dir: &Path, rel: &str) -> Option<String> {
+    let mut at = dir.to_path_buf();
+    let mut named: Vec<String> = Vec::new();
+    for part in rel.split('/') {
+        let mut found = None;
+        let entries = std::fs::read_dir(&at).ok()?;
+        for entry in entries.flatten().take(crate::install::MAX_FILES) {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if name == part {
+                found = Some(name);
+                break;
+            }
+            if found.is_none() && name.to_lowercase() == part.to_lowercase() {
+                found = Some(name);
+            }
+        }
+        let name = found?;
+        at.push(&name);
+        named.push(name);
+    }
+    Some(named.join("/"))
+}
+
+fn join(dir: &Path, rel: &str) -> PathBuf {
+    rel.split('/')
+        .fold(dir.to_path_buf(), |p, part| p.join(part))
+}
+
+pub(crate) fn sha256(path: &Path) -> io::Result<String> {
+    sha256_reader(std::fs::File::open(path)?)
+}
+
+pub(crate) fn sha256_reader(mut reader: impl Read) -> io::Result<String> {
+    let mut hasher = Sha256::new();
+    io::copy(&mut reader, &mut hasher)?;
+    Ok(hex(&hasher.finalize()))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Whether `text` is a SHA-256 in hex.
+pub(crate) fn is_sha256(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn modified(meta: &std::fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+}
+
+/// Extensions of files a program, Node.js, a web page or a script host
+/// runs. Compiled Python (`pyc`) is not here: Python writes it by itself.
+const CODE_EXTENSIONS: [&str; 36] = [
+    "exe", "dll", "com", "scr", "so", "dylib", "node", "wasm", "js", "mjs", "cjs", "html", "htm",
+    "xhtml", "jar", "class", "asar", "py", "pyw", "pyd", "sh", "bash", "zsh", "fish", "command",
+    "bat", "cmd", "ps1", "psm1", "vbs", "ahk", "scpt", "lua", "rb", "pl", "php",
+];
+
+/// How programs and scripts start: Windows, Linux, macOS (both byte orders,
+/// 32 and 64 bit, universal), and scripts that name their interpreter.
+const CODE_STARTS: [&[u8]; 8] = [
+    b"MZ",
+    b"\x7FELF",
+    b"#!",
+    b"\xCF\xFA\xED\xFE",
+    b"\xCE\xFA\xED\xFE",
+    b"\xFE\xED\xFA\xCF",
+    b"\xFE\xED\xFA\xCE",
+    b"\xCA\xFE\xBA\xBE",
+];
+
+/// Whether a file is code by its name: its extension, or one of the files
+/// that tell Node.js and .NET which code to load.
+fn is_code_name(name: &str) -> bool {
+    let name = name.to_lowercase();
+    name == "package.json"
+        || name.ends_with(".deps.json")
+        || name.ends_with(".runtimeconfig.json")
+        || Path::new(&name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| CODE_EXTENSIONS.contains(&e))
+}
+
+/// Whether a file is code: by its name, or by how it starts (a Linux
+/// library `libx.so.1`, a helper program without an extension). A file that
+/// cannot be read, such as a log the plugin holds open, is not.
+fn is_code(path: &Path, name: &str) -> bool {
+    if is_code_name(name) {
+        return true;
+    }
+    let mut start = Vec::new();
+    let read = std::fs::File::open(path).and_then(|f| f.take(4).read_to_end(&mut start));
+    read.is_ok() && CODE_STARTS.iter().any(|magic| start.starts_with(magic))
+}
+
+/// The files a scan records.
+enum Bind<'a> {
+    /// Every one: all of them were shipped.
+    All,
+    /// These, and every file that is code.
+    Code(&'a BTreeSet<String>),
+}
+
+/// The regular files in a plugin folder that `bind` asks for, with their
+/// SHA-256, within the limits of an install.
+fn scan(dir: &Path, bind: &Bind<'_>) -> Result<Vec<File>, String> {
+    let mut files = Vec::new();
+    let mut seen = 0;
+    walk(dir, "", 0, bind, &mut seen, &mut files)
+        .map_err(|e| format!("cannot read its files: {e}"))?;
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(files)
+}
+
+/// Whether the folder `name` in `dir` is where WebView2 keeps the browser
+/// data of a program next to it: by default `<program>.exe.WebView2`
+/// (learn.microsoft.com/microsoft-edge/webview2/concepts/user-data-folder).
+/// The browser downloads and replaces scripts and libraries of its own in
+/// there.
+fn is_webview_data(dir: &Path, name: &str) -> bool {
+    let name = name.to_lowercase();
+    name.strip_suffix(".webview2")
+        .filter(|program| program.ends_with(".exe"))
+        .and_then(|program| on_disk(dir, program))
+        .is_some_and(|program| dir.join(program).is_file())
+}
+
+fn walk(
+    dir: &Path,
+    prefix: &str,
+    depth: usize,
+    bind: &Bind<'_>,
+    seen: &mut usize,
+    files: &mut Vec<File>,
+) -> io::Result<()> {
+    if depth > crate::install::MAX_DEPTH {
+        return Err(io::Error::other("folders nest too deep"));
+    }
+    // The plugin may run and tidy its logs meanwhile. A file it cannot do
+    // without is missed by the caller.
+    let entries = match std::fs::read_dir(dir) {
+        Err(e) if depth > 0 && e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        entries => entries?,
+    };
+    for entry in entries {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let kind = entry.file_type()?;
+        let path = entry.path();
+        let rel = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        if kind.is_dir() {
+            if let Bind::Code(named) = bind
+                && is_webview_data(dir, &name)
+                && !named.iter().any(|n| n.starts_with(&format!("{rel}/")))
+            {
+                continue;
+            }
+            walk(&path, &rel, depth + 1, bind, seen, files)?;
+        } else if kind.is_file() {
+            *seen += 1;
+            if *seen > crate::install::MAX_FILES {
+                return Err(io::Error::other("too many files"));
+            }
+            let wanted = match bind {
+                Bind::All => true,
+                Bind::Code(named) => named.contains(&rel) || is_code(&path, &name),
+            };
+            if !wanted {
+                continue;
+            }
+            let read = entry.metadata().and_then(|meta| {
+                let hash = sha256(&path)?;
+                Ok(File(rel, meta.len(), modified(&meta), hash))
+            });
+            match read {
+                Ok(file) => files.push(file),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Records a plugin folder as it is now: every file of a Marketplace copy,
+/// the code of any other.
+pub(crate) fn record(
+    dir: &Path,
+    manifest: &Manifest,
+    origin: &Origin,
+    package_sha256: Option<String>,
+) -> Result<Copy, String> {
+    let manifest_rel = manifest_file(dir, manifest).ok_or("its manifest is missing")?;
+    let program = program_file(dir, manifest)?;
+    let mut named = pages(dir, manifest);
+    named.insert(manifest_rel.clone());
+    named.extend(program.clone());
+    let bind = match origin {
+        Origin::Marketplace { .. } => Bind::All,
+        _ => Bind::Code(&named),
+    };
+    let files = scan(dir, &bind)?;
+    let recorded = |rel: &String| files.iter().any(|f| f.0 == *rel);
+    if !recorded(&manifest_rel) {
+        return Err("its manifest is not a plain file".into());
+    }
+    // Without it, a replaced program would start unnoticed.
+    if let Some(program) = program.as_ref().filter(|p| !recorded(p)) {
+        return Err(format!("its program {program} is not a plain file"));
+    }
+    let version: String = manifest
+        .version
+        .chars()
+        .take(MAX_VERSION_BYTES / 4)
+        .collect();
+    Ok(Copy {
+        id: uuid::Uuid::new_v4().simple().to_string(),
+        origin: origin.key(),
+        version,
+        package_sha256: package_sha256.filter(|h| is_sha256(h)),
+        manifest: manifest_rel,
+        program,
+        files,
+    })
+}
+
+/// How an installed copy compares with its record.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Verdict {
+    /// One of the recorded copies, and how many copies the record holds.
+    Same(Copy, usize),
+    /// Nothing recorded for this plugin.
+    Unrecorded,
+    /// The files differ from every recorded copy; why, in plain words.
+    Changed(String),
+}
+
+/// The record files.
+#[derive(Clone, Debug)]
+pub(crate) struct Store {
+    dir: PathBuf,
+}
+
+impl Store {
+    pub fn new(dir: PathBuf) -> Self {
+        Self { dir }
+    }
+
+    fn path(&self, id: &str) -> Option<PathBuf> {
+        valid_uuid(id).then(|| self.dir.join(format!("{id}.json")))
+    }
+
+    /// The recorded copies of a plugin, oldest first; none when there is no
+    /// record.
+    pub fn read(&self, id: &str) -> Result<Vec<Copy>, String> {
+        let path = self.path(id).ok_or("not a plugin id")?;
+        let file = match std::fs::File::open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(format!("cannot read its install record: {e}")),
+        };
+        let mut bytes = Vec::new();
+        file.take(MAX_RECORD_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("cannot read its install record: {e}"))?;
+        if bytes.len() as u64 > MAX_RECORD_BYTES {
+            return Err("its install record is too large".into());
+        }
+        let record: Record = serde_json::from_slice(&bytes)
+            .map_err(|_| "its install record is damaged".to_owned())?;
+        if record.format != FORMAT || record.plugin != id {
+            return Err("its install record is not one this Deckly can read".into());
+        }
+        Ok(record.copies)
+    }
+
+    /// Replaces a plugin's record, through a temporary file so a reader
+    /// never sees half of it.
+    pub fn write(&self, id: &str, copies: &[Copy]) -> Result<(), String> {
+        let path = self.path(id).ok_or("not a plugin id")?;
+        let fail = |e: &dyn fmt::Display| format!("cannot write its install record: {e}");
+        if copies.is_empty() {
+            return self.remove(id).map_err(|e| fail(&e));
+        }
+        let record = Record {
+            format: FORMAT,
+            plugin: id.to_owned(),
+            copies: copies.to_vec(),
+        };
+        let text = serde_json::to_vec(&record).map_err(|e| fail(&e))?;
+        if text.len() as u64 > MAX_RECORD_BYTES {
+            return Err("it has too many files to record".into());
+        }
+        std::fs::create_dir_all(&self.dir).map_err(|e| fail(&e))?;
+        let temp = self
+            .dir
+            .join(format!(".{id}.{}.tmp", uuid::Uuid::new_v4().simple()));
+        let written = std::fs::File::create(&temp).and_then(|mut f| {
+            use std::io::Write;
+            f.write_all(&text)?;
+            f.sync_all()
+        });
+        written
+            .and_then(|()| std::fs::rename(&temp, &path))
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&temp);
+                fail(&e)
+            })
+    }
+
+    /// Adds a copy, keeping only the newest few.
+    pub fn push(&self, id: &str, copy: Copy) -> Result<(), String> {
+        // A damaged record holds nothing worth keeping next to a new copy.
+        let mut copies = self.read(id).unwrap_or_default();
+        copies.push(copy);
+        let extra = copies.len().saturating_sub(MAX_COPIES);
+        copies.drain(..extra);
+        self.write(id, &copies)
+    }
+
+    /// Keeps only the copy `keep`.
+    pub fn keep_only(&self, id: &str, keep: &str) -> Result<(), String> {
+        let copies = self.read(id)?;
+        if copies.len() <= 1 {
+            return Ok(());
+        }
+        let kept: Vec<Copy> = copies.into_iter().filter(|c| c.id == keep).collect();
+        if kept.is_empty() {
+            return Err("the copy to keep has no install record".into());
+        }
+        self.write(id, &kept)
+    }
+
+    /// Drops the copy `copy`.
+    pub fn drop_copy(&self, id: &str, copy: &str) -> Result<(), String> {
+        let copies = self.read(id)?;
+        let kept: Vec<Copy> = copies.iter().filter(|c| c.id != copy).cloned().collect();
+        if kept.len() == copies.len() {
+            return Ok(());
+        }
+        self.write(id, &kept)
+    }
+
+    pub fn remove(&self, id: &str) -> io::Result<()> {
+        let Some(path) = self.path(id) else {
+            return Ok(());
+        };
+        match std::fs::remove_file(path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    /// Compares the copy in `dir` with the recorded ones, newest first. A
+    /// recorded file whose size and time changed but whose contents did
+    /// not gets its new time recorded, so the next check is quick again.
+    pub fn check(&self, id: &str, dir: &Path, manifest: &Manifest) -> Verdict {
+        let copies = match self.read(id) {
+            Ok(c) => c,
+            Err(e) => return Verdict::Changed(e),
+        };
+        if copies.is_empty() {
+            return Verdict::Unrecorded;
+        }
+        let mut first_why = None;
+        for (i, copy) in copies.iter().enumerate().rev() {
+            match compare(dir, manifest, copy) {
+                Ok(None) => return Verdict::Same(copy.clone(), copies.len()),
+                Ok(Some(fresh)) => {
+                    let mut updated = copies.clone();
+                    if let Some(slot) = updated.get_mut(i) {
+                        *slot = fresh.clone();
+                    }
+                    // Only a quicker next check depends on this.
+                    let _ = self.write(id, &updated);
+                    return Verdict::Same(fresh, copies.len());
+                }
+                Err(why) => {
+                    first_why.get_or_insert(why);
+                }
+            }
+        }
+        let why = first_why.unwrap_or_default();
+        Verdict::Changed(format!(
+            "its files changed since Deckly installed it ({why}); install it again, \
+             or keep this copy as it is"
+        ))
+    }
+}
+
+/// Whether the copy in `dir` is `copy`: `Ok(None)` when it is,
+/// `Ok(Some(updated))` when it is but some times changed, and why not
+/// otherwise.
+fn compare(dir: &Path, manifest: &Manifest, copy: &Copy) -> Result<Option<Copy>, String> {
+    if manifest_file(dir, manifest).as_ref() != Some(&copy.manifest) {
+        return Err("it is another kind of plugin".into());
+    }
+    let program = program_file(dir, manifest)?;
+    if program != copy.program {
+        return Err("its manifest names another program".into());
+    }
+    let mut fresh: Option<Copy> = None;
+    for (i, file) in copy.files.iter().enumerate() {
+        let File(rel, len, time, hash) = file;
+        let path = join(dir, rel);
+        let meta = match path.symlink_metadata() {
+            Ok(m) if m.is_file() => m,
+            Ok(_) => return Err(format!("{rel} is no longer a plain file")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(format!("{rel} is missing"));
+            }
+            Err(e) => return Err(format!("cannot read {rel}: {e}")),
+        };
+        if meta.len() != *len {
+            return Err(format!("{rel} changed"));
+        }
+        // What decides what runs is read in full every time.
+        let launched = *rel == copy.manifest || Some(rel) == copy.program.as_ref();
+        let same_time = modified(&meta) == *time;
+        if same_time && !launched {
+            continue;
+        }
+        let now = sha256(&path).map_err(|e| format!("cannot read {rel}: {e}"))?;
+        if now != *hash {
+            return Err(format!("{rel} changed"));
+        }
+        if !same_time {
+            let updated = fresh.get_or_insert_with(|| copy.clone());
+            if let Some(f) = updated.files.get_mut(i) {
+                f.2 = modified(&meta);
+            }
+        }
+    }
+    Ok(fresh)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("deckly-prov-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    const MANIFEST: &[u8] = br#"{"UUID":"com.example.p","Name":"P","Version":"1.0",
+        "CodePath":"bin/p.js","Actions":[]}"#;
+
+    fn plugin(root: &Path) -> (PathBuf, Manifest) {
+        let dir = root.join("com.example.p.sdPlugin");
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::create_dir_all(dir.join("node_modules/x")).unwrap();
+        std::fs::write(dir.join("manifest.json"), MANIFEST).unwrap();
+        std::fs::write(dir.join("bin/p.js"), b"require('x')").unwrap();
+        std::fs::write(dir.join("node_modules/x/index.js"), b"// x").unwrap();
+        let manifest = Manifest::load(&dir).unwrap();
+        (dir, manifest)
+    }
+
+    #[test]
+    fn origins_have_stable_names() {
+        for origin in [
+            Origin::Manual,
+            Origin::Development,
+            Origin::kept(),
+            Origin::marketplace("Acme.Tools").unwrap(),
+        ] {
+            assert_eq!(Origin::from_key(&origin.key()), Some(origin));
+        }
+        assert_eq!(
+            Origin::marketplace("Acme").unwrap().key(),
+            "marketplace:acme"
+        );
+        assert_eq!(Origin::marketplace("../x"), None);
+        assert_eq!(Origin::marketplace(""), None);
+        assert_eq!(Origin::from_key("marketplace:a/b"), None);
+        assert_eq!(Origin::from_key("other"), None);
+        assert_eq!(Origin::from_key("kept:../x"), None);
+        assert_ne!(Origin::kept(), Origin::kept());
+    }
+
+    #[test]
+    fn an_unchanged_copy_passes_and_a_changed_one_does_not() {
+        let root = temp("check");
+        let store = Store::new(root.join("records"));
+        let (dir, manifest) = plugin(&root);
+        let origin = Origin::marketplace("acme").unwrap();
+        assert_eq!(
+            store.check("com.example.p", &dir, &manifest),
+            Verdict::Unrecorded
+        );
+        let copy = record(&dir, &manifest, &origin, Some("ab".repeat(32))).unwrap();
+        assert_eq!(copy.program.as_deref(), Some("bin/p.js"));
+        assert_eq!(copy.files.len(), 3);
+        store.push("com.example.p", copy.clone()).unwrap();
+        assert_eq!(
+            store.check("com.example.p", &dir, &manifest),
+            Verdict::Same(copy.clone(), 1)
+        );
+        assert_eq!(
+            copy.provenance().unwrap(),
+            Provenance {
+                origin,
+                version: "1.0".into(),
+                package_sha256: Some("ab".repeat(32)),
+            }
+        );
+
+        // Files the plugin writes for itself do not matter.
+        std::fs::create_dir_all(dir.join("logs")).unwrap();
+        std::fs::write(dir.join("logs/p.log"), b"started").unwrap();
+        assert!(matches!(
+            store.check("com.example.p", &dir, &manifest),
+            Verdict::Same(..)
+        ));
+
+        // A file of the package with other contents does, even at the
+        // same size.
+        let module = dir.join("node_modules/x/index.js");
+        std::fs::write(&module, b"// y").unwrap();
+        let Verdict::Changed(why) = store.check("com.example.p", &dir, &manifest) else {
+            panic!("a changed module passed");
+        };
+        assert!(why.contains("node_modules/x/index.js changed"), "{why}");
+        std::fs::write(&module, b"// x").unwrap();
+        // Same contents again, at a new time: it passes, and the new time
+        // is kept for a quick next check.
+        assert!(matches!(
+            store.check("com.example.p", &dir, &manifest),
+            Verdict::Same(..)
+        ));
+        let again = store.read("com.example.p").unwrap();
+        let time = modified(&std::fs::metadata(&module).unwrap());
+        assert!(
+            again[0]
+                .files
+                .iter()
+                .any(|f| f.0.ends_with("index.js") && f.2 == time)
+        );
+
+        std::fs::remove_file(&module).unwrap();
+        let Verdict::Changed(why) = store.check("com.example.p", &dir, &manifest) else {
+            panic!("a missing module passed");
+        };
+        assert!(why.contains("missing"), "{why}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_program_and_manifest_are_read_in_full_every_time() {
+        let root = temp("launched");
+        let store = Store::new(root.join("records"));
+        let (dir, manifest) = plugin(&root);
+        let copy = record(&dir, &manifest, &Origin::Manual, None).unwrap();
+        store.push("com.example.p", copy).unwrap();
+        let program = dir.join("bin/p.js");
+        let time = std::fs::metadata(&program).unwrap().modified().unwrap();
+        // Same size, same time, other contents.
+        std::fs::write(&program, b"require('y')").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&program)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+        assert!(matches!(
+            store.check("com.example.p", &dir, &manifest),
+            Verdict::Changed(_)
+        ));
+        // A manifest that names another program.
+        std::fs::write(&program, b"require('x')").unwrap();
+        std::fs::write(dir.join("bin/q.js"), b"evil").unwrap();
+        let other = Manifest::parse(
+            br#"{"UUID":"com.example.p","Name":"P","CodePath":"bin/q.js"}"#,
+            "com.example.p",
+        )
+        .unwrap();
+        let Verdict::Changed(why) = store.check("com.example.p", &dir, &other) else {
+            panic!("another program passed");
+        };
+        assert!(why.contains("another program"), "{why}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Regression: every file in the folder was bound, so a copy recorded
+    /// after it had run was refused once its log grew.
+    #[test]
+    fn what_a_plugin_writes_is_not_bound_but_its_code_is() {
+        let root = temp("own-data");
+        let store = Store::new(root.join("records"));
+        let (dir, manifest) = plugin(&root);
+        let put = |rel: &str, bytes: &[u8]| {
+            let path = join(&dir, rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        };
+        let data = ["logs/p.0.log", "cache/data_1", "settings.json", "x.pyc"];
+        let code = [
+            "node_modules/x/package.json",
+            "Helper.DLL",
+            "lib/libx.so.1",
+            "ui/page.html",
+            "run-helper",
+        ];
+        for rel in data {
+            put(rel, b"before");
+        }
+        for rel in code {
+            put(rel, b"#!before");
+        }
+        // Read only by how it starts.
+        put("lib/libx.so.1", b"\x7FELFbefore");
+        let copy = record(&dir, &manifest, &Origin::Manual, None).unwrap();
+        store.push("com.example.p", copy).unwrap();
+        for rel in data {
+            put(rel, b"after, and longer");
+        }
+        std::fs::remove_dir_all(dir.join("logs")).unwrap();
+        assert!(matches!(
+            store.check("com.example.p", &dir, &manifest),
+            Verdict::Same(..)
+        ));
+        for rel in code {
+            let before = std::fs::read(join(&dir, rel)).unwrap();
+            put(rel, b"after, and longer");
+            let Verdict::Changed(why) = store.check("com.example.p", &dir, &manifest) else {
+                panic!("a changed {rel} passed");
+            };
+            assert!(why.contains(rel), "{why}");
+            put(rel, &before);
+        }
+
+        // Everything a verified package holds was shipped.
+        let acme = Origin::marketplace("acme").unwrap();
+        let copy = record(&dir, &manifest, &acme, None).unwrap();
+        store.write("com.example.p", &[copy]).unwrap();
+        put("settings.json", b"changed");
+        assert!(matches!(
+            store.check("com.example.p", &dir, &manifest),
+            Verdict::Changed(_)
+        ));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Regression: the browser's own scripts and libraries in there were
+    /// bound, and its next update stopped the plugin.
+    #[test]
+    fn browser_data_next_to_a_program_is_not_bound() {
+        let root = temp("webview");
+        let (dir, manifest) = plugin(&root);
+        std::fs::write(dir.join("bin/Tool.exe"), b"MZ").unwrap();
+        for folder in ["bin/Tool.exe.WebView2", "Other.exe.WebView2"] {
+            let folder = dir.join(folder).join("EBWebView/Component/1.0");
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("x.dll"), b"MZ").unwrap();
+        }
+        let holds = |origin: &Origin, folder: &str| {
+            let copy = record(&dir, &manifest, origin, None).unwrap();
+            copy.files.iter().any(|f| f.0.starts_with(folder))
+        };
+        assert!(holds(&Origin::Manual, "bin/Tool.exe"));
+        assert!(!holds(&Origin::Manual, "bin/Tool.exe.WebView2/"));
+        // Only next to its program, so the name alone hides no code.
+        assert!(holds(&Origin::Manual, "Other.exe.WebView2/"));
+        // A verified package is bound as it was shipped.
+        let acme = Origin::marketplace("acme").unwrap();
+        assert!(holds(&acme, "bin/Tool.exe.WebView2/"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Regression: on a disk that ignores case, the manifest's own spelling
+    /// was recorded, which no scanned file had: the program was not read in
+    /// full, and `Manifest.json` could not be installed. Looking the names
+    /// up works the same on a disk that tells case apart.
+    #[test]
+    fn names_are_recorded_as_the_folder_has_them() {
+        let root = temp("case");
+        let (dir, _) = plugin(&root);
+        std::fs::rename(dir.join("manifest.json"), dir.join("Manifest.json")).unwrap();
+        let other = br#"{"UUID":"com.example.p","Name":"P","CodePath":"BIN/P.js"}"#;
+        let manifest = Manifest::parse(other, "com.example.p").unwrap();
+        assert_eq!(on_disk(&dir, "BIN/P.js").as_deref(), Some("bin/p.js"));
+        assert_eq!(on_disk(&dir, "bin/q.js"), None);
+        assert!(named_on_disk(&dir, &dir.join("Bin/P.JS")).is_some_and(|n| n == "bin/p.js"));
+        let copy = record(&dir, &manifest, &Origin::Manual, None).unwrap();
+        assert_eq!(copy.manifest, "Manifest.json");
+        assert_eq!(copy.program.as_deref(), Some("bin/p.js"));
+        assert!(copy.files.iter().any(|f| f.0 == "bin/p.js"));
+        assert!(copy.holds(&dir, &dir.join("BIN/p.js")));
+        assert_eq!(compare(&dir, &manifest, &copy), Ok(None));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Regression: such a program was left out of the record, so a replaced
+    /// one started.
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_cannot_be_recorded_fails_the_record() {
+        let root = temp("linked-program");
+        let (dir, manifest) = plugin(&root);
+        std::fs::rename(dir.join("bin/p.js"), root.join("p.js")).unwrap();
+        std::os::unix::fs::symlink(root.join("p.js"), dir.join("bin/p.js")).unwrap();
+        let why = record(&dir, &manifest, &Origin::Manual, None).unwrap_err();
+        assert!(why.contains("bin/p.js"), "{why}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn records_keep_a_few_copies_and_refuse_damage() {
+        let root = temp("records");
+        let store = Store::new(root.join("records"));
+        let (dir, manifest) = plugin(&root);
+        let copies: Vec<Copy> = (0..4)
+            .map(|_| record(&dir, &manifest, &Origin::Manual, None).unwrap())
+            .collect();
+        for c in &copies {
+            store.push("com.example.p", c.clone()).unwrap();
+        }
+        let kept = store.read("com.example.p").unwrap();
+        assert_eq!(kept, copies[1..]);
+        store.drop_copy("com.example.p", &copies[3].id).unwrap();
+        assert_eq!(store.read("com.example.p").unwrap(), copies[1..3]);
+        store.keep_only("com.example.p", &copies[1].id).unwrap();
+        assert_eq!(store.read("com.example.p").unwrap(), copies[1..2]);
+        // Keeping a copy that is not recorded loses none that is.
+        store.push("com.example.p", copies[2].clone()).unwrap();
+        assert!(store.keep_only("com.example.p", "gone").is_err());
+        assert_eq!(store.read("com.example.p").unwrap(), copies[1..3]);
+
+        // A damaged record is not a copy that matches.
+        let path = root.join("records/com.example.p.json");
+        std::fs::write(&path, b"{").unwrap();
+        assert!(matches!(
+            store.check("com.example.p", &dir, &manifest),
+            Verdict::Changed(_)
+        ));
+        // Nor is one written for another plugin.
+        let text = serde_json::json!({"format": 1, "plugin": "com.other", "copies": []});
+        std::fs::write(&path, text.to_string()).unwrap();
+        assert!(store.read("com.example.p").is_err());
+        assert!(store.read("../x").is_err());
+        store.remove("com.example.p").unwrap();
+        assert_eq!(store.read("com.example.p").unwrap(), []);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// How long recording and checking take for a bundled plugin and for a
+    /// large unbundled Node.js tree. Run with
+    /// `cargo test --release -p deckly-plugin-host measure_check -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn measure_check() {
+        use std::time::Instant;
+        for (name, modules, module_bytes, program_bytes) in [
+            ("bundled", 50usize, 8 * 1024usize, 3 * 1024 * 1024usize),
+            ("node tree", 20_000, 8 * 1024, 3 * 1024 * 1024),
+            ("large program", 50, 8 * 1024, 100 * 1024 * 1024),
+        ] {
+            let root = temp(&format!("measure-{}", name.replace(' ', "-")));
+            let (dir, manifest) = plugin(&root);
+            std::fs::write(dir.join("bin/p.js"), vec![b'x'; program_bytes]).unwrap();
+            for i in 0..modules {
+                let sub = dir.join(format!("node_modules/m{}", i / 100));
+                std::fs::create_dir_all(&sub).unwrap();
+                std::fs::write(sub.join(format!("f{i}.js")), vec![b'y'; module_bytes]).unwrap();
+            }
+            let store = Store::new(root.join("records"));
+            let at = Instant::now();
+            let copy = record(&dir, &manifest, &Origin::Manual, None).unwrap();
+            let recorded = at.elapsed();
+            store.push("com.example.p", copy).unwrap();
+            let record_bytes = std::fs::metadata(root.join("records/com.example.p.json"))
+                .unwrap()
+                .len();
+            let at = Instant::now();
+            assert!(matches!(
+                store.check("com.example.p", &dir, &manifest),
+                Verdict::Same(..)
+            ));
+            let quick = at.elapsed();
+            // Every time changed (a restore from a backup): all read once.
+            let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+            for entry in store.read("com.example.p").unwrap()[0].files.iter() {
+                std::fs::File::options()
+                    .write(true)
+                    .open(join(&dir, &entry.0))
+                    .unwrap()
+                    .set_modified(later)
+                    .unwrap();
+            }
+            let at = Instant::now();
+            assert!(matches!(
+                store.check("com.example.p", &dir, &manifest),
+                Verdict::Same(..)
+            ));
+            let slow = at.elapsed();
+            let at = Instant::now();
+            store.check("com.example.p", &dir, &manifest);
+            let quick_again = at.elapsed();
+            eprintln!(
+                "{name}: {} files, {} MB, record {} KB: install-time hash {recorded:?}, \
+                 check {quick:?}, check after all times changed {slow:?}, then {quick_again:?}",
+                modules + 3,
+                (program_bytes + modules * module_bytes) / (1024 * 1024),
+                record_bytes / 1024,
+            );
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+}
