@@ -2436,8 +2436,6 @@ fn make_executable(program: &Path) {
     let _ = program;
 }
 
-/// The link file; missing or damaged reads as no links (a damaged file is
-/// noted on standard error, and the tool writes it whole again).
 /// The SHA-256 of at most `max` bytes of a file, read from its start.
 fn hash_from_start(file: &mut File, max: u64) -> std::io::Result<String> {
     use std::io::Seek;
@@ -2445,6 +2443,8 @@ fn hash_from_start(file: &mut File, max: u64) -> std::io::Result<String> {
     provenance::sha256_reader(file.take(max))
 }
 
+/// The link file; missing or damaged reads as no links (a damaged file is
+/// noted on standard error, and the tool writes it whole again).
 fn read_links(path: &Path) -> proto::dev::Links {
     let Ok(meta) = std::fs::metadata(path) else {
         return proto::dev::Links::default();
