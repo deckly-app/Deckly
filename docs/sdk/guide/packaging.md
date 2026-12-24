@@ -98,7 +98,9 @@ The result lists every program:
 The files must be the same plugin and version, built from the same code.
 The workflow that `deckly-cli create` writes,
 `.github/workflows/release.yml`, does all of this when a `v*` tag is
-pushed and attaches the joined file to the GitHub release.
+pushed and attaches the joined file to the GitHub release. Development
+builds of `deckly-cli` can also prepare the version, the tag and that workflow
+for you: see [Release on GitHub](../reference/cli.md#release-on-github-development-builds).
 
 Deckly starts the program for its own target. When the exact target is
 missing, it takes one for the same processor and system, so a `musl` build

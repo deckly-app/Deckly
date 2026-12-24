@@ -825,7 +825,7 @@ fn preview(git: &Git, plan: &Plan) -> Result<(), String> {
         let who = who.rsplitn(3, ' ').last().unwrap_or_default();
         row(
             "Made by",
-            format!("{} (public in the tag)", clean_line(who)),
+            format!("{} (public)", clean_line(who)),
         );
     }
 
