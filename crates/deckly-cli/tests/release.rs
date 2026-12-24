@@ -421,7 +421,7 @@ fn a_new_repository_and_the_release_need_an_approval_each() {
         .collect();
     assert_eq!(writes.len(), 1, "{writes:?}");
     assert!(writes[0].starts_with("repo create ada/clock --public"));
-    assert!(w.calls().iter().all(|c| !c.contains("marketplace")));
+    assert!(w.calls().iter().all(|c| !c.contains("deckly-app/")));
 }
 
 #[test]
