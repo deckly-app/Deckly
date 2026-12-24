@@ -5,13 +5,14 @@
 //! It depends on `deckly-plugin-protocol` only: the manifest, its checks
 //! and the development link file are the same code Deckly uses, so a plugin
 //! that passes here installs there. It never links the SDK, the plugin host
-//! or the app. `cargo` and `git` are run as commands.
+//! or the app. `cargo`, `git` and, for `release`, `gh` are run as commands.
 //!
 //! Deckly is an independent app and is not made, approved or supported by
 //! Elgato or Corsair.
 
 mod args;
 mod build;
+mod bump;
 mod config;
 mod control;
 mod create;
@@ -23,6 +24,9 @@ mod marketplace;
 mod pack;
 mod project;
 mod prompt;
+mod release;
+mod repo;
+mod secrets;
 mod templates;
 mod term;
 mod validate;
@@ -85,6 +89,7 @@ fn run(command: Command) -> Result<(), String> {
             marketplace,
         } => validate::command(&common, start, marketplace),
         Command::Pack { common, merge, out } => pack::command(&common, merge, out),
+        Command::Release(a) => release::command(&a),
         Command::Doctor(c) => doctor::command(&c),
         Command::Log { common, follow, id } => log::command(&common, follow, id),
     }

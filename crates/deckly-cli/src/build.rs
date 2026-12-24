@@ -33,14 +33,24 @@ pub struct Built {
 pub fn build(project: &Project, release: bool) -> Result<Built, String> {
     let profile = if release { "release" } else { "debug" };
     let program = crate::step(&format!("cargo build ({profile})"), || {
-        compile(project, release)
+        compile(project, release, None)
     })?;
     let built = crate::step("assemble the plugin folder", || assemble(project, &program))?;
     Ok(built)
 }
 
+/// Builds a checkout with optimizations and its `Cargo.lock` as it is,
+/// compiling in the folder `target` and assembling under
+/// `project.target_dir`.
+pub fn build_locked(project: &Project, target: &Path) -> Result<Built, String> {
+    let program = crate::step("cargo build (release)", || {
+        compile(project, true, Some(target))
+    })?;
+    crate::step("assemble the plugin folder", || assemble(project, &program))
+}
+
 /// Runs `cargo build` and returns the program it made.
-fn compile(project: &Project, release: bool) -> Result<PathBuf, String> {
+fn compile(project: &Project, release: bool, locked: Option<&Path>) -> Result<PathBuf, String> {
     let mut command = Command::new(cargo());
     command
         .arg("build")
@@ -52,6 +62,13 @@ fn compile(project: &Project, release: bool) -> Result<PathBuf, String> {
         .stdout(Stdio::piped());
     if release {
         command.arg("--release");
+    }
+    if let Some(target) = locked {
+        command
+            .arg("--locked")
+            .arg("--target-dir")
+            .arg(target)
+            .current_dir(&project.dir);
     }
     let mut child = command
         .spawn()

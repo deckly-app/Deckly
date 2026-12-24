@@ -13,6 +13,9 @@ pub fn cargo() -> OsString {
 
 #[derive(Clone, Debug)]
 pub struct Project {
+    /// The package's name and version in `Cargo.toml`.
+    pub package: String,
+    pub version: String,
     /// The folder holding the package's `Cargo.toml`.
     pub dir: PathBuf,
     pub workspace_root: PathBuf,
@@ -126,6 +129,8 @@ fn pick(meta: &Value, here: &Path, package: Option<&str>) -> Result<Project, Str
         .map(PathBuf::from)
         .ok_or("cargo metadata has no workspace root")?;
     Ok(Project {
+        version: chosen["version"].as_str().unwrap_or_default().to_owned(),
+        package: name,
         dir,
         workspace_root,
         manifest_path,
