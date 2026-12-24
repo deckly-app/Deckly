@@ -509,6 +509,30 @@ pub fn start(
     }
 }
 
+/// After another version of a plugin took its place: keeps the settings of
+/// the one before, or puts those back that belong to this one. Before
+/// anything this version sends is handled.
+pub fn settle_settings(host: &Host, state: &Shared, id: &str) {
+    let Some(plugin) = host.plugins().into_iter().find(|p| p.id == id) else {
+        return;
+    };
+    let form = global_form(state, id);
+    match crate::kept_settings::settle(&plugin, form.as_deref()) {
+        Ok(false) => {}
+        Ok(true) => runtime::lock(state).globals_version += 1,
+        Err(e) => runtime::lock(state).notify(format!(
+            "The settings that belong to this version of {id} could not be put back: {e}"
+        )),
+    }
+}
+
+/// The form of a plugin's own settings, as the catalog knows it.
+pub fn global_form(state: &Shared, id: &str) -> Option<Arc<deckly_plugin_host::proto::Form>> {
+    let s = runtime::lock(state);
+    let plugin = s.catalog.plugins.iter().find(|p| p.id == id);
+    plugin.and_then(|p| p.form.clone())
+}
+
 struct Worker {
     state: Shared,
     runtime: Sender<Msg>,
@@ -535,6 +559,7 @@ impl Worker {
             HostEvent::Changed => self.rebuild_catalog(),
             HostEvent::Started(id) => {
                 self.refused.remove(&id);
+                settle_settings(&self.host, &self.state, &id);
                 let _ = self.runtime.send(Msg::PluginStarted(id));
             }
             HostEvent::Command {
@@ -1175,12 +1200,7 @@ fn keep_global_secrets(
     settings: &mut Value,
 ) -> Result<(), String> {
     let plugin = owner.plugin;
-    let form = runtime::lock(state)
-        .catalog
-        .plugins
-        .iter()
-        .find(|p| p.id == plugin)
-        .and_then(|p| p.form.clone());
+    let form = global_form(state, plugin);
     match form.filter(|f| f.secrets().next().is_some()) {
         Some(form) => secrets::keep(
             secrets::vault(),

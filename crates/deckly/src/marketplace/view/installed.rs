@@ -1,10 +1,13 @@
-//! What changes the plugins on this computer: the install controls on a
-//! plugin's page, the consent to a Community plugin, the list of installed
-//! plugins, and the question before one is removed.
+//! What changes the plugins on this computer: the install and update
+//! controls on a plugin's page, the list of installed plugins, and the
+//! questions before a Community plugin is installed, an update that needs a
+//! review is, a plugin goes back to its earlier version, or one is removed.
 
 use super::*;
 use crate::app::status_text;
+use crate::kept_settings;
 use crate::marketplace::manage::{Also, Copy, Step, Task};
+use crate::marketplace::review::{self, Concern};
 use deckly_plugin_host::{Origin, Status};
 
 /// What the user pressed, done after everything is drawn.
@@ -12,6 +15,15 @@ enum Pressed {
     Install(Arc<Listed>),
     /// The same release again; the user agreed to it already.
     Again(Arc<Listed>),
+    Update(Arc<Listed>),
+    /// The same update again, with what the user agreed to.
+    UpdateAgain(Arc<Listed>, Vec<Concern>),
+    /// Shows the plugin's page.
+    Open(Arc<Listed>),
+    GoBack(Copy),
+    /// Asks the Marketplace for its catalog.
+    Check,
+    CheckDaily(bool),
     Cancel(String),
     Dismiss(String),
     Enable(Copy, bool),
@@ -31,6 +43,18 @@ impl Window {
             None => {}
             Some(Pressed::Install(plugin)) => self.ask_to_install(ctx, &plugin),
             Some(Pressed::Again(plugin)) => self.install(ctx, &plugin),
+            Some(Pressed::Update(plugin)) => self.ask_to_update(ctx, &plugin),
+            Some(Pressed::UpdateAgain(plugin, agreed)) => {
+                self.update_plugin(ctx, &plugin, agreed);
+            }
+            Some(Pressed::Open(plugin)) => self.select(Some(plugin)),
+            Some(Pressed::GoBack(copy)) => {
+                let kept = copy.kept.as_ref();
+                let settings = kept.is_some_and(|k| kept_settings::has(&copy.id, &k.copy));
+                self.going_back = Some((copy, settings));
+            }
+            Some(Pressed::Check) => self.reload(ctx),
+            Some(Pressed::CheckDaily(on)) => self.manager.updates().set_enabled(on),
             Some(Pressed::Cancel(id)) => self.manager.cancel(&id),
             Some(Pressed::Dismiss(id)) => self.manager.dismiss(&id),
             Some(Pressed::Enable(copy, on)) => self.manager.set_enabled(ctx, &copy, on),
@@ -64,8 +88,13 @@ impl Window {
                         });
                     });
                     state(ui, copy);
+                    way_back(ui, copy, &mut pressed);
                 });
                 ui.add_space(14.0);
+                if copy.is_older_than(plugin) {
+                    self.update_controls(ui, copy, plugin, &mut pressed);
+                    ui.add_space(14.0);
+                }
             }
             (_, Some(copy)) => {
                 banner(ui, icon::WARNING, &copy.in_the_way(), "", None);
@@ -96,6 +125,84 @@ impl Window {
         self.pressed(ui.ctx(), pressed);
     }
 
+    /// The newer version, what is new in it, and Update.
+    fn update_controls(
+        &self,
+        ui: &mut Ui,
+        copy: &Copy,
+        plugin: &Arc<Listed>,
+        pressed: &mut Option<Pressed>,
+    ) {
+        let details = match &self.details {
+            Some((_, Slot::Ready(details))) => Some(details),
+            _ => None,
+        };
+        let concerns = details.map(|d| self.manager.review(copy, plugin, d));
+        let review = concerns.as_ref().is_some_and(|c| !c.is_empty());
+        let blocked = self.blocked().or(match &self.details {
+            Some((_, Slot::Ready(_))) => None,
+            Some((_, Slot::Failed(_))) => {
+                Some("What this version declares could not be loaded, so it cannot be compared.")
+            }
+            _ => Some("Loading what this version declares."),
+        });
+        strip(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(text(icon::ARROW_CIRCLE_UP, 18.0, LINK));
+                let title = format!("Version {} is available", plugin.version);
+                ui.label(strong(title, 14.0));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let label = if review { "Review update" } else { "Update" };
+                    let spoken = format!("{label}: {} {}", plugin.name, plugin.version);
+                    let glyph = if review {
+                        icon::MAGNIFYING_GLASS
+                    } else {
+                        icon::DOWNLOAD_SIMPLE
+                    };
+                    if main_button(ui, glyph, label, &spoken, blocked.is_none()).clicked() {
+                        *pressed = Some(Pressed::Update(plugin.clone()));
+                    }
+                });
+            });
+            let size = plugin.download.map(size_text).unwrap_or_default();
+            let then = if copy.enabled {
+                "The plugin restarts with it; other plugins go on."
+            } else {
+                "The plugin is turned off and stays off."
+            };
+            let what = format!(
+                "It replaces version {}, {size} to download. {then} Your keys and their settings \
+                 stay.",
+                copy.version
+            );
+            para(ui, &what, 12.0, TEXT_DIM);
+            if self.manager.updates().was_left(&plugin.id, &plugin.version) {
+                para(
+                    ui,
+                    "You went back from this version, so Deckly does not count it as an update.",
+                    12.0,
+                    TEXT_DIM,
+                );
+            }
+            if let Some(why) = blocked {
+                para(ui, why, 12.0, WARNING);
+            }
+            if review {
+                para(
+                    ui,
+                    "It changes something that you have to look at before you update.",
+                    12.0,
+                    WARNING,
+                );
+            }
+            if let Some(details) = details {
+                ui.add_space(6.0);
+                ui.label(strong(format!("What's new in {}", plugin.version), 13.0));
+                changes(ui, details);
+            }
+        });
+    }
+
     /// Says what went wrong, and offers another try while the catalog still
     /// has the plugin.
     fn failure(&self, ui: &mut Ui, id: &str, task: &Task, pressed: &mut Option<Pressed>) {
@@ -105,10 +212,12 @@ impl Window {
         let now = self.index.as_ref().and_then(|i| i.get(id));
         let again = task.plugin.as_ref().and_then(|agreed| {
             let now = now.filter(|now| now.available())?;
-            Some(if now.same_offer(agreed) {
-                Pressed::Again(now.clone())
-            } else {
-                Pressed::Install(now.clone())
+            Some(match (&task.agreed, now.same_offer(agreed)) {
+                (Some(yes), true) => Pressed::UpdateAgain(now.clone(), yes.clone()),
+                // What is new and what changes is on its page.
+                (Some(_), false) => Pressed::Open(now.clone()),
+                (None, true) => Pressed::Again(now.clone()),
+                (None, false) => Pressed::Install(now.clone()),
             })
         });
         let again = again.filter(|_| self.blocked().is_none());
@@ -158,6 +267,7 @@ impl Window {
                         12.0,
                         TEXT_DIM,
                     );
+                    self.update_check(ui, &mut pressed);
                     ui.add_space(10.0);
                     for (id, task) in &tasks {
                         if !task.runs() {
@@ -198,6 +308,62 @@ impl Window {
         self.pressed(ui.ctx(), pressed);
     }
 
+    /// When updates were looked for, and whether that happens by itself.
+    fn update_check(&self, ui: &mut Ui, pressed: &mut Option<Pressed>) {
+        if self.source.is_none() {
+            return;
+        }
+        let updates = self.manager.updates();
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let on = updates.enabled();
+            let what = "Look for plugin updates once a day";
+            if switch(ui, on, what).clicked() {
+                *pressed = Some(Pressed::CheckDaily(!on));
+            }
+            ui.label(text(what, 13.0, TEXT)).on_hover_text(
+                "Reads the Marketplace's catalog. Nothing is installed until you press Update.",
+            );
+            ui.add_space(12.0);
+            if self.updates.is_some() {
+                ui.add(egui::Spinner::new().size(14.0).color(TEXT_DIM));
+                ui.label(text("Checking", 12.0, TEXT_DIM));
+                return;
+            }
+            if button(ui, icon::ARROWS_CLOCKWISE, "Check now").clicked() {
+                *pressed = Some(Pressed::Check);
+            }
+            let last = match updates.last() {
+                Some(at) => format!("Last checked {}", ago(SystemTime::now(), at)),
+                None => "Not checked yet".to_owned(),
+            };
+            ui.label(text(last, 12.0, TEXT_DIM));
+        });
+        match &self.problem {
+            _ if self.updates.is_some() => {}
+            Some(Problem::Offline(_)) => {
+                para(
+                    ui,
+                    "The Marketplace can't be reached, so there may be newer versions than \
+                     shown here.",
+                    12.0,
+                    WARNING,
+                );
+            }
+            Some(Problem::Refused(_)) => {
+                para(
+                    ui,
+                    "The current catalog could not be verified, so there may be newer versions \
+                     than shown here.",
+                    12.0,
+                    WARNING,
+                );
+            }
+            None => {}
+        }
+    }
+
     /// One installed plugin. Returns whether to open its page.
     fn row(
         &mut self,
@@ -206,10 +372,12 @@ impl Window {
         task: Option<&Task>,
         pressed: &mut Option<Pressed>,
     ) -> bool {
-        // The badge and the publisher's name come from the catalog, and only
-        // for the copy that came from there. A manifest can claim anything.
+        // The badge and the publisher's name are those the catalog had for
+        // the installed version, or else has now, and only for the copy that
+        // came from there. A manifest can claim anything.
         let listed = self.index.as_ref().and_then(|i| i.get(&copy.id));
         let listed = listed.filter(|plugin| copy.is_from(plugin)).cloned();
+        let update = self.update_of(copy).cloned();
         let picture = copy.icon.as_ref().map(|image| {
             let texture = self.copy_icons.entry(image.id).or_insert_with(|| {
                 let size = [image.img.width() as usize, image.img.height() as usize];
@@ -230,7 +398,8 @@ impl Window {
                     ui.spacing_mut().item_spacing.y = 3.0;
                     ui.horizontal(|ui| {
                         if let Some(plugin) = &listed {
-                            badge(ui, plugin.badge);
+                            let own = copy.declared().map(review::badge_of);
+                            badge(ui, own.unwrap_or(plugin.badge));
                         }
                         line(ui, strong(&copy.name, 14.0));
                     });
@@ -243,10 +412,34 @@ impl Window {
                     ui.add(Label::new(text(from, 12.0, TEXT_DIM)).wrap())
                         .on_hover_text(&copy.id);
                     state(ui, copy);
+                    if let Some(new) = &update {
+                        let left = self.manager.updates().was_left(&new.id, &new.version);
+                        let what = match left {
+                            false => format!("Version {} is available", new.version),
+                            true => {
+                                format!(
+                                    "Version {} is available; you went back from it",
+                                    new.version
+                                )
+                            }
+                        };
+                        let color = if left { TEXT_DIM } else { LINK };
+                        ui.label(text(what, 12.0, color));
+                    }
+                    if task.is_none() {
+                        way_back(ui, copy, pressed);
+                    }
                     if listed.is_some() {
-                        let r = button(ui, "", "Show in Marketplace");
+                        let label = match update {
+                            Some(_) => "See the update",
+                            None => "Show in Marketplace",
+                        };
+                        let r = button(ui, "", label);
                         r.widget_info(|| {
-                            let label = format!("Show {} in the Marketplace", copy.name);
+                            let label = match update {
+                                Some(_) => format!("See the update of {}", copy.name),
+                                None => format!("Show {} in the Marketplace", copy.name),
+                            };
                             WidgetInfo::labeled(WidgetType::Button, true, label)
                         });
                         open = r.clicked();
@@ -271,6 +464,154 @@ impl Window {
     pub(super) fn questions(&mut self, ui: &mut Ui) {
         self.consent_question(ui);
         self.removal_question(ui);
+        self.review_question(ui);
+        self.back_question(ui);
+    }
+
+    /// Before an update that changes who makes the plugin, what it uses, or
+    /// takes away an action in use.
+    fn review_question(&mut self, ui: &mut Ui) {
+        let Some((plugin, copy, concerns)) = self.reviewed.clone() else {
+            return;
+        };
+        let blocked = self.blocked();
+        let details = match &self.details {
+            Some((_, Slot::Ready(details))) => Some(details.clone()),
+            _ => None,
+        };
+        let (mut update, mut cancel) = (false, false);
+        let modal = dialog(ui, "marketplace-review", |ui, scroll| {
+            let title = strong(format!("Review the update of {}", copy.name), 18.0);
+            ui.add(Label::new(title).wrap());
+            ui.add_space(6.0);
+            scroll.show(ui, |ui| {
+                let from_to = format!(
+                    "Version {} would replace version {}. It changes this:",
+                    plugin.version, copy.version
+                );
+                para(ui, &from_to, 13.0, TEXT);
+                ui.add_space(8.0);
+                for concern in &concerns {
+                    show(ui, concern);
+                }
+                if concerns.contains(&Concern::Unknown) {
+                    ui.add_space(4.0);
+                    ui.label(strong(format!("Version {}", plugin.version), 14.0));
+                    ui.add_space(4.0);
+                    fact(ui, "Publisher", &plugin.publisher);
+                    fact(ui, "Publisher ID", &plugin.publisher_id);
+                    self.link(ui, icon::GIT_BRANCH, "Source code", &plugin.repository);
+                    if let Some(details) = &details {
+                        costs(ui, details);
+                        ui.add_space(6.0);
+                        access(ui, details);
+                    }
+                }
+            });
+            ui.add_space(10.0);
+            if let Some(why) = blocked {
+                para(ui, why, 12.0, WARNING);
+            }
+            ui.horizontal(|ui| {
+                cancel = button(ui, "", "Cancel").clicked();
+                let spoken = format!("Update {} to {}", plugin.name, plugin.version);
+                let glyph = icon::DOWNLOAD_SIMPLE;
+                update = main_button(ui, glyph, "Update", &spoken, blocked.is_none()).clicked();
+            });
+        });
+        if update {
+            self.reviewed = None;
+            self.update_plugin(ui.ctx(), &plugin, concerns);
+        } else if cancel || modal {
+            self.reviewed = None;
+        }
+    }
+
+    /// Before a plugin goes back to the version that was kept.
+    fn back_question(&mut self, ui: &mut Ui) {
+        let Some((copy, settings)) = self.going_back.clone() else {
+            return;
+        };
+        let Some(kept) = copy.kept.clone() else {
+            self.going_back = None;
+            return;
+        };
+        let (mut back, mut cancel) = (false, false);
+        let modal = dialog(ui, "marketplace-back", |ui, scroll| {
+            let (old, now) = (clean(&kept.version), &copy.version);
+            let title = strong(format!("Go back to version {old} of {}?", copy.name), 18.0);
+            ui.add(Label::new(title).wrap());
+            ui.add_space(6.0);
+            scroll.show(ui, |ui| {
+                let runs = if copy.enabled {
+                    "The plugin restarts. If the old version does not start, this one stays."
+                } else {
+                    "The plugin is turned off and stays off."
+                };
+                let what = format!(
+                    "Version {old}, which was kept on this computer, takes the place of version \
+                     {now}. {runs}"
+                );
+                para(ui, &what, 13.0, TEXT);
+                ui.add_space(8.0);
+                let (title, body) = if settings {
+                    (
+                        "The plugin's shared settings go back",
+                        format!(
+                            "They become what they were when version {now} was installed. \
+                             Changes to them since then are lost."
+                        ),
+                    )
+                } else {
+                    (
+                        "The plugin's shared settings stay as they are",
+                        format!("Deckly did not keep those of version {old}."),
+                    )
+                };
+                item(ui, icon::ARROW_COUNTER_CLOCKWISE, LINK, title, &body);
+                item(
+                    ui,
+                    icon::CHECK,
+                    SUCCESS,
+                    "Your keys stay as they are now",
+                    &format!(
+                        "Everything you changed since the update stays, and so does what version \
+                         {now} changed in the settings of its keys. Version {old} may not \
+                         understand all of that."
+                    ),
+                );
+                item(
+                    ui,
+                    icon::KEY,
+                    LINK,
+                    "Passwords and tokens do not go back",
+                    "Deckly makes no copies of them. The plugin goes on with those saved now; \
+                     enter them again if it asks.",
+                );
+                para(
+                    ui,
+                    &format!(
+                        "Version {now} is deleted. Deckly will not count it as an update again, \
+                         but you can still install it from the plugin's page."
+                    ),
+                    12.0,
+                    TEXT_DIM,
+                );
+            });
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                cancel = button(ui, "", "Cancel").clicked();
+                let spoken = format!("Go back to version {old} of {}", copy.name);
+                let glyph = icon::ARROW_COUNTER_CLOCKWISE;
+                back = main_button(ui, glyph, "Go back", &spoken, true).clicked();
+            });
+        });
+        if back {
+            self.going_back = None;
+            self.manager.roll_back(ui.ctx(), &copy);
+        } else if cancel || modal {
+            self.going_back = None;
+        }
     }
 
     /// Before a Community plugin is installed.
@@ -445,8 +786,110 @@ fn strip(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
         });
 }
 
+/// The version before the installed one, if it can be gone back to.
+fn way_back(ui: &mut Ui, copy: &Copy, pressed: &mut Option<Pressed>) {
+    let Some(kept) = &copy.kept else { return };
+    let version = clean(&kept.version);
+    let r = button(
+        ui,
+        icon::ARROW_COUNTER_CLOCKWISE,
+        &format!("Go back to {version}"),
+    );
+    r.widget_info(|| {
+        let label = format!("Go back to version {version} of {}", copy.name);
+        WidgetInfo::labeled(WidgetType::Button, true, label)
+    });
+    if r.clicked() {
+        *pressed = Some(Pressed::GoBack(copy.clone()));
+    }
+}
+
+/// One thing an update changes.
+fn show(ui: &mut Ui, concern: &Concern) {
+    let from_to = |from: &str, to: &str| format!("Before: {from}\nNow: {to}");
+    match concern {
+        Concern::Unknown => item(
+            ui,
+            icon::QUESTION,
+            WARNING,
+            "Deckly cannot compare it with the installed version",
+            "It has no note of what the installed version declared. Look at who makes this one \
+             and what it uses.",
+        ),
+        Concern::Publisher { from, to } => item(
+            ui,
+            icon::USER_SWITCH,
+            WARNING,
+            "The publisher has another name",
+            &format!("{}\nThe publisher ID is the same.", from_to(from, to)),
+        ),
+        Concern::Community => item(
+            ui,
+            icon::USERS_THREE,
+            WARNING,
+            "It is a Community plugin now",
+            "The installed version was made by the Deckly project; this one was not.",
+        ),
+        Concern::Repository { from, to } => item(
+            ui,
+            icon::GIT_BRANCH,
+            WARNING,
+            "Its source code is in another place",
+            &from_to(from, to),
+        ),
+        Concern::Access { what, why } => {
+            item(ui, icon::KEY, WARNING, &format!("New access: {what}"), why)
+        }
+        Concern::Reason { what, from, to } => item(
+            ui,
+            icon::KEY,
+            WARNING,
+            &format!("Another reason for access: {what}"),
+            &from_to(from, to),
+        ),
+        Concern::Paid(service) => item(
+            ui,
+            icon::CREDIT_CARD,
+            WARNING,
+            &format!("It needs a paid service now: {service}"),
+            "",
+        ),
+        Concern::Removed { action, places } => {
+            const SHOWN: usize = 12;
+            let on = match review::keys(places) {
+                1 => "1 key uses it".to_owned(),
+                n => format!("{n} keys use it"),
+            };
+            let mut body = format!("{on} and will stop working:");
+            for place in places.iter().take(SHOWN) {
+                body.push_str(&format!("\n{place}"));
+            }
+            if places.len() > SHOWN {
+                body.push_str(&format!("\nand {} more", places.len() - SHOWN));
+            }
+            let title = format!("The action \"{action}\" is gone");
+            item(ui, icon::TRASH, WARNING, &title, &body);
+        }
+    }
+}
+
+/// How long ago something was, in words.
+pub(in crate::marketplace) fn ago(now: SystemTime, at: SystemTime) -> String {
+    let hours = now.duration_since(at).map_or(0, |d| d.as_secs() / 3600);
+    match hours {
+        0 => "less than an hour ago".into(),
+        1 => "an hour ago".into(),
+        2..48 => format!("{hours} hours ago"),
+        _ => format!("on {}", date(at)),
+    }
+}
+
 fn install_button(ui: &mut Ui, label: &str, spoken: &str, enabled: bool) -> Response {
-    let content = format!("{}  {label}", icon::DOWNLOAD_SIMPLE);
+    main_button(ui, icon::DOWNLOAD_SIMPLE, label, spoken, enabled)
+}
+
+fn main_button(ui: &mut Ui, glyph: &str, label: &str, spoken: &str, enabled: bool) -> Response {
+    let content = format!("{glyph}  {label}");
     let r = ui.add_enabled(
         enabled,
         Button::new(
@@ -560,11 +1003,12 @@ fn came_from(copy: &Copy, listed: Option<&Listed>) -> String {
             folder.display()
         );
     }
-    match (&copy.origin, listed) {
-        (Some(Origin::Marketplace { .. }), Some(plugin)) => format!(
-            "From the Marketplace, by {} ({})",
-            plugin.publisher, plugin.publisher_id
-        ),
+    let own = copy.declared().map(|d| clean(&d.publisher));
+    let name = own.or_else(|| listed.map(|plugin| plugin.publisher.clone()));
+    match (&copy.origin, name) {
+        (Some(Origin::Marketplace { publisher }), Some(name)) => {
+            format!("From the Marketplace, by {name} ({})", clean(publisher))
+        }
         (Some(Origin::Marketplace { publisher }), None) => {
             format!("From the Marketplace, publisher {}", clean(publisher))
         }

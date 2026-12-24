@@ -425,6 +425,53 @@ Install records and saved settings by origin (T18):
 - Not built yet: removing the secrets and global settings kept for an
   origin that is gone.
 
+Updates of one plugin and the way back (T21):
+
+- `marketplace/updates.rs` reads the signed catalog once a day while
+  Deckly runs, unless the user turned that off
+  (`check_plugin_updates` in the settings, a switch in the Installed view),
+  and "Check now" or opening the window reads it at any time. The time is
+  kept in `updates.json` in the Marketplace's folder, so a restart does not
+  ask again. A failed check is tried again after an hour. A time that lies
+  in the future, from before the clock was set back, does not hold up a
+  check; the trust store may still refuse the catalog until the clock has
+  passed the time of the last one it accepted. A check never installs.
+- An update is the newest compatible release by version, above the installed
+  version, for a copy recorded as an install from the same publisher.
+  Manual, kept and linked copies, and a listing whose publisher ID changed,
+  get none.
+- A Marketplace install record holds what its release declared
+  (`Declared`: publisher name, badge, repository, access with reasons, paid
+  services, actions). `marketplace/review.rs` compares it with the new
+  release. A changed publisher name or repository, a Deckly plugin that
+  becomes a Community one, new access or another reason for it, a new paid
+  service, and a removed action that keys use (steps of multi-actions,
+  folders and pinned keys included, each place named) need a separate yes. So
+  does a copy recorded before this was kept, because nothing can be compared.
+  The comparison is made again after the download, right before the files
+  change; anything the user did not agree to ends the update.
+- The authorization, download and final check are those of an install. The
+  copy replaced by the transaction (`.<folder>.previous`) is separate from
+  the one kept for later (`.<folder>.kept`, recorded as `kept`). Only once
+  the new version has answered (or is in place, for a plugin that is off,
+  which is never started) does the previous copy become the kept one, in
+  place of an older one. Until then a failure or a stop of Deckly
+  leaves the installed version, its global settings and the older kept copy.
+- `kept_settings.rs` saves the plugin's global settings for the kept copy in
+  `plugin-previous/<plugin id>.d/` in the data folder. There are only
+  references to secrets in them, never values.
+- `Host::roll_back` puts the kept copy back by the same steps as an update.
+  All its files must match the record, and it must have the same publisher.
+  `Updates::may_go_back` is the one place that can refuse a version; it
+  has nothing to refuse until the catalog can name revoked releases. The
+  global settings go back with it; keys, their settings and the secrets stay
+  as they are. There is one way back and none forward: the version left is
+  deleted, and is not counted as an update again until a later one appears,
+  but can be installed from its page.
+- Limits: what a newer version changed in its keys' settings, or outside
+  Deckly, is not undone. If Deckly is stopped between the last steps of a
+  second update, the older kept copy can be lost; the installed one is not.
+
 ## Goals
 
 - Writing a plugin takes one Rust crate and no HTML, JavaScript or manifest

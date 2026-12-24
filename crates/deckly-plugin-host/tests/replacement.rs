@@ -133,6 +133,10 @@ impl Fixture {
             .arg(std::env::current_exe().unwrap())
             .args(["--exact", test, "--ignored", "--nocapture"])
             .env(ROOT, &self.0)
+            // A limit on file sizes would also end it for writing to a log
+            // that this run's output goes to.
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .spawn()
             .unwrap()
     }

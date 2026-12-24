@@ -27,7 +27,7 @@ pub use guard::{GUARD_ARG, run_guard};
 pub use manifest::{Entry, Manifest};
 pub use pipe::session;
 pub use protocol::{AppInfo, Command, DeviceInfo, Instance, TitleParameters};
-pub use provenance::{Origin, Provenance, Release};
+pub use provenance::{Declared, Origin, Provenance, Release};
 
 use protocol::{REGISTER_INSPECTOR, REGISTER_PLUGIN};
 use server::{Server, ServerEvent};
@@ -123,6 +123,10 @@ pub struct Plugin {
     /// was not started because its files differ from that record. To show,
     /// and to find what the copy saved; it is no proof of what is on disk.
     pub recorded: Option<Provenance>,
+    /// The release before the installed one, when it can be gone back to
+    /// ([`Host::roll_back`]): from the same publisher, and its files are the
+    /// recorded ones.
+    pub kept: Option<Provenance>,
     /// Whether the user lets the installed copy run. A development plugin
     /// always is: its link decides.
     pub enabled: bool,
@@ -284,6 +288,7 @@ pub struct Host {
     server: Server,
     plugins_dir: PathBuf,
     logs_dir: PathBuf,
+    records: provenance::Store,
 }
 
 fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
@@ -333,9 +338,10 @@ impl Host {
             server: server.clone(),
             plugins_dir: config.plugins_dir.clone(),
             logs_dir: config.logs_dir.clone(),
+            records: provenance::Store::new(config.provenance_dir.clone()),
         };
         let mut supervisor = Supervisor {
-            provenance: provenance::Store::new(config.provenance_dir.clone()),
+            provenance: host.records.clone(),
             ctl: host.ctl.clone(),
             inspector_place: None,
             node_waiting: HashMap::new(),
@@ -371,6 +377,9 @@ impl Host {
         for p in &mut plugins {
             if s.hidden(p) {
                 p.manifest = None;
+            }
+            if s.pending.contains(&p.id) {
+                p.kept = None;
             }
         }
         plugins
@@ -649,7 +658,8 @@ impl Host {
             let staged = install::stage_archive_file(file, &self.plugins_dir);
             (staged.map_err(|e| e.to_string())?, Some(hash))
         };
-        self.install_staged(staged, &Origin::Manual, package, None)
+        let copy = provenance::record(&staged.dir, &staged.manifest, &Origin::Manual, package)?;
+        self.install_staged(staged, copy, None)
     }
 
     /// Installs a Marketplace release from its downloaded package. The
@@ -663,6 +673,9 @@ impl Host {
     /// from another publisher or linked for development. That is decided on
     /// the host's thread together with `approve`, so nothing can come in
     /// between. Blocks like [`Host::install`].
+    ///
+    /// When it replaces an earlier release of the same publisher, that one is
+    /// kept once the new one has started, for [`Host::roll_back`].
     pub fn install_release(
         &self,
         mut package: File,
@@ -706,21 +719,55 @@ impl Host {
             .as_ref()
             .ok_or("the package does not hold a Deckly plugin")?;
         pipe::program(&staged.dir, deckly).map_err(|why| format!("the plugin {why}"))?;
+        // What the user was told about removed actions came from the catalog.
+        let declared = release.declared.iter().flat_map(|d| &d.actions);
+        if let Some((id, _)) = declared
+            .into_iter()
+            .find(|(id, _)| found.action(id).is_none())
+        {
+            return Err(format!(
+                "the package does not have the action {id} that the catalog lists"
+            ));
+        }
         let terms = Terms {
             origin: origin.clone(),
             approve,
         };
-        self.install_staged(staged, &origin, Some(hash), Some(terms))
+        let mut copy = provenance::record(&staged.dir, &staged.manifest, &origin, Some(hash))?;
+        copy.declared.clone_from(&release.declared);
+        self.install_staged(staged, copy, Some(terms))
+    }
+
+    /// Goes back to the release before the installed one ([`Plugin::kept`]),
+    /// which was kept on this computer. A copy of it goes through the same
+    /// steps as an install: `approve` is asked last, and if it does not
+    /// start, the installed release goes on. Once it has started, the
+    /// release it replaced is deleted. Blocks like [`Host::install`].
+    pub fn roll_back(&self, plugin: &str, approve: Approve) -> Result<String, String> {
+        let kept = self.records.kept(plugin)?;
+        let kept = kept.ok_or("no earlier version of it is kept")?;
+        let origin = kept.origin().ok_or("its install record is damaged")?;
+        let dir = install::kept_dir(&self.plugins_dir, plugin);
+        if !pipe::is_plugin_dir(&dir) {
+            return Err("the version that was kept is gone".into());
+        }
+        let staged = install::stage_folder(&dir, &self.plugins_dir).map_err(|e| e.to_string())?;
+        // The copy is compared, so nothing can change it in between.
+        let copy = kept
+            .put_back(&staged.dir, &staged.manifest)
+            .map_err(|why| format!("the version that was kept has changed ({why})"))?;
+        if staged.manifest.uuid != plugin {
+            return Err("the version that was kept is another plugin".into());
+        }
+        self.install_staged(staged, copy, Some(Terms { origin, approve }))
     }
 
     fn install_staged(
         &self,
         staged: install::Staged,
-        origin: &Origin,
-        package: Option<String>,
+        copy: provenance::Copy,
         terms: Option<Terms>,
     ) -> Result<String, String> {
-        let copy = provenance::record(&staged.dir, &staged.manifest, origin, package)?;
         let (tx, rx) = channel();
         let _ = self
             .ctl
@@ -895,6 +942,9 @@ impl Supervisor {
                     self.slots.remove(&id);
                     let result =
                         install::remove(&self.config.plugins_dir, &id).map_err(|e| e.to_string());
+                    if result.is_ok() {
+                        self.drop_kept(&id);
+                    }
                     if result.is_ok()
                         && let Err(e) = self.provenance.remove(&id)
                     {
@@ -957,6 +1007,7 @@ impl Supervisor {
             .and_then(|()| match terms {
                 Some(terms) => self
                     .check_replaceable(&id, &terms.origin)
+                    .and_then(|()| self.check_kept(&id, &copy))
                     .and_then(|()| (terms.approve)()),
                 None => Ok(()),
             });
@@ -999,6 +1050,7 @@ impl Supervisor {
             Ok(None) => {
                 // Copies recorded earlier are gone from the disk.
                 let _ = self.provenance.keep_only(&id, &copy.id);
+                self.drop_kept(&id);
                 // So is what a copy removed without Deckly was set to.
                 if let Err(e) = self.provenance.set_enabled(&id, true) {
                     self.note(&id, &format!("it stays turned off: {e}"));
@@ -1045,6 +1097,56 @@ impl Supervisor {
             None => return Ok(()),
         };
         Err(format!("{other} is in its place; remove that first"))
+    }
+
+    /// Whether `copy`, if it was put back from the kept one, still may be:
+    /// another change can have come first.
+    fn check_kept(&self, id: &str, copy: &provenance::Copy) -> Result<(), String> {
+        if copy.came_back.is_none() {
+            return Ok(());
+        }
+        let kept = self.provenance.kept(id)?.map(|k| k.id);
+        if kept != copy.came_back || !install::is_installed(&self.config.plugins_dir, id) {
+            return Err("the version that was kept is not there any more".into());
+        }
+        Ok(())
+    }
+
+    /// Notes which release `id` can go back to, for [`Host::plugins`].
+    fn look_for_kept(&self, id: &str) {
+        let installed = {
+            let s = lock(&self.shared);
+            let plugin = s.plugins.iter().find(|p| p.id == id);
+            plugin.and_then(|p| p.recorded.clone())
+        };
+        let find = |installed: Provenance| {
+            let kept = self.provenance.kept(id).ok()??;
+            let found = kept.provenance()?;
+            // A replacement or a way back that was interrupted can leave
+            // the entry of the copy that is in place.
+            let same =
+                found.copy == installed.copy || installed.came_back.as_ref() == Some(&found.copy);
+            if same || found.origin != installed.origin {
+                return None;
+            }
+            let dir = install::kept_dir(&self.config.plugins_dir, id);
+            let manifest = pipe::load(&dir).ok().filter(|m| m.uuid == id)?;
+            provenance::compare(&dir, &manifest, &kept).ok()?;
+            Some(found)
+        };
+        let kept = installed.and_then(find);
+        if let Some(p) = lock(&self.shared).plugins.iter_mut().find(|p| p.id == id) {
+            p.kept = kept;
+        }
+    }
+
+    fn drop_kept(&self, id: &str) {
+        let dropped = install::drop_kept(&self.config.plugins_dir, id)
+            .map_err(|e| e.to_string())
+            .and_then(|()| self.provenance.set_kept(id, None));
+        if let Err(e) = dropped {
+            self.note(id, &format!("cannot delete its earlier version: {e}"));
+        }
     }
 
     fn set_enabled(&mut self, id: &str, enabled: bool) -> Result<(), String> {
@@ -1102,15 +1204,19 @@ impl Supervisor {
     fn verify(&mut self, id: &str, dir: &Path, manifest: &Manifest) -> Option<Provenance> {
         if self.is_linked(id) {
             return Some(Provenance {
+                copy: String::new(),
                 origin: Origin::Development,
                 version: manifest.version.clone(),
                 package_sha256: None,
+                declared: None,
+                came_back: None,
             });
         }
         let set_recorded = |recorded: Option<Provenance>| {
             if let Some(p) = lock(&self.shared).plugins.iter_mut().find(|p| p.id == id) {
                 p.recorded = recorded;
             }
+            self.look_for_kept(id);
         };
         let refused = match self.provenance.check(id, dir, manifest) {
             provenance::Verdict::Same(copy, count) => match copy.provenance() {
@@ -1126,9 +1232,12 @@ impl Supervisor {
             },
             provenance::Verdict::Unrecorded => {
                 let found = Provenance {
+                    copy: String::new(),
                     origin: Origin::Manual,
                     version: manifest.version.clone(),
                     package_sha256: None,
+                    declared: None,
+                    came_back: None,
                 };
                 // Without a record it cannot be checked, as before Deckly
                 // kept records; it still runs.
@@ -1165,15 +1274,49 @@ impl Supervisor {
 
     /// Keeps the new copy of a plugin being replaced.
     fn confirm(&mut self, id: &str) -> Result<(), String> {
-        if let Some(r) = self.replacing.get(id) {
-            r.replacement
-                .confirm()
-                .map_err(|e| format!("cannot finish replacing it: {e}"))?;
-            // The previous copy is gone; a failure here only leaves an
-            // entry no copy matches.
-            let _ = self.provenance.keep_only(id, &r.copy);
+        let Some(r) = self.replacing.get(id) else {
+            return Ok(());
+        };
+        let fail = |e: &dyn std::fmt::Display| format!("cannot finish replacing it: {e}");
+        match self.worth_keeping(id, r) {
+            Some(previous) => {
+                let earlier = self.provenance.kept(id).unwrap_or_default();
+                // Recorded first: a stop in between undoes the replacement,
+                // and the entry then names the copy in place, which nobody
+                // is offered to go back to.
+                self.provenance.set_kept(id, Some(previous))?;
+                if let Err(e) = r.replacement.keep() {
+                    let _ = self.provenance.set_kept(id, earlier);
+                    return Err(fail(&e));
+                }
+            }
+            None => {
+                r.replacement.confirm().map_err(|e| fail(&e))?;
+                self.drop_kept(id);
+            }
         }
+        // The previous copy is not in its place any more; a failure here
+        // only leaves an entry no copy matches.
+        let _ = self.provenance.keep_only(id, &r.copy);
+        self.look_for_kept(id);
         Ok(())
+    }
+
+    /// The record of the copy being replaced, if it is an earlier release of
+    /// the same publisher whose files are still the recorded ones. The copy
+    /// a way back leaves behind is not kept.
+    fn worth_keeping(&self, id: &str, r: &Replacing) -> Option<provenance::Copy> {
+        let copies = self.provenance.read(id).ok()?;
+        let new = copies.iter().find(|c| c.id == r.copy)?;
+        if new.came_back.is_some() {
+            return None;
+        }
+        let (dir, manifest) = r.replacement.previous_manifest()?;
+        let mut earlier = copies.iter().rev().filter(|c| c.precedes(new));
+        earlier.find_map(|copy| {
+            let same = provenance::compare(&dir, &manifest, copy).ok()?;
+            Some(same.unwrap_or_else(|| copy.clone()))
+        })
     }
 
     fn installed(&mut self, id: &str) {
@@ -1235,15 +1378,24 @@ impl Supervisor {
             self.stop(id);
             self.slots.remove(id);
         }
+        let copies = self.provenance.read(id).unwrap_or_default();
+        let back = copies
+            .iter()
+            .any(|c| c.id == r.copy && c.came_back.is_some());
+        let (new, previous) = if back {
+            ("earlier version", "installed one")
+        } else {
+            ("new copy", "previous one")
+        };
         let result = match r.replacement.undo() {
             Ok(()) => {
                 let _ = self.provenance.drop_copy(id, &r.copy);
                 Err(format!(
-                    "the new copy did not start ({why}), so the previous one was put back"
+                    "the {new} did not start ({why}), so the {previous} was put back"
                 ))
             }
             Err(e) => Err(format!(
-                "the new copy did not start ({why}), and the previous one cannot be put back: {e}"
+                "the {new} did not start ({why}), and the {previous} cannot be put back: {e}"
             )),
         };
         self.rescan();
@@ -1388,6 +1540,7 @@ impl Supervisor {
                     source: None,
                     provenance: None,
                     recorded: None,
+                    kept: None,
                 });
             }
         }
@@ -1402,6 +1555,7 @@ impl Supervisor {
                 source: None,
                 provenance: None,
                 recorded: None,
+                kept: None,
                 enabled: self.provenance.enabled(replacement.id()),
             });
         }
@@ -1462,6 +1616,7 @@ impl Supervisor {
                     p.status = old.status.clone();
                     p.provenance = old.provenance.clone();
                     p.recorded = old.recorded.clone();
+                    p.kept = old.kept.clone();
                     // The manifest that was checked, too: one put in its
                     // place on disk meanwhile is checked at the next start.
                     if old.manifest.is_some() {
@@ -1494,6 +1649,7 @@ impl Supervisor {
             source: Some(source.to_owned()),
             provenance: None,
             recorded: None,
+            kept: None,
             enabled: true,
         };
         let same = lock(&self.shared)
@@ -2590,6 +2746,7 @@ fn late_node_install_only_starts_current_waiters() {
             source: None,
             provenance: None,
             recorded: None,
+            kept: None,
             enabled: true,
         });
     }

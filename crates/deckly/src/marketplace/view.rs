@@ -65,7 +65,11 @@ impl Window {
         let (find, back) = ui.ctx().input_mut(|i| {
             let find = i.consume_key(Modifiers::COMMAND, Key::F);
             // Escape closes what is in front of the page first.
-            let front = self.enlarged.is_some() || self.consent.is_some() || self.removal.is_some();
+            let front = self.enlarged.is_some()
+                || self.consent.is_some()
+                || self.removal.is_some()
+                || self.reviewed.is_some()
+                || self.going_back.is_some();
             let page = self.selected.is_some() && !front;
             let find = find && !front;
             (find, page && i.consume_key(Modifiers::NONE, Key::Escape))
@@ -106,11 +110,12 @@ impl Window {
         let discover = self.view == View::Discover;
         let everything = discover && self.category.is_none();
         let mut pick = None;
-        if side_row(ui, icon::STOREFRONT, "Discover", everything) {
+        if side_row(ui, icon::STOREFRONT, "Discover", everything, 0) {
             pick = Some(None);
         }
         let installed = self.view == View::Installed;
-        if side_row(ui, icon::PUZZLE_PIECE, "Installed", installed) {
+        let updates = self.updates_to_tell();
+        if side_row(ui, icon::PUZZLE_PIECE, "Installed", installed, updates) {
             self.select(None);
             self.view = View::Installed;
         }
@@ -124,7 +129,7 @@ impl Window {
             });
             for category in index.categories(self.unavailable) {
                 let on = discover && self.category.as_ref() == Some(&category.key);
-                if side_row(ui, "", &category.label, on) {
+                if side_row(ui, "", &category.label, on, 0) {
                     pick = Some(Some(category.key.clone()));
                 }
             }
@@ -231,8 +236,12 @@ impl Window {
 
     fn card(&mut self, ui: &mut Ui, rect: Rect, plugin: &Arc<Listed>) {
         let mut spoken = format!("{} by {}", plugin.name, plugin.publisher);
-        let here = self.copy_of(plugin).is_some_and(|c| c.is_from(plugin));
-        if here {
+        let copy = self.copy_of(plugin).filter(|c| c.is_from(plugin));
+        let here = copy.is_some();
+        let update = copy.is_some_and(|c| c.is_older_than(plugin));
+        if update {
+            spoken.push_str(", installed, update available");
+        } else if here {
             spoken.push_str(", installed");
         } else if !plugin.available() {
             spoken.push_str(", not available on this computer");
@@ -299,7 +308,10 @@ impl Window {
         }
         paint_text(ui, row(150.0, 36.0), &plugin.summary, font(12.0), SOFT, 2);
         let foot = row(198.0, 16.0);
-        if here {
+        if update {
+            let label = format!("{}  Update to {}", icon::ARROW_CIRCLE_UP, plugin.version);
+            paint_text(ui, foot, &label, font(12.0), LINK, 1);
+        } else if here {
             let label = format!("{}  Installed", icon::CHECK_CIRCLE);
             paint_text(ui, foot, &label, font(12.0), SUCCESS, 1);
         } else if plugin.available() {
@@ -703,12 +715,12 @@ impl Window {
             });
         }
         if let Some(details) = details {
-            section(ui, &format!("What's new in {}", plugin.version));
-            let changes = clean(&details.changelog);
-            match changes.trim() {
-                "" => para(ui, "The publisher wrote nothing about it.", 13.0, TEXT_DIM),
-                changes => para(ui, changes, 13.0, TEXT),
-            };
+            // For an update it is next to the button already.
+            let copy = self.copy_of(plugin);
+            if !copy.is_some_and(|c| c.is_older_than(plugin)) {
+                section(ui, &format!("What's new in {}", plugin.version));
+                changes(ui, details);
+            }
         }
     }
 
@@ -845,6 +857,14 @@ impl Window {
         ui.add(Label::new(text(url, 11.0, TEXT_DIM)).wrap());
         ui.add_space(4.0);
     }
+}
+
+fn changes(ui: &mut Ui, details: &Details) {
+    let changes = clean(&details.changelog);
+    match changes.trim() {
+        "" => para(ui, "The publisher wrote nothing about it.", 13.0, TEXT_DIM),
+        changes => para(ui, changes, 13.0, TEXT),
+    };
 }
 
 fn costs(ui: &mut Ui, details: &Details) {
@@ -1121,11 +1141,17 @@ fn switch(ui: &mut Ui, on: bool, label: &str) -> Response {
     r.on_hover_text(label)
 }
 
-fn side_row(ui: &mut Ui, glyph: &str, label: &str, on: bool) -> bool {
+/// `updates` are counted at its end, unless there are none.
+fn side_row(ui: &mut Ui, glyph: &str, label: &str, on: bool, updates: usize) -> bool {
     let size = vec2(ui.available_width(), 32.0);
     let (rect, r) = ui.allocate_exact_size(size, Sense::click());
     let r = r.on_hover_cursor(CursorIcon::PointingHand);
-    r.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, on, label));
+    let spoken = match updates {
+        0 => label.to_owned(),
+        1 => format!("{label}, 1 update"),
+        n => format!("{label}, {n} updates"),
+    };
+    r.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, on, &spoken));
     if ui.is_rect_visible(rect) {
         if on || r.hovered() {
             let fill = if on { PREF_FIELD } else { CARD };
@@ -1139,6 +1165,14 @@ fn side_row(ui: &mut Ui, glyph: &str, label: &str, on: bool) -> bool {
             ui.painter()
                 .text(at, Align2::CENTER_CENTER, glyph, font(17.0), color);
             inner.min.x += 27.0;
+        }
+        if updates > 0 {
+            let count = format!("{}  {updates}", icon::ARROW_CIRCLE_UP);
+            let at = pos2(inner.right(), rect.center().y);
+            let place = ui
+                .painter()
+                .text(at, Align2::RIGHT_CENTER, count, font(12.0), LINK);
+            inner.max.x = place.left() - 8.0;
         }
         inner.min.y = rect.center().y - 8.0;
         let id = if on { bold(13.0) } else { font(13.0) };

@@ -953,7 +953,13 @@ impl App {
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             ui.add_space(17.0);
-            let label = format!("{}  Marketplace…", icon::STOREFRONT);
+            let updates = &self.background.plugin_updates;
+            let label = match updates.count(&host) {
+                0 => "Marketplace…".to_owned(),
+                1 => "Marketplace… (1 update)".to_owned(),
+                n => format!("Marketplace… ({n} updates)"),
+            };
+            let label = format!("{}  {label}", icon::STOREFRONT);
             let button = ui
                 .button(label)
                 .on_hover_text("Find, install and manage plugins in a window of its own");
@@ -961,7 +967,8 @@ impl App {
                 egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Marketplace")
             });
             if button.clicked() {
-                self.marketplace.open(ui.ctx(), &self.host, &self.state);
+                self.marketplace
+                    .open(ui.ctx(), &self.host, &self.state, updates);
             }
         });
         ui.horizontal(|ui| {
@@ -1238,11 +1245,17 @@ impl App {
                 }
             } else if ui.button(format!("{}  Uninstall", icon::TRASH)).clicked() {
                 let host = host.clone();
+                let updates = self.background.plugin_updates.clone();
                 let state = self.state.clone();
                 let (id, name) = (p.id.clone(), p.name.clone());
                 std::thread::spawn(move || {
                     let text = match host.remove(&id) {
-                        Ok(()) => format!("{name} was uninstalled"),
+                        Ok(()) => {
+                            // They belong to a version that is gone too.
+                            crate::kept_settings::forget(&id);
+                            updates.forget_left(&id);
+                            format!("{name} was uninstalled")
+                        }
                         Err(e) => format!("Cannot uninstall {name}: {e}"),
                     };
                     runtime::lock(&state).notify(text);
@@ -5471,7 +5484,8 @@ mod tray_tests {
         let ctx = egui::Context::default();
         let mut app = tray_editor(false);
         app.prefs.open(&ctx, None);
-        app.marketplace.open(&ctx, &None, &app.state);
+        app.marketplace
+            .open(&ctx, &None, &app.state, &app.background.plugin_updates);
         let commands = pass(&mut app, &ctx, true);
         assert!(!app.marketplace.is_open());
         assert!(commands.contains(&ViewportCommand::CancelClose));

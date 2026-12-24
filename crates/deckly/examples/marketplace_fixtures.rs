@@ -13,6 +13,12 @@
 //! download at work. The plugins are shell scripts that do nothing, so they
 //! install but do not start on Windows.
 //!
+//! `/tmp/market/host-later` is what the same Marketplace offers later on, with
+//! updates of a few plugins: Sample Focus Timer and Sample Clock are plain
+//! ones, Sample Translator needs a review, and Sample Captions does not
+//! start any more. Install the old versions, then swap the two folders and
+//! press "Check now". Serve only after both are written, as above.
+//!
 //! Rename `/tmp/market/host` to take the Marketplace offline. A second number
 //! says how many days ago the catalog was issued. Every run signs with new
 //! keys, so use a new configuration folder with it.
@@ -20,7 +26,7 @@
 #[path = "../src/marketplace/fixtures.rs"]
 mod fixtures;
 
-use deckly_trust::testing::Authority;
+use deckly_trust::testing::{Authority, Files};
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -44,27 +50,34 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     // Never into a folder that already has something else in it.
     std::fs::create_dir(&folder)?;
     let authority = Authority::new()?;
-    let fixture = fixtures::catalog(count as usize);
-    for (path, bytes) in &fixture.packages {
-        let path = folder.join("packages").join(path.trim_start_matches('/'));
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, bytes)?;
-    }
-    let files = fixture.publish(&authority, |edition| {
-        edition.issued -= DAY * days;
-        edition.expires += DAY * 28;
-    });
-    for (path, bytes) in files {
-        let path = folder.join("host").join(path);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, bytes)?;
-    }
+    let mut fixture = fixtures::catalog(count as usize);
+    let publish = |fixture: &fixtures::Fixture, place: &str, generation: u64| {
+        let files = fixture.publish(&authority, |edition| {
+            edition.generation = generation;
+            edition.revision = generation;
+            edition.issued -= DAY * days;
+            edition.expires += DAY * 28;
+        });
+        write(&folder.join(place), &files)
+    };
+    publish(&fixture, "host", 1)?;
+    fixture.add_updates();
+    publish(&fixture, "host-later", 2)?;
+    write(&folder.join("packages"), &fixture.packages)?;
     std::fs::write(folder.join("root.json"), authority.first_root())?;
     println!("wrote {count} made-up plugins to {}", folder.display());
+    Ok(())
+}
+
+/// Writes files under their paths in `folder`.
+fn write(folder: &Path, files: &Files) -> std::io::Result<()> {
+    for (path, bytes) in files {
+        let path = folder.join(path.trim_start_matches('/'));
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, bytes)?;
+    }
     Ok(())
 }
 
