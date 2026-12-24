@@ -272,19 +272,41 @@ Secrets:
 - A copied key shares its secret with the original until either is given a
   new one through Deckly; secrets of deleted keys stay in the store.
 
-Install records and secrets by origin (T18):
+Install records and saved settings by origin (T18):
 
 - Each installed plugin has a record in `plugin-installs/<id>.json` in the
   configuration folder, outside the plugins folder
   (`crates/deckly-plugin-host/src/provenance.rs`). It names the origin of
   the copy: a Marketplace publisher (`marketplace:<publisher id>`, in lower
   case), `manual` (installed from a file or folder the user picked,
-  restored from a backup, or found in the plugins folder) or `development`
-  (a link of the plugin tool, which has no record: the link is the source).
-  It also names the version, the SHA-256 of the package file (none for a
-  folder), and every file the copy came with: path, size, modification time
-  and SHA-256. Up to three copies are recorded while a replacement is under
-  way; once it ends, only the copy in place is kept.
+  restored from a backup, or found in the plugins folder), `kept:<id>` (a
+  changed copy the user kept, each one an origin of its own) or
+  `development` (a link of the plugin tool, which has no record: the link
+  is the source). It also names the version, the SHA-256 of the package
+  file (none for a folder), and the files the copy is bound to: path, size,
+  modification time and SHA-256. Up to three copies are recorded while a
+  replacement is under way; a replacement given up for a newer one is
+  dropped, and once it ends, only the copy in place is kept.
+- What a copy is bound to depends on where it came from:
+
+  | Copy | Bound files |
+  | --- | --- |
+  | Marketplace | Every file of the package. All of them were shipped. |
+  | Installed by hand, restored, imported, found in the folder, or kept after a change | The manifest, the program, the settings pages, and every other file that is code. |
+  | Development link | None; the linked folder is the source. |
+
+  Code is a file with the extension of a program, library or script (`exe`,
+  `dll`, `so`, `dylib`, `node`, `js`, `html`, `py`, `sh`, ...; the list is
+  `CODE_EXTENSIONS`), a `package.json`, `*.deps.json` or
+  `*.runtimeconfig.json`, or a file that starts like a program or with
+  `#!`. Everything else in such a copy may change: it may have been recorded
+  from a folder the plugin had already run in, where nothing tells a shipped
+  data file from a log, a cache or a settings file of the plugin's own.
+- Names are recorded as the folder lists them, so a manifest that spells its
+  program in another case (which Windows and macOS disks accept) is bound to
+  the right file. A program that is not a plain file in the folder cannot be
+  recorded: such a package is not installed, and such a folder already in
+  place runs unchecked, as before records.
 - `Host::install` records a manual copy, even over a Marketplace copy with
   the same id. `Host::install_release(package, &Release)` is the Marketplace
   path (T20 calls it after verifying the catalog): the package file is
@@ -293,25 +315,32 @@ Install records and secrets by origin (T18):
   The bytes unpacked are the bytes hashed, even if the path changes. A copy
   is never taken for a Marketplace copy because its id matches.
 - Before each start of an installed copy, the manifest and the program it
-  names are read in full and compared with the record; every other recorded
+  names are read in full and compared with the record; every other bound
   file is compared by size and modification time and read in full only when
   those differ (a new time with the same contents is recorded, so the next
-  check is quick again). A copy whose recorded files differ, are missing,
+  check is quick again). A copy whose bound files differ, are missing,
   or whose manifest names another program, does not start; its manifest is
   withheld from the editor, the plugin list says why, and its menu offers
   "Keep Changed Copy" (`Host::keep_copy`), which records the files as they
-  are as a manual copy. A copy without a record (installed by an earlier
-  Deckly, or put into the plugins folder by hand) is recorded at its start
-  as a manual copy, so existing installs keep running.
-- Limits of the check: files added after installation are not looked at,
-  because plugins write logs and caches into their folder (a program that
-  loads extra files by name, such as a Windows program and a new DLL, can be
-  swayed by them); a file other than the manifest and program whose size and
-  time were put back after a change passes; a program running as the user
-  can rewrite the record too; a change between the check and the start
-  runs. File names that are not valid text and symbolic links are not
-  recorded (installs copy regular files only). A plugin that rewrites a
-  file it shipped with is refused at its next start.
+  are. A copy without a record (installed by an earlier Deckly, or put into
+  the plugins folder by hand) is recorded at its start as a manual copy, so
+  existing installs keep running. The same check runs before a property
+  inspector opens, which must also be a page the copy is bound to; the
+  running plugin goes on, and the editor says why the page did not open.
+  While a plugin runs, the editor shows the manifest that was checked, not
+  one put in its place on disk.
+- Limits of the check: files added after the copy was recorded are not
+  looked at, because plugins write logs and caches into their folder (a
+  program that loads extra files by name, such as a Windows program and a
+  new DLL, can be swayed by them); neither are data files of a copy that is
+  not from the Marketplace, among them archives, compiled Python (`.pyc`)
+  and .NET `.config` files; a file other than the manifest and program whose
+  size and time were put back after a change passes; a program running as
+  the user can rewrite the record too; a change between the check and the
+  start runs. File names that are not valid text and symbolic links are not
+  recorded (installs copy regular files only). A plugin that rewrites its
+  own code, or a Marketplace plugin that rewrites any file it shipped with,
+  is refused at its next start.
 - Measured 2026-12-24 (release build, Linux, one run each, files in the
   page cache; `measure_check` in `provenance.rs`, ignored by default). A
   bundled plugin (53 files, 3 MB): check 1.5 ms, recording at install 2 ms.
@@ -319,27 +348,53 @@ Install records and secrets by origin (T18):
   once after every time changed, recording at install 163 ms. A 100 MB
   program: 60 ms on every start, since the program is always read in full.
   A cold disk cache costs more; not measured. Windows and macOS not
-  measured.
+  measured. (Measured with every file bound, as for a Marketplace copy.)
 - Settings sent to a Deckly plugin pass the filter with the origin of the
   copy the pipe was started for, and commands name the origin of the copy
   that sent them, so a replacement in between cannot get or set another
   copy's secrets.
-- Secrets belong to (plugin id, origin). Each origin stores its values
-  under names of its own (`<scope>/<id>`, scope `manual`, `development` or
-  `marketplace.<publisher>`), and `secret-access.json` in the data folder
-  says which origin of each plugin may use secrets. The first origin to
-  ask is allowed. A copy from another origin gets empty strings, cannot
-  store a value (from its form or from what it sends), and its forms say
-  whose the saved secrets are, with "Let This Copy Use New Secrets". That
-  starts it with no secrets of its own; the other origin's values stay
-  stored, out of its reach, and come back to that origin only after the
-  user allows it again. A damaged access file gives out no secrets and is
-  not overwritten.
-- Secrets stored before origins (names `<id>` only) belong to the manual
-  copy, or to the development link for plugins linked when the access file
-  was first written. The copy that used them goes on using them; no stored
-  name changes. A Marketplace copy of a plugin is never given them.
-- Not built yet: removing the secrets kept for an origin that is gone.
+- What a plugin saved belongs to (plugin id, origin): its secrets, its
+  global settings and the settings of its keys, for Stream Deck plugins and
+  Deckly plugins alike. `secret-access.json` in the data folder says which
+  origin of each plugin may use them. The first origin to ask is allowed.
+  A copy from another origin starts, but is told of its keys with empty
+  settings (`Host::set_settings_gate`, and the settings filter for Deckly
+  plugins), gets empty global settings, and nothing it sends to be saved is
+  stored. The plugin list and the key's settings say so and offer "Let This
+  Copy Use the Keys' Settings", which restarts the plugin.
+- Secrets and global settings are kept for each origin under names of its
+  own: secrets as `<scope>/<id>`, global settings in
+  `plugin-data/by-origin/<plugin id>.d/<scope>.json` (scope `manual`,
+  `development`, `kept.<id>` or `marketplace.<publisher>`). A copy just
+  allowed starts with none of either; the other origin's stay stored, out
+  of its reach, and come back to that origin only after the user allows it
+  again. The settings of keys are in the user's profiles and exist once:
+  allowing a copy passes them on, including a token a plugin put there as
+  plain text, and the button says so. A `secret` field in them is only a
+  reference and stays empty.
+- A damaged access file gives out nothing and is not overwritten; deleting
+  it starts over, with the first origin to ask.
+- What was stored before origins (secrets named `<id>`, global settings in
+  `plugin-data/<plugin id>.json`) belongs to the manual copy, or to the
+  development link for plugins linked when the access file was first
+  written. The copy that used it goes on using it; no stored name changes.
+  When such global settings exist, no other origin is allowed without
+  asking, even as the first.
+- Limits: nothing proves who made a package installed by hand, so every
+  manual copy of a plugin id is one origin, and so is every folder linked
+  under it. Installing another package by hand over a manual copy, or
+  linking another folder, passes everything on without asking; asking at
+  each manual update or rebuild would only teach users to agree. When the
+  first origin to ask is not the one that saved earlier secrets or key
+  settings, and there are no global settings from before, it gets the key
+  settings without a question (never the secrets): Deckly cannot tell those
+  from the keys of an imported profile waiting for their plugin. A plugin
+  run as the user can also read Deckly's files directly.
+- A backup holds the global settings of every origin, under the same names,
+  and no secrets or record of origins. Restored plugins are manual copies
+  and get what a manual copy saved.
+- Not built yet: removing the secrets and global settings kept for an
+  origin that is gone.
 
 ## Goals
 

@@ -454,11 +454,15 @@ fn start_host() -> (
     let (tx, rx) = channel();
     match Host::start(config, tx) {
         Ok(host) => {
-            // Deckly plugins get their secrets back in place of references.
-            // Only the copy whose origin may use them, and only its own.
+            // Only the copy whose origin may use what the plugin saved gets
+            // settings; a Deckly plugin's with its own secrets put back in
+            // place of references.
+            host.set_settings_gate(std::sync::Arc::new(|plugin, origin| {
+                crate::secrets::may_use(crate::secrets::Owner::new(plugin, Some(origin)))
+            }));
             host.set_settings_filter(std::sync::Arc::new(|plugin, origin, settings| {
                 let owner = crate::secrets::Owner::new(plugin, Some(origin));
-                crate::secrets::reveal(crate::secrets::vault(), owner, settings);
+                crate::secrets::send(crate::secrets::vault(), owner, settings);
             }));
             crate::secrets::init();
             (Some(host), Some(rx))

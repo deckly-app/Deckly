@@ -107,8 +107,6 @@ pub struct FormState {
     /// The settings as the last frame left them, to tell which fields
     /// someone else (the plugin, undo) changed since.
     seen: Option<Value>,
-    /// Why letting this copy use secrets failed.
-    allow_error: Option<String>,
 }
 
 /// What the form needs from around it.
@@ -134,6 +132,56 @@ pub struct Outcome {
     /// A secret changed: the settings look the same, but the plugin must
     /// hear of it.
     pub secret_changed: bool,
+}
+
+/// Says why this copy of a plugin gets nothing the plugin saved, with a
+/// button that passes the keys' settings on to it; true once pressed. The
+/// plugin starts again, so it hears of its keys anew.
+pub fn withheld_row(
+    ui: &mut Ui,
+    why: &str,
+    owner: secrets::Owner<'_>,
+    host: Option<&Host>,
+    state: &crate::runtime::Shared,
+) -> bool {
+    let mut allowed = false;
+    ui.vertical(|ui| {
+        ui.horizontal_top(|ui| {
+            ui.label(RichText::new(icon::LOCK_KEY).color(WARNING));
+            ui.add(egui::Label::new(RichText::new(why).color(WARNING)).wrap());
+        });
+        if owner.origin.is_some() {
+            ui.add(egui::Label::new(RichText::new(secrets::ALLOW_WHY).color(TEXT_DIM)).wrap());
+            if ui
+                .button(format!("{}  {}", icon::KEY, secrets::ALLOW))
+                .clicked()
+            {
+                allowed = allow(owner, host, state);
+            }
+        }
+    });
+    allowed
+}
+
+/// Lets a copy use the settings of the plugin's keys and starts it again;
+/// false, with a message to the user, when that cannot be remembered.
+pub fn allow(
+    owner: secrets::Owner<'_>,
+    host: Option<&Host>,
+    state: &crate::runtime::Shared,
+) -> bool {
+    match secrets::allow(owner) {
+        Ok(()) => {
+            if let Some(host) = host {
+                host.restart(owner.plugin);
+            }
+            true
+        }
+        Err(e) => {
+            crate::runtime::lock(state).notify(format!("This copy was not allowed: {e}"));
+            false
+        }
+    }
 }
 
 impl FormState {
@@ -216,9 +264,23 @@ impl FormState {
         if !settings.is_object() {
             *settings = Value::Object(Map::new());
         }
-        if form.secrets().next().is_some() {
-            self.withheld(ui, place, &mut outcome);
+        let origin = place.origin();
+        let owner = secrets::Owner::new(place.plugin, origin.as_ref());
+        let withheld = secrets::withheld(owner);
+        if let Some(why) = &withheld
+            && (origin.is_some() || form.secrets().next().is_some())
+        {
+            ui.label("");
+            if withheld_row(ui, why, owner, place.host, place.state) {
+                self.secrets.clear();
+                self.errors.clear();
+                outcome.secret_changed = true;
+            }
+            ui.end_row();
         }
+        // A copy that gets no settings has none to edit. A key's stay
+        // editable while the plugin is only starting.
+        let locked = withheld.is_some() && (origin.is_some() || place.instance.is_none());
         for (index, field) in form.fields.iter().enumerate() {
             if !form.is_visible(index, settings) {
                 continue;
@@ -245,6 +307,9 @@ impl FormState {
                 }
             }
             ui.vertical(|ui| {
+                if locked {
+                    ui.disable();
+                }
                 self.field(ui, form, field, settings, place, &mut outcome);
                 self.below(ui, form, field, settings, place);
             });
@@ -264,51 +329,6 @@ impl FormState {
         }
         self.seen = Some(settings.clone());
         outcome
-    }
-
-    /// A row saying why this copy of the plugin gets none of its saved
-    /// secrets, with a button that lets it use secrets of its own. The
-    /// other copy's secrets stay kept, and this copy never gets them.
-    fn withheld(&mut self, ui: &mut Ui, place: &Place<'_>, outcome: &mut Outcome) {
-        let Some(vault) = secrets::ready() else {
-            return;
-        };
-        let origin = place.origin();
-        let owner = secrets::Owner::new(place.plugin, origin.as_ref());
-        let Some(why) = vault.withheld(owner) else {
-            self.allow_error = None;
-            return;
-        };
-        ui.label("");
-        ui.vertical(|ui| {
-            ui.horizontal_top(|ui| {
-                ui.label(RichText::new(icon::LOCK_KEY).color(WARNING));
-                ui.add(egui::Label::new(RichText::new(why).color(WARNING)).wrap());
-            });
-            if origin.is_some()
-                && ui
-                    .button(format!("{}  Let This Copy Use New Secrets", icon::KEY))
-                    .on_hover_text(
-                        "This copy starts without secrets, and you enter them again. The \
-                         secrets saved for the other copy stay kept for that copy.",
-                    )
-                    .clicked()
-            {
-                match vault.allow(owner) {
-                    Ok(()) => {
-                        self.allow_error = None;
-                        self.secrets.clear();
-                        self.errors.clear();
-                        outcome.secret_changed = true;
-                    }
-                    Err(e) => self.allow_error = Some(e),
-                }
-            }
-            if let Some(e) = &self.allow_error {
-                ui.label(RichText::new(e.as_str()).size(11.0).color(WARNING));
-            }
-        });
-        ui.end_row();
     }
 
     /// Drops input not saved yet for fields whose saved value someone else
@@ -569,8 +589,8 @@ impl FormState {
         let stored = secrets::typed(vault, owner, settings, key);
         let loading = stored == secrets::Peek::Loading;
         // Said once, above the fields.
-        let withheld = matches!(stored, secrets::Peek::Withheld(_))
-            || vault.is_some_and(|v| v.withheld(owner).is_some());
+        let withheld =
+            matches!(stored, secrets::Peek::Withheld(_)) || secrets::withheld(owner).is_some();
         let mut text = match (self.secrets.get(key), &stored) {
             (Some(t), _) => t.clone(),
             (None, secrets::Peek::Ready(t)) => t.clone().unwrap_or_default(),

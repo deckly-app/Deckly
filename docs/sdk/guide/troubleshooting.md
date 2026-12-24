@@ -99,18 +99,31 @@ to see its manifest, and test it with the [harness](testing.md).
 A handler is blocking the plugin's one event thread. Move slow work to a
 thread of its own; see [Timers and threads](timers.md#slow-work-on-another-thread).
 
-**A `secret` field is empty and greyed out, and the form says its saved
-secrets belong to another copy.**
-Deckly gives a plugin's saved secrets only to copies from where they were
-saved: a development link, a copy installed by hand, or the Marketplace.
-After you link a plugin you also installed (or the other way round), its
-form asks first: **Let This Copy Use New Secrets** starts that copy with
-no secrets, and you enter them again. The other copy's secrets stay kept
-for it.
+**A plugin runs, but its keys have no settings, its form is greyed out, and
+Deckly says that what it saved belongs to another copy.**
+Deckly gives what a plugin saved only to copies from where it was saved: a
+development link, a copy installed by hand, a changed copy you kept, or one
+Marketplace publisher. After you link a plugin you also installed (or the
+other way round), the new copy waits for you: choose **Let This Copy Use
+the Keys' Settings** in the key's settings, in the plugin's form or in its
+menu in the plugin list. It then gets the settings of its keys, and starts
+without secrets and global settings, which you enter again. The other
+copy's stay kept for it. Rebuilding a linked plugin, or installing a newer
+version by hand over one installed by hand, does not ask.
 
 **An installed plugin does not start: "its files changed since Deckly
 installed it".**
-Deckly checks an installed plugin's manifest, program and other files
-before each start. Install it again, or choose **Keep Changed Copy** in its
-menu. While you work on a plugin, link it with `deckly-cli dev` instead of
-editing the installed copy.
+Before each start, Deckly checks an installed plugin's manifest, program,
+settings pages and other code, and for a Marketplace plugin every file it
+came with. Logs, caches and data files a plugin writes do not matter, unless
+a Marketplace plugin overwrites a file it was shipped with: write to new
+files instead. Install the plugin again, or choose **Keep Changed Copy** in
+its menu; Deckly then asks before that copy gets the keys' settings. While
+you work on a plugin, link it with `deckly-cli dev` instead of editing the
+installed copy.
+
+**Every plugin is without its settings, and Deckly says `secret-access.json`
+cannot be used.**
+That file, in Deckly's data folder, says which copy of each plugin may use
+what the plugin saved. Close Deckly and delete the file; the copies that
+start next are allowed again.

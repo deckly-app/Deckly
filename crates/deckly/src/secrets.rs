@@ -12,20 +12,25 @@
 //! the way to the plugin, and [`keep`] takes them out of settings a plugin
 //! sends back.
 //!
-//! Secrets belong to a plugin as one [`Origin`] provides it ([`Owner`]): a
-//! Marketplace publisher, a copy installed by hand, or a development link.
-//! Each origin keeps its values under names of its own, and only one origin
-//! of a plugin may use secrets at a time: the first to ask, then whichever
-//! the user allows ([`Vault::allow`]). A copy from another origin gets no
-//! values, and cannot store any, until the user allows it; then it starts
-//! with none of its own and never sees the other origin's, which stay kept
-//! for that origin. Which origin may use a plugin's secrets is kept in
-//! `secret-access.json` next to the fallback file.
+//! What a plugin saved belongs to the plugin as one [`Origin`] provides it
+//! ([`Owner`]): a Marketplace publisher, a copy installed by hand, a changed
+//! copy the user kept, or a development link. Only one origin of a plugin
+//! may use it at a time: the first to ask, then whichever the user allows
+//! ([`allow`]). Until then a copy from another origin gets neither secrets
+//! nor settings, and cannot store any.
 //!
-//! Secrets stored before origins were told apart keep their old names and
-//! belong to the copy installed by hand, or to the development link of a
+//! Each origin keeps its secrets and the plugin's global settings under
+//! names of its own, so an origin the user allows starts without any and
+//! never sees another's, which stay kept for that origin. The settings of
+//! the plugin's keys are part of the user's profiles and exist once: an
+//! origin the user allows gets them, and the button says so. Which origin
+//! may use a plugin's settings is kept in `secret-access.json` next to the
+//! fallback file.
+//!
+//! What was stored before origins were told apart keeps its old names and
+//! belongs to the copy installed by hand, or to the development link of a
 //! plugin that was linked when this Deckly first ran, so the copy that used
-//! them goes on using them.
+//! it goes on using it.
 //!
 //! The editor never waits for the store: [`Vault::peek`] answers from the
 //! cache and reads a missing value on the secrets thread, and
@@ -42,7 +47,7 @@ use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{SyncSender, sync_channel};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 /// The property of a reference object.
@@ -143,10 +148,21 @@ fn scope(origin: &Origin) -> String {
     }
 }
 
+/// Whether `text` is a scope Deckly could have written.
+pub fn valid_scope(text: &str) -> bool {
+    let name = text
+        .strip_prefix("marketplace.")
+        .or_else(|| text.strip_prefix("kept."));
+    match name {
+        Some(name) => valid_uuid(name),
+        None => matches!(text, "manual" | "development"),
+    }
+}
+
 /// A name a secret is stored under: `<id>`, or `<scope>/<id>`.
 fn valid_stored(name: &str) -> bool {
     match name.split_once('/') {
-        Some((scope, id)) => valid_uuid(scope) && valid_id(id),
+        Some((scope, id)) => valid_scope(scope) && valid_id(id),
         None => valid_id(name),
     }
 }
@@ -233,14 +249,17 @@ impl Access {
     }
 
     /// The scope of an owner's secrets: `Ok(None)` for names without one.
-    /// The first origin to ask is allowed.
+    /// The first origin to ask is allowed, unless the plugin has global
+    /// settings from before origins were told apart: those are another's.
     fn scope(&mut self, owner: Owner<'_>, ask: bool) -> Result<Option<String>, String> {
         if let Some(why) = &self.broken {
-            return Err(format!("Saved secrets are not available: {why}"));
+            return Err(format!(
+                "Deckly gives this plugin none of its saved settings: {why}"
+            ));
         }
         let origin = owner
             .origin
-            .ok_or("Saved secrets are given out once the plugin has started.")?;
+            .ok_or("Saved settings are given out once the plugin has started.")?;
         let key = origin.key();
         let remembered = self.file.is_some();
         let grant = self.plugins.entry(owner.plugin.to_owned()).or_default();
@@ -248,6 +267,9 @@ impl Access {
             Some(allowed) => allowed.clone(),
             // Nowhere to remember a choice: only what was always allowed.
             None if !remembered => grant.legacy().to_owned(),
+            None if key != grant.legacy() && crate::plugins::has_older_global(owner.plugin) => {
+                grant.legacy().to_owned()
+            }
             None if !ask => key.clone(),
             None => {
                 grant.allowed = Some(key.clone());
@@ -258,12 +280,16 @@ impl Access {
             }
         };
         if allowed != key {
-            let owner = Origin::from_key(&allowed)
-                .map_or_else(|| "somewhere else".to_owned(), |o| o.to_string());
+            let owner = match Origin::from_key(&allowed) {
+                Some(Origin::Kept { .. }) if matches!(origin, Origin::Kept { .. }) => {
+                    "an earlier changed copy you kept".to_owned()
+                }
+                Some(owner) => owner.to_string(),
+                None => "another copy".to_owned(),
+            };
             return Err(format!(
-                "The saved secrets of this plugin belong to its copy from {owner}, and this \
-                 copy is from {origin}. Deckly keeps them, but gives this copy none until you \
-                 let it use secrets of its own."
+                "What this plugin saved belongs to {owner}, and this is {origin}. Deckly gives \
+                 it no settings or secrets, and stores none from it, until you allow it."
             ));
         }
         let grant = self.plugins.get(owner.plugin);
@@ -331,7 +357,7 @@ pub struct Vault {
     /// Why the system's store is not used; shown under secret fields.
     fallback: Option<String>,
     /// Which origin of each plugin may use its secrets.
-    access: Mutex<Access>,
+    access: Arc<Mutex<Access>>,
     /// Values read or written, by plugin and stored name; `None` is known
     /// missing.
     cache: Mutex<HashMap<Slot, Option<String>>>,
@@ -345,6 +371,54 @@ pub struct Vault {
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Which origin of each plugin may use what the plugin saved, read on first
+/// use. It is a small file, so asking does not wait for the system's store.
+fn access() -> &'static Arc<Mutex<Access>> {
+    static ACCESS: OnceLock<Arc<Mutex<Access>>> = OnceLock::new();
+    ACCESS.get_or_init(|| {
+        let file = crate::store::data_dir().map(|d| d.join(ACCESS_FILE));
+        Arc::new(Mutex::new(Access::open(file, linked_plugins)))
+    })
+}
+
+/// What the button that calls [`allow`] says.
+pub const ALLOW: &str = "Let This Copy Use the Keys' Settings";
+/// What it does, in full.
+pub const ALLOW_WHY: &str = "Once allowed, this copy gets the settings of all the plugin's keys, with anything \
+     private another copy saved in them, such as a login. The plugin's secrets and shared \
+     settings are not passed on: enter them again. They stay kept for the other copy.";
+
+/// Why a copy of a plugin gets nothing the plugin saved; `None` when it does
+/// (or will, as the first to ask).
+pub fn withheld(owner: Owner<'_>) -> Option<String> {
+    lock(access()).scope(owner, false).err()
+}
+
+/// Whether a copy of a plugin may have the plugin's settings and change
+/// them; the first to ask may.
+pub fn may_use(owner: Owner<'_>) -> bool {
+    global_scope(owner).is_ok()
+}
+
+/// The scope a copy's global settings are kept under (`None`: the name from
+/// before origins), or why it may not have any.
+pub fn global_scope(owner: Owner<'_>) -> Result<Option<String>, String> {
+    if !valid_uuid(owner.plugin) {
+        return Err("not a known plugin".into());
+    }
+    lock(access()).scope(owner, true)
+}
+
+/// Lets the copy `owner` use the settings of the plugin's keys, and secrets
+/// and global settings of its own, from now on; the other origin's stay
+/// kept but out of its reach.
+pub fn allow(owner: Owner<'_>) -> Result<(), String> {
+    if !valid_uuid(owner.plugin) {
+        return Err("not a known plugin".into());
+    }
+    lock(access()).allow(owner)
 }
 
 static VAULT: OnceLock<Vault> = OnceLock::new();
@@ -404,10 +478,9 @@ impl Vault {
     fn open() -> Self {
         let Some(file) = fallback_file() else {
             // No data folder: nothing can be kept but by the system.
-            let access = Access::open(None, Vec::new);
-            return Self::with(Backend::System, None, access);
+            return Self::with(Backend::System, None, access().clone());
         };
-        let access = Access::open(Some(file.with_file_name(ACCESS_FILE)), linked_plugins);
+        let access = access().clone();
         // Tests never touch the user's keyring.
         if cfg!(test) {
             return Self::with(Backend::File(file), Some("tests".into()), access);
@@ -428,12 +501,12 @@ impl Vault {
         }
     }
 
-    fn with(backend: Backend, fallback: Option<String>, access: Access) -> Self {
+    fn with(backend: Backend, fallback: Option<String>, access: Arc<Mutex<Access>>) -> Self {
         Self {
             backend,
             io: Mutex::new(()),
             fallback,
-            access: Mutex::new(access),
+            access,
             cache: Mutex::new(HashMap::new()),
             failed: Mutex::new(HashMap::new()),
             busy: Mutex::new(HashMap::new()),
@@ -453,6 +526,7 @@ impl Vault {
     fn in_file_linked(file: PathBuf, linked: &[&str]) -> Self {
         let linked = linked.iter().map(|s| s.to_string()).collect();
         let access = Access::open(Some(file.with_file_name(ACCESS_FILE)), || linked);
+        let access = Arc::new(Mutex::new(access));
         Self::with(Backend::File(file), Some("tests".into()), access)
     }
 
@@ -462,18 +536,13 @@ impl Vault {
         self.fallback.as_deref()
     }
 
-    /// Why a copy of a plugin gets none of the plugin's saved secrets;
-    /// `None` when it does (or will, as the first to ask).
-    pub fn withheld(&self, owner: Owner<'_>) -> Option<String> {
+    #[cfg(test)]
+    fn withheld(&self, owner: Owner<'_>) -> Option<String> {
         lock(&self.access).scope(owner, false).err()
     }
 
-    /// Lets the copy `owner` use secrets of its own from now on; the other
-    /// origin's stay kept but out of its reach.
-    pub fn allow(&self, owner: Owner<'_>) -> Result<(), String> {
-        if !valid_uuid(owner.plugin) {
-            return Err("not a known plugin".into());
-        }
+    #[cfg(test)]
+    fn allow(&self, owner: Owner<'_>) -> Result<(), String> {
         lock(&self.access).allow(owner)
     }
 
@@ -764,11 +833,22 @@ fn migrate(file: &Path) -> Result<(), String> {
     std::fs::remove_file(file).map_err(|e| format!("cannot remove {}: {e}", file.display()))
 }
 
+/// Settings on their way to a Deckly plugin: with the secrets in them put
+/// back, or none at all for a copy that may not use what the plugin saved.
+pub fn send(vault: &Vault, owner: Owner<'_>, settings: &mut Value) {
+    let allowed = lock(&vault.access).scope(owner, true).is_ok();
+    if allowed {
+        reveal(vault, owner, settings);
+    } else {
+        *settings = json!({});
+    }
+}
+
 /// Puts secret values in place of the references in a Deckly plugin's
 /// settings, on their way to the plugin. A secret that cannot be read
 /// reaches the plugin as an empty string.
 /// A copy whose origin may not use the plugin's secrets gets empty strings.
-pub fn reveal(vault: &Vault, owner: Owner<'_>, settings: &mut Value) {
+fn reveal(vault: &Vault, owner: Owner<'_>, settings: &mut Value) {
     let Some(map) = settings.as_object_mut() else {
         return;
     };
@@ -1170,6 +1250,74 @@ mod tests {
         assert!(again.get(new, "id-1").is_err());
     }
 
+    /// Regression: only declared secrets were withheld, while a token in a
+    /// key's plain settings went to a copy from anywhere.
+    #[test]
+    fn a_copy_from_elsewhere_gets_no_settings_until_allowed() {
+        let (vault, _) = temp_vault("settings");
+        vault.set(OWNER, "id-1", "hunter2").unwrap();
+        let acme = Origin::marketplace("acme").unwrap();
+        let new = Owner::new(PLUGIN, Some(&acme));
+        let settings = json!({"token": "t", "password": {MARK: "id-1"}});
+        let sent = |owner| {
+            let mut sent = settings.clone();
+            send(vault, owner, &mut sent);
+            sent
+        };
+        assert_eq!(sent(OWNER), json!({"token": "t", "password": "hunter2"}));
+        assert_eq!(sent(new), json!({}));
+        vault.allow(new).unwrap();
+        // The key's settings are passed on, the secret is not.
+        assert_eq!(sent(new), json!({"token": "t", "password": ""}));
+        assert_eq!(sent(OWNER), json!({}));
+    }
+
+    /// Regression: a changed copy the user kept counted as the copy
+    /// installed by hand, and got its secrets.
+    #[test]
+    fn each_changed_copy_the_user_keeps_asks_again() {
+        let (vault, _) = temp_vault("kept");
+        vault.set(OWNER, "a", "hunter2").unwrap();
+        let kept = |c: &str| Origin::from_key(&format!("kept:{}", c.repeat(32))).unwrap();
+        let (one, two) = (kept("1"), kept("2"));
+        let (one, two) = (
+            Owner::new(PLUGIN, Some(&one)),
+            Owner::new(PLUGIN, Some(&two)),
+        );
+        assert!(vault.withheld(one).is_some());
+        assert!(vault.get(one, "a").is_err());
+        vault.allow(one).unwrap();
+        assert_eq!(vault.get(one, "a").unwrap(), None);
+        assert!(vault.withheld(two).unwrap().contains("earlier"));
+        // The proper copy installed again is asked about once, and has its
+        // secrets back.
+        vault.allow(OWNER).unwrap();
+        assert_eq!(vault.get(OWNER, "a").unwrap().as_deref(), Some("hunter2"));
+    }
+
+    /// Regression: the first origin to ask was allowed without a word even
+    /// when an earlier copy, now gone, had left settings.
+    #[test]
+    fn settings_from_before_origins_are_not_given_up_silently() {
+        let (vault, file) = temp_vault("older");
+        let plugin = "com.example.older-settings";
+        let older = crate::store::config_dir()
+            .unwrap()
+            .join(format!("plugin-data/{plugin}.json"));
+        std::fs::create_dir_all(older.parent().unwrap()).unwrap();
+        std::fs::write(&older, r#"{"token":"t"}"#).unwrap();
+        let acme = Origin::marketplace("acme").unwrap();
+        let new = Owner::new(plugin, Some(&acme));
+        assert!(vault.withheld(new).is_some());
+        assert!(vault.get(new, "a").is_err());
+        vault.allow(new).unwrap();
+        assert_eq!(vault.withheld(new), None);
+        // The copy installed by hand owns them, and is not asked about.
+        let fresh = Vault::in_file(file.with_file_name("other/secrets.json"));
+        let by_hand = Owner::new(plugin, Some(&MANUAL));
+        assert_eq!(fresh.withheld(by_hand), None);
+    }
+
     #[test]
     fn the_first_origin_to_ask_may_use_secrets_and_an_unknown_one_never() {
         let (vault, _) = temp_vault("first");
@@ -1239,6 +1387,9 @@ mod tests {
         assert!(!valid_stored("a/b/c"));
         assert!(!valid_stored("../a"));
         assert!(!valid_stored("/a"));
+        assert!(!valid_stored("other/a"));
+        let longest = Origin::marketplace(&"p".repeat(128)).unwrap();
+        assert!(valid_stored(&format!("{}/a", scope(&longest))));
         assert_eq!(
             scope(&Origin::marketplace("Acme").unwrap()),
             "marketplace.acme"
