@@ -129,23 +129,24 @@ mod tests {
         std::env::temp_dir().join(format!("deckly-close-{name}-{}", std::process::id()))
     }
 
-    /// The app of `examples/close_test_app.rs`, which `cargo test` builds next
-    /// to this test program: `target/<profile>/examples`, while this one is in
-    /// `target/<profile>/deps`.
+    /// The app of `examples/close_test_app.rs`, which `cargo test` builds into
+    /// `target/<profile>/examples`. This test program is somewhere below
+    /// `target/<profile>`: in `deps`, or with a newer Cargo in
+    /// `build/<package>/<hash>`.
     fn test_app() -> PathBuf {
         let exe = std::env::current_exe().unwrap();
-        let app = exe
-            .parent()
-            .and_then(Path::parent)
-            .map(|profile| profile.join("examples/close_test_app"))
-            .unwrap();
-        assert!(
-            app.is_file(),
-            "{} is missing; build it with `cargo build -p deckly --example close_test_app`, \
-             or run `cargo test`, which builds it",
-            app.display()
-        );
-        app
+        exe.ancestors()
+            .skip(1)
+            .map(|folder| folder.join("examples/close_test_app"))
+            .find(|app| app.is_file())
+            .unwrap_or_else(|| {
+                panic!(
+                    "no examples/close_test_app in the folders above {}; build it with \
+                     `cargo build -p deckly --example close_test_app`, or run `cargo test`, \
+                     which builds it",
+                    exe.display()
+                )
+            })
     }
 
     #[test]
