@@ -566,7 +566,11 @@ fn an_approval_does_not_hold_for_a_package_that_changed_since_the_preview() {
     let mut other = finished("0.0.1", &package("0.0.1"));
     other["assets"][0]["id"] = 9.into();
     fs::write(then.join(RELEASED.replace('/', "_")), other.to_string()).unwrap();
-    w.stays(&APPROVE, 1, &["changed after the preview", "nothing was done"]);
+    w.stays(
+        &APPROVE,
+        1,
+        &["changed after the preview", "nothing was done"],
+    );
     assert_eq!(w.pulls(), 0);
 }
 
