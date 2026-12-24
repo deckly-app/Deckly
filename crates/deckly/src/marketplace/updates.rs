@@ -269,7 +269,7 @@ impl Updates {
         Ok(())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn block(&self, package: &str) {
         lock(&self.0.blocked).push(package.to_owned());
     }
