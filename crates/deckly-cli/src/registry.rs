@@ -1004,3 +1004,98 @@ pub fn temporary_git(dir: PathBuf, hooks: &Path, interactive: bool) -> Git {
         ],
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn known(version: &str, review: &str) -> Known {
+        Known {
+            version: Version::parse(version).unwrap(),
+            review: review.into(),
+            revision: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_version_is_proposed_until_it_is_decided() {
+        let all = [
+            known("0.0.9", "approved"),
+            known("0.0.10", "approved"),
+            known("0.0.11", "rejected"),
+            known("0.0.12", "pending"),
+        ];
+        assert_eq!(published(&all).unwrap().version, Version::new(0, 0, 10));
+        assert!(published(&all[2..]).is_none());
+        for (patch, says) in [(10, "published"), (11, "rejected")] {
+            let e = undecided(&all, &Version::new(0, 0, patch)).unwrap_err();
+            assert!(e.contains(says) && e.contains("release patch"), "{e}");
+        }
+        assert!(undecided(&all, &Version::new(0, 0, 12)).is_ok());
+        assert!(undecided(&all, &Version::new(0, 0, 13)).is_ok());
+    }
+
+    fn registry(publishers: &str, plugins: &[(&str, &str, &str)]) -> Registry {
+        let plugin = |(id, publisher, repository): &(&str, &str, &str)| Plugin {
+            id: (*id).into(),
+            badge: "community".into(),
+            publisher: Owner {
+                id: (*publisher).into(),
+                name: format!("The {publisher}"),
+            },
+            repository: format!("https://github.com/{repository}"),
+        };
+        Registry {
+            git: temporary_git(PathBuf::new(), Path::new("hooks"), false),
+            slug: Slug::parse(REGISTRY).unwrap(),
+            branch: "main".into(),
+            tip: String::new(),
+            policy: Policy {
+                builders: Vec::new(),
+                publishers: serde_json::from_str(publishers).unwrap(),
+            },
+            plugins: plugins.iter().map(plugin).collect(),
+        }
+    }
+
+    #[test]
+    fn a_publisher_is_an_account_and_not_a_name() {
+        let account = |login: &str, id| Account {
+            login: login.into(),
+            id,
+        };
+        let r = registry(
+            r#"{"ada": {"account": 1}, "team": {"account": 2, "submitters": [1]},
+                "deckly": {"account": 3, "deckly": true}}"#,
+            &[
+                ("com.team.dice", "team", "team/dice"),
+                ("com.old.sky", "team", "team/sky"),
+            ],
+        );
+        let ask = |id: &str, owner: Account, me: Account| {
+            let repository = Repository {
+                slug: Slug::parse(&format!("{}/dice", owner.login)).unwrap(),
+                owner,
+            };
+            r.publisher(id, "Somebody", &repository, &me)
+        };
+        // Known plugin, submitted by a member; its publisher keeps its name.
+        let p = ask("com.team.dice", account("team", 2), account("ada", 1)).unwrap();
+        assert!(p.ask.is_none() && !p.new);
+        assert_eq!((p.id.as_str(), p.name.as_str()), ("team", "The team"));
+        // Another account that now has the name ada.
+        let p = ask("com.ada.x", account("Ada", 9), account("Ada", 9)).unwrap();
+        assert_eq!(p.id, "ada-9");
+        assert!(p.ask.unwrap().contains("number 9"));
+        let refuses = |id: &str, owner: Account, says: &str| {
+            let e = ask(id, owner.clone(), owner).err().unwrap();
+            assert!(e.contains(says), "{e}");
+        };
+        refuses("com.team.dice", account("ada", 1), "Moving a plugin");
+        refuses("com.Team.dice", account("ada", 1), "differs only in case");
+        refuses("com.team.dice.more", account("ada", 1), "namespace");
+        refuses("clock", account("ada", 1), "reverse-DNS");
+        refuses("com.deckly.x", account("ada", 1), "Deckly's own");
+        assert!(ask("com.deckly.x", account("d", 3), account("d", 3)).is_ok());
+    }
+}

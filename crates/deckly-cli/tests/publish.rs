@@ -16,6 +16,7 @@ use world::*;
 const ID: &str = "com.example.clock";
 const BRANCH: &str = "plugin-com.example.clock-submission";
 const LINUX: &str = "x86_64-unknown-linux-gnu";
+const MAC: &str = "aarch64-apple-darwin";
 const APPROVE: [&str; 2] = ["--approve-submission", "0.0.1"];
 const RELEASED: &str = "repos/ada/clock/releases/tags/v0.0.1";
 const RUNS: &str = "repos/ada/clock/actions/workflows/release.yml/runs?branch=v0.0.1&per_page=1";
@@ -35,12 +36,14 @@ fn hex(bytes: &[u8]) -> String {
     hash.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// A listing that names a package for each system; the shared build joins
+/// them into one.
 fn listing(summary: &str, targets: &[&str]) -> String {
-    let targets: Vec<Value> = targets
+    let packages: Vec<Value> = targets
         .iter()
         .map(|t| match t.contains("linux") {
-            true => json!({"target": t, "sessions": ["x11", "wayland"]}),
-            false => json!({"target": t}),
+            true => json!({"targets": [{"target": t, "sessions": ["x11", "wayland"]}]}),
+            false => json!({"targets": [{"target": t}]}),
         })
         .collect();
     json!({
@@ -49,7 +52,7 @@ fn listing(summary: &str, targets: &[&str]) -> String {
         "categories": ["information"],
         "tags": ["clock"],
         "deckly": {"min": "0.0.4"},
-        "packages": [{"targets": targets}],
+        "packages": packages,
         "changelog": "First release.",
         "access": [],
         "paid_services": [],
@@ -63,7 +66,7 @@ fn listing(summary: &str, targets: &[&str]) -> String {
 fn package(version: &str) -> Vec<u8> {
     let manifest = json!({
         "id": ID, "name": "Clock", "version": version, "author": "Ada", "license": "MIT",
-        "protocol": 1, "programs": {LINUX: "bin/clock"},
+        "protocol": 1, "programs": {LINUX: "bin/clock", MAC: "bin/clock"},
         "actions": [{"id": format!("{ID}.time"), "name": "Time"}]
     });
     let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
@@ -151,7 +154,10 @@ impl Marketplace for World {
             ("plugins/com.example.dice/plugin.json", &dice.to_string()),
             ("README.md", "The registry.\n"),
         ]);
-        w.write("marketplace/listing.json", &listing("A clock.", &[LINUX]));
+        w.write(
+            "marketplace/listing.json",
+            &listing("A clock.", &[LINUX, MAC]),
+        );
         fs::create_dir_all(w.project.join("marketplace/media")).unwrap();
         fs::write(w.project.join("marketplace/media/icon.png"), png(1)).unwrap();
         w.release_version("0.0.1");
@@ -340,7 +346,7 @@ fn a_finished_release_is_submitted_only_after_its_own_approval() {
         json!([{
             "url": "https://github.com/ada/clock/releases/download/v0.0.1/com.example.clock-0.0.1.decklyPlugin",
             "bytes": bytes, "sha256": sha256,
-            "targets": [{"target": LINUX, "sessions": ["x11", "wayland"]}]
+            "targets": [{"target": LINUX, "sessions": ["x11", "wayland"]}, {"target": MAC}]
         }])
     );
     assert_eq!(record["media"]["icon"]["sha256"], hex(&png(1)).as_str());
@@ -381,7 +387,7 @@ fn a_repeat_changes_nothing_and_a_new_version_replaces_the_candidate() {
     w.stays(&APPROVE, 0, &["submitted already"]);
     w.write(
         "marketplace/listing.json",
-        &listing("A better clock.", &[LINUX]),
+        &listing("A better clock.", &[LINUX, MAC]),
     );
     fs::write(w.project.join("marketplace/media/icon.png"), png(2)).unwrap();
     w.release_version("0.0.2");
@@ -442,7 +448,7 @@ fn an_update_shows_every_change_since_the_published_version() {
     // A candidate in between is not what it is compared with.
     w.write(
         "marketplace/listing.json",
-        &listing("A better clock.", &[LINUX]),
+        &listing("A better clock.", &[LINUX, MAC]),
     );
     w.release_version("0.0.2");
     w.publish(&["--approve-submission", "0.0.2"])
@@ -557,7 +563,7 @@ fn only_the_released_commit_counts_and_its_listing_must_fit() {
     let w = World::ready("dirty");
     w.write(
         "marketplace/listing.json",
-        &listing("Not released.", &[LINUX]),
+        &listing("Not released.", &[LINUX, MAC]),
     );
     w.write("draft.txt", "x");
     let ran = w.publish(&APPROVE);
@@ -567,16 +573,16 @@ fn only_the_released_commit_counts_and_its_listing_must_fit() {
     );
     assert_eq!(w.record("0.0.1")["summary"], "A clock.");
 
-    let targets = [LINUX, "aarch64-apple-darwin"];
+    let targets = [LINUX];
     w.write("marketplace/listing.json", &listing("A clock.", &targets));
     w.release_version("0.0.2");
     let args = ["--approve-submission", "0.0.2"];
     w.stays(
         &args,
         1,
-        &["different systems", "Listing:  aarch64-apple-darwin, x86"],
+        &["different systems", "Listing:  x86_64-unknown-linux-gnu\n"],
     );
-    w.write("marketplace/listing.json", &listing("", &[LINUX]));
+    w.write("marketplace/listing.json", &listing("", &[LINUX, MAC]));
     w.release_version("0.0.3");
     let args = ["--approve-submission", "0.0.3"];
     w.stays(

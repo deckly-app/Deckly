@@ -128,6 +128,19 @@ preview. If it reports likely secrets, stop and tell the user which files;
 do not work around it. Afterwards `deckly-cli release current` says whether
 GitHub has finished. A release does not submit the plugin to the Marketplace.
 
+Only if the user asks to submit the plugin to the Marketplace, check
+`deckly-cli help publish` (development builds; the Marketplace may not be open
+yet, and the command then says so). Making a plugin, preparing a listing or
+approving a release never authorizes submitting it. The release must be
+finished and its commit must contain the listing. Run
+`deckly-cli publish --dry-run` and show the user the record, the images, the
+GitHub account and where it goes: a public pull request that stays readable.
+Pass `--approve-submission <version>` only after the user approved that
+preview. If it says that the publisher is not confirmed, give the user the text
+to send; do not open the issue yourself unless they ask. After an
+interruption run the same command again; never push to the registry or open a
+pull request there by hand.
+
 ## 6. Hand it over
 
 Tell the user, in their language and without jargon:

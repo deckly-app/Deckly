@@ -28,8 +28,9 @@ Where the build differs from the proposal below:
 - A project made inside another Cargo workspace gets its own `[workspace]`
   table; without it Cargo refuses to build it.
 
-- `release` (T15, not in a published version yet) goes further than the
-  "tag to release" of section 8: see "Release" below.
+- `release` (T15) and `publish` (T16), not in a published version yet, go
+  further than the "tag to release" of section 8: see "Release" and "Publish"
+  below.
 
 ## Release
 
@@ -61,8 +62,41 @@ The author's guide is in `docs/sdk/reference/cli.md`. Decisions behind it:
   Marketplace approves a newer build.
 - Deckly's own plugins (`com.deckly.*`, or a `deckly-app` repository) take
   `patch` only, by the version rule in AGENTS.md.
-- `release` never submits. That is a separate command (T16) with its own
-  consent.
+- `release` never submits. That is `publish`, with its own consent.
+
+## Publish
+
+The author's guide is in `docs/sdk/reference/cli.md`; the rules it has to
+satisfy are the registry's (`docs/registry.md` there). Decisions behind it:
+
+- **Everything comes from GitHub.** The package is the attached file, the
+  listing is read in a clone at the tag, and the release's identity comes from
+  the package's manifest. The author's folder only names the plugin and the
+  version, so a dirty tree cannot change a submission.
+- **The registry's address is one constant** (`REGISTRY` in
+  `src/registry.rs`). Without the repository, or without a `policy.json` in
+  it, the Marketplace is closed. There is no override, not even a hidden one:
+  the tests use a fake `gh` and git's own `insteadOf`.
+- **One branch per plugin** in the author's fork. Each candidate is a commit
+  on top of the branch with the registry's newest contents and the candidate's
+  files, so nothing is forced, an old candidate's files are gone, and the
+  registry can still list what was replaced. The commit names only the GitHub
+  account and its noreply address.
+- **GitHub is the only state.** Each run looks for the pull request, the
+  branch and the fork, in this order, and does what is missing. After a failed
+  request it looks again before it reports an error, since the answer may have
+  been lost.
+- **Whose pull request counts** follows the registry: an older one by an
+  account that may submit for the publisher stops the command (for a new ID,
+  by any confirmed publisher); one by a stranger is only mentioned.
+- **The checks here save a round trip and decide nothing.** The registry
+  repeats them and adds license, archive, program and dependency checks.
+- The listing may group systems into several packages, but the shared build
+  makes one file, so the record has one package with all targets.
+- An image that changed under the same name gets part of its hash in the name:
+  the published release still uses the old file.
+- The registry refuses a branch with 100 or more pushes. The way out is to
+  delete the branch and submit from a new one; the tool does not do this.
 
 ## Install once, create anywhere
 

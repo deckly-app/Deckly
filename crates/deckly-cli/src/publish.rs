@@ -669,14 +669,11 @@ fn preview(registry: &Registry, plan: &Plan) {
             println!("  {}", clean_line(line));
         }
     }
-    println!(
-        "\nNew images, which anyone may then copy: {}",
-        if candidate.images.is_empty() {
-            "none"
-        } else {
-            ""
-        }
-    );
+    if candidate.images.is_empty() {
+        println!("\nNew images: none");
+    } else {
+        println!("\nNew images, which anyone may then copy:");
+    }
     for (path, image) in &candidate.images {
         println!(
             "  {path} ({} x {}, {} bytes)\n    SHA-256 {}",
