@@ -103,11 +103,19 @@ Input to the Close action (`com.deckly.system.close`): `actions.rs`,
   this user only), and `TerminateProcess` on Windows, which has no polite
   request for a program without a window.
 - For five seconds after its windows were asked, an application's processes
-  are left alone, so a second press cannot cut its saving short.
+  are left alone, so a second press cannot cut its saving short. Each
+  application keeps its own five seconds, whatever was closed meanwhile, and
+  `notepad` and `notepad.exe` count as one program.
+- When one window cannot be asked (on KDE a window may close between the list
+  and the request), the others still are, and those already asked count.
 - On Linux a script is found by its name when an interpreter runs it
   (`python3 run.py`), and one chosen as a file only when it is that file. What
   other programs have on their command line does not count: `vim run.py` is not
-  the script.
+  the script. Nor is the value of an interpreter's option
+  (`node --require preload.js main.js` runs `main.js`), and code given on the
+  command line (`sh -c`, `python -m`, `perl -ne`) is no script at all. Options
+  are known for the interpreters Deckly lists, from their manuals; an unknown
+  option that takes a value can still make its value look like the script.
 - On Linux a program's own helper processes are left to it. When no process has
   the name, the systemd unit the desktop started the application in is used,
   so that `org.gnome.Nautilus` finds `nautilus`. A scope counts only by the
@@ -145,5 +153,11 @@ Input to the Close action (`com.deckly.system.close`): `actions.rs`,
   by the app id of their frame window; never the desktop or a task bar. The
   tests start a program of their own with and without a window.
 - macOS: `NSRunningApplication.terminate`, the same request as Quit in the
-  menu. The tests start an app bundle and a plain program of their own.
+  menu. The tests start an app bundle and a plain program of their own. The
+  app is `examples/close_test_app.rs`: AppKit needs the main thread, and
+  libtest runs every test on a thread of its own, also with
+  `--test-threads=1` (seen with Rust 1.99.1 on Linux: the test's thread id is
+  not the process id). Started as a test, the app ended at once and the first
+  CI run failed (observed 2026-12-22, job 157971813297; inferred cause, not
+  yet confirmed on a Mac).
 - Windows and macOS were compile-checked here; the tests run in CI.

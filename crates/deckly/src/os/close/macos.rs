@@ -55,28 +55,45 @@ fn user_id() -> Option<String> {
 mod tests {
     use super::super::{Closed, close};
     use super::*;
-    use objc2::MainThreadMarker;
-    use objc2_app_kit::NSApplication;
     use std::os::unix::process::ExitStatusExt;
     use std::path::PathBuf;
     use std::process::{Child, ExitStatus};
     use std::time::{Duration, Instant};
 
-    /// This test program under a name of its own, so that nothing else on the
-    /// computer has it. Runs one of the `child_` tests below, on its main
-    /// thread.
+    /// A program under a name of its own, so that nothing else on the
+    /// computer has it. What it writes goes to `output.txt` in its folder,
+    /// for a failed test to show.
     struct Program {
         folder: PathBuf,
         child: Child,
     }
 
     impl Program {
-        fn start(folder: PathBuf, program: &str, test: &str) -> Self {
-            let path = folder.join(program);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::copy(std::env::current_exe().unwrap(), &path).unwrap();
-            let child = run(&path, test).spawn().unwrap();
+        /// A copy of `from`, at `program` in `folder`.
+        fn start(folder: PathBuf, from: &Path, program: &Path, args: &[String]) -> Self {
+            std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+            std::fs::copy(from, program).unwrap();
+            let output = std::fs::File::create(folder.join("output.txt")).unwrap();
+            let child = Command::new(program)
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(output.try_clone().unwrap())
+                .stderr(output)
+                .spawn()
+                .unwrap();
             Self { folder, child }
+        }
+
+        /// How it ended, or that it still runs, and what it wrote.
+        fn report(&mut self) -> String {
+            let state = match self.child.try_wait() {
+                Ok(Some(status)) => format!("it ended: {status}"),
+                Ok(None) => "it still runs".to_owned(),
+                Err(e) => format!("cannot tell whether it runs: {e}"),
+            };
+            let output = std::fs::read_to_string(self.folder.join("output.txt"))
+                .unwrap_or_else(|e| format!("no output: {e}"));
+            format!("{state}; it wrote:\n{output}")
         }
 
         fn ended(&mut self) -> ExitStatus {
@@ -87,7 +104,7 @@ mod tests {
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
-            panic!("it still runs");
+            panic!("{}", self.report());
         }
     }
 
@@ -99,17 +116,36 @@ mod tests {
         }
     }
 
-    fn run(program: &Path, test: &str) -> Command {
-        let mut command = Command::new(program);
-        command
-            .args(["--ignored", "--exact", "--test-threads=1"])
-            .arg(format!("os::close::macos::tests::{test}"))
-            .stdout(Stdio::null());
-        command
+    /// The arguments that run one of the `child_` tests below.
+    fn child_test(test: &str) -> Vec<String> {
+        ["--ignored", "--exact", "--nocapture", "--test-threads=1"]
+            .map(str::to_owned)
+            .into_iter()
+            .chain([format!("os::close::macos::tests::{test}")])
+            .collect()
     }
 
     fn folder(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("deckly-close-{name}-{}", std::process::id()))
+    }
+
+    /// The app of `examples/close_test_app.rs`, which `cargo test` builds next
+    /// to this test program: `target/<profile>/examples`, while this one is in
+    /// `target/<profile>/deps`.
+    fn test_app() -> PathBuf {
+        let exe = std::env::current_exe().unwrap();
+        let app = exe
+            .parent()
+            .and_then(Path::parent)
+            .map(|profile| profile.join("examples/close_test_app"))
+            .unwrap();
+        assert!(
+            app.is_file(),
+            "{} is missing; build it with `cargo build -p deckly --example close_test_app`, \
+             or run `cargo test`, which builds it",
+            app.display()
+        );
+        app
     }
 
     #[test]
@@ -118,28 +154,44 @@ mod tests {
         std::thread::sleep(Duration::from_secs(60));
     }
 
-    #[test]
-    #[ignore = "started by the tests below"]
-    fn child_is_an_app() {
-        NSApplication::sharedApplication(MainThreadMarker::new().unwrap()).run();
-    }
-
     /// The system's list of applications is only kept up to date on a main
     /// thread that handles events, so a fresh program closes the app.
     #[test]
     #[ignore = "started by the tests below"]
     fn child_closes_the_app() {
         let bundle = std::env::var("DECKLY_CLOSE_TEST_APP").unwrap();
-        assert_eq!(close(&bundle), Ok(Closed::Windows(1)));
+        let closed = close(&bundle);
+        if closed != Ok(Closed::Windows(1)) {
+            // What the system lists that looks like the test app.
+            let listed: Vec<Vec<String>> = NSWorkspace::sharedWorkspace()
+                .runningApplications()
+                .iter()
+                .map(|app| names(&app))
+                .filter(|names| names.iter().any(|name| name.contains("DecklyClose")))
+                .collect();
+            panic!("Close gave {closed:?} for {bundle}; running apps like it: {listed:?}");
+        }
     }
 
     #[test]
     fn a_program_that_is_no_app_is_asked_to_end() {
         // The system keeps 16 characters of a name.
         let name = format!("dcl.{}", std::process::id());
-        let mut program = Program::start(folder("waits"), &name, "child_waits");
+        let folder = folder("waits");
+        let exe = std::env::current_exe().unwrap();
+        let mut program = Program::start(
+            folder.clone(),
+            &exe,
+            &folder.join(&name),
+            &child_test("child_waits"),
+        );
         std::thread::sleep(Duration::from_secs(2));
-        assert_eq!(close(&name), Ok(Closed::Processes(1)));
+        assert_eq!(
+            close(&name),
+            Ok(Closed::Processes(1)),
+            "{}",
+            program.report()
+        );
         assert_eq!(program.ended().signal(), Some(15));
         let error = close(&name).unwrap_err();
         assert!(error.contains("is not running"), "{error}");
@@ -163,14 +215,31 @@ mod tests {
         )
         .unwrap();
         let program = bundle.join("Contents/MacOS/app");
-        let mut app = Program::start(folder, program.to_str().unwrap(), "child_is_an_app");
+        let mut app = Program::start(folder, &test_app(), &program, &[]);
         std::thread::sleep(Duration::from_secs(5));
-        let closed = run(&std::env::current_exe().unwrap(), "child_closes_the_app")
+        assert!(
+            app.child.try_wait().unwrap().is_none(),
+            "the app ended before it was asked to quit; {}",
+            app.report()
+        );
+        let closer = Command::new(std::env::current_exe().unwrap())
+            .args(child_test("child_closes_the_app"))
             .env("DECKLY_CLOSE_TEST_APP", &bundle)
-            .status()
+            .stdin(Stdio::null())
+            .output()
             .unwrap();
-        assert!(closed.success());
+        assert!(
+            closer.status.success(),
+            "the program that closes the app failed: {}\n\
+             it wrote:\n{}{}\nthe app: {}",
+            closer.status,
+            String::from_utf8_lossy(&closer.stdout),
+            String::from_utf8_lossy(&closer.stderr),
+            app.report()
+        );
         // It quit by itself, not by a signal.
-        assert_eq!(app.ended().signal(), None);
+        let status = app.ended();
+        assert_eq!(status.signal(), None, "{}", app.report());
+        assert!(status.success(), "{}", app.report());
     }
 }
