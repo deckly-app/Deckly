@@ -253,9 +253,9 @@ pub fn package(
 }
 
 /// What a [`Server`] answers for a path. The example that serves a catalog
-/// uses only the first ones.
+/// uses only the first ones, and so do the tests on Windows.
 #[derive(Clone)]
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(not(all(test, unix)), allow(dead_code))]
 pub enum Serve {
     File(Vec<u8>),
     /// Slowly: this many bytes a second.
