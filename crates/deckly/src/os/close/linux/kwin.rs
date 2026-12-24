@@ -53,15 +53,49 @@ pub fn close(rule: &AppRule, file: Option<&Path>) -> zbus::Result<Option<usize>>
     // Every window has the empty text in its title.
     let reply = search.call_method("Match", &("",))?;
     let body = reply.body();
+    close_each(
+        windows(&body.deserialize::<Structure>()?),
+        |window| kwin.call("getWindowInfo", &(window,)),
+        |window| {
+            search
+                .call_method("Run", &(format!("{CLOSE}{window}"), ""))
+                .map(drop)
+        },
+        |info| is_application(info, rule, file),
+    )
+    .map(Some)
+}
+
+type Info = HashMap<String, OwnedValue>;
+
+/// How many of the windows were asked to close. A window that cannot be
+/// asked (it may have closed meanwhile) does not stop the others, and does not
+/// undo the count of those asked: that count keeps the program from being
+/// ended while it saves. An error only when no window was asked.
+fn close_each(
+    windows: impl IntoIterator<Item = String>,
+    info: impl Fn(&str) -> zbus::Result<Info>,
+    mut run: impl FnMut(&str) -> zbus::Result<()>,
+    is_application: impl Fn(&Info) -> bool,
+) -> zbus::Result<usize> {
     let mut closed = 0;
-    for window in windows(&body.deserialize::<Structure>()?) {
-        let info: HashMap<String, OwnedValue> = kwin.call("getWindowInfo", &(&window,))?;
-        if is_application(&info, rule, file) {
-            search.call_method("Run", &(format!("{CLOSE}{window}"), ""))?;
-            closed += 1;
+    let mut failed = None;
+    for window in windows {
+        let asked = info(&window).and_then(|info| {
+            if is_application(&info) {
+                run(&window)?;
+                closed += 1;
+            }
+            Ok(())
+        });
+        if let Err(e) = asked {
+            failed.get_or_insert(e);
         }
     }
-    Ok(Some(closed))
+    match failed {
+        Some(e) if closed == 0 => Err(e),
+        _ => Ok(closed),
+    }
 }
 
 /// The windows of a search result, each once.
@@ -134,6 +168,38 @@ mod tests {
         );
         assert!(windows(&Structure::from(("no list",))).is_empty());
         assert!(windows(&Structure::from((vec!["no match"],))).is_empty());
+    }
+
+    /// A window that failed once dropped the count of those already closed,
+    /// and the program was then ended while it saved.
+    #[test]
+    fn windows_closed_before_a_failure_still_count() {
+        let fail = || zbus::Error::Failure("gone".into());
+        let info = |window: &str| match window {
+            "{gone}" => Err(fail()),
+            _ => Ok(HashMap::from([(
+                "resourceClass".to_owned(),
+                OwnedValue::try_from(Value::from(window.to_owned())).unwrap(),
+            )])),
+        };
+        let ran = std::cell::RefCell::new(Vec::new());
+        let run = |window: &str| {
+            ran.borrow_mut().push(window.to_owned());
+            if window == "{refuses}" {
+                Err(fail())
+            } else {
+                Ok(())
+            }
+        };
+        let all = |_: &HashMap<String, OwnedValue>| true;
+        let windows = ["{a}", "{gone}", "{refuses}", "{b}"].map(str::to_owned);
+        assert_eq!(close_each(windows, info, run, all).unwrap(), 2);
+        assert_eq!(*ran.borrow(), ["{a}", "{refuses}", "{b}"]);
+        assert!(close_each(["{gone}".to_owned()], info, run, all).is_err());
+        assert!(close_each(["{refuses}".to_owned()], info, run, all).is_err());
+        assert_eq!(close_each([], info, run, all).unwrap(), 0);
+        let none = |_: &HashMap<String, OwnedValue>| false;
+        assert_eq!(close_each(["{a}".to_owned()], info, run, none).unwrap(), 0);
     }
 
     #[test]

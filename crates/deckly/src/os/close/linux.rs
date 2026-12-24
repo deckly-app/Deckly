@@ -29,15 +29,10 @@ const OWN_IDS: [&str; 2] = ["deckly", "deckly-web"];
 /// none, and the program is asked to end.
 pub fn close_windows(rule: &AppRule, file: Option<&Path>) -> Result<usize, String> {
     if is_wayland() {
-        for closed in [
-            wayland::close(rule, file),
-            kwin::close(rule, file).map_err(Into::into),
-        ] {
-            match closed {
-                Ok(Some(n)) => return Ok(n),
-                Ok(None) => {}
-                Err(e) => eprintln!("deckly: Close: cannot reach the windows: {e}"),
-            }
+        let wlr = || wayland::close(rule, file);
+        let kwin = || kwin::close(rule, file).map_err(Into::into);
+        if let Some(n) = first_answer([&wlr, &kwin]) {
+            return Ok(n);
         }
     }
     // On Wayland this is XWayland, if it runs.
@@ -48,6 +43,22 @@ pub fn close_windows(rule: &AppRule, file: Option<&Path>) -> Result<usize, Strin
         eprintln!("deckly: Close: cannot reach the X11 windows: {e}");
         0
     }))
+}
+
+type Answer<'a> = &'a dyn Fn() -> Result<Option<usize>, Box<dyn Error>>;
+
+/// How many windows the first desktop that can be reached asked to close. A
+/// desktop is asked only when those before it cannot be reached, so that two
+/// never close windows while only one is counted.
+fn first_answer<const N: usize>(desktops: [Answer<'_>; N]) -> Option<usize> {
+    for desktop in desktops {
+        match desktop() {
+            Ok(Some(n)) => return Some(n),
+            Ok(None) => {}
+            Err(e) => eprintln!("deckly: Close: cannot reach the windows: {e}"),
+        }
+    }
+    None
 }
 
 pub fn limitation() -> Option<&'static str> {
@@ -367,6 +378,31 @@ mod tests {
     #[ignore = "prints what the inspector says on this desktop"]
     fn says_what_this_desktop_cannot_do() {
         println!("limitation: {:?}", limitation());
+    }
+
+    /// KWin was once asked too when the wlr protocol had already answered,
+    /// and the windows it closed were not counted.
+    #[test]
+    fn only_the_first_desktop_that_answers_is_asked() {
+        use std::cell::Cell;
+        let asked = Cell::new(0);
+        let count = &asked;
+        let answer = |result: Result<Option<usize>, &'static str>| {
+            move || -> Result<Option<usize>, Box<dyn Error>> {
+                count.set(count.get() + 1);
+                result.map_err(Into::into)
+            }
+        };
+        let none = answer(Ok(None));
+        let failed = answer(Err("no bus"));
+        let zero = answer(Ok(Some(0)));
+        let two = answer(Ok(Some(2)));
+        assert_eq!(first_answer([&zero, &two]), Some(0));
+        assert_eq!(asked.replace(0), 1);
+        assert_eq!(first_answer([&none, &failed, &two, &zero]), Some(2));
+        assert_eq!(asked.replace(0), 3);
+        assert_eq!(first_answer([&none, &failed]), None);
+        assert_eq!(asked.replace(0), 2);
     }
 
     #[test]
