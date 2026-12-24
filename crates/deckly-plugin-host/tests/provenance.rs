@@ -124,6 +124,13 @@ struct Deckly {
 }
 
 impl Deckly {
+    /// Installs a release that nothing speaks against at the last moment.
+    fn release(&self, package: &std::path::Path, release: &Release) -> Result<String, String> {
+        let file = std::fs::File::open(package).unwrap();
+        self.host
+            .install_release(file, release, Box::new(|| Ok(())))
+    }
+
     fn status(&self, id: &str) -> Option<Status> {
         let plugin = self.host.plugins().into_iter().find(|p| p.id == id)?;
         Some(plugin.status)
@@ -305,15 +312,20 @@ fn a_release_is_installed_only_as_the_catalog_lists_it() {
     publisher.publisher = "../acme".into();
     bad.push(publisher);
     for release in bad {
-        let why = deckly.host.install_release(&package, &release).unwrap_err();
+        let why = deckly.release(&package, &release).unwrap_err();
         assert!(!why.is_empty());
         assert_eq!(installed(), before);
         assert_eq!(deckly.status(ID), Some(Status::Running));
         assert_eq!(origin(&deckly, ID), Some(Origin::Manual));
     }
+    // So does the release itself: that copy was installed by hand.
+    let why = deckly.release(&package, &good).unwrap_err();
+    assert!(why.contains("installed by hand"), "{why}");
+    assert_eq!(installed(), before);
     assert_eq!(f.starts(), starts);
 
-    assert_eq!(deckly.host.install_release(&package, &good).unwrap(), ID);
+    deckly.host.remove(ID).unwrap();
+    assert_eq!(deckly.release(&package, &good).unwrap(), ID);
     deckly.runs(ID);
     let found = deckly.host.provenance(ID).unwrap();
     assert_eq!(found.origin, Origin::marketplace("acme").unwrap());
@@ -336,7 +348,7 @@ fn a_copy_put_in_place_by_hand_is_not_taken_for_the_marketplace_one() {
     let deckly = f.start();
     let package = f.pack(&f.package(ID, "1", WORKS), ID);
     let release = f.release(&package, "acme", "1");
-    deckly.host.install_release(&package, &release).unwrap();
+    deckly.release(&package, &release).unwrap();
     deckly.runs(ID);
     drop(deckly);
 
@@ -375,7 +387,7 @@ fn installing_by_hand_over_a_marketplace_copy_changes_its_origin_once_it_starts(
     let deckly = f.start();
     let package = f.pack(&f.package(ID, "1", WORKS), ID);
     let release = f.release(&package, "acme", "1");
-    deckly.host.install_release(&package, &release).unwrap();
+    deckly.release(&package, &release).unwrap();
     deckly.runs(ID);
     let acme = Some(Origin::marketplace("acme").unwrap());
 
@@ -407,7 +419,7 @@ fn a_linked_copy_is_a_development_copy_whatever_its_id() {
     let deckly = f.start();
     let package = f.pack(&f.package(ID, "1", WORKS), ID);
     let release = f.release(&package, "acme", "1");
-    deckly.host.install_release(&package, &release).unwrap();
+    deckly.release(&package, &release).unwrap();
     drop(deckly);
     let links = f.0.join("dev-plugins.json");
     let project = f.package(ID, "dev", WORKS);
@@ -848,4 +860,171 @@ fn what_a_process_started_without_settings_saves_is_marked_until_it_restarts() {
     let mut page = open_page();
     say(&mut page, store("page.0"));
     assert_eq!(withheld(), ("page", false));
+}
+
+impl Fixture {
+    /// Everything in the plugins folder: also what an install left there.
+    fn plugin_folders(&self) -> Vec<String> {
+        let entries = std::fs::read_dir(self.0.join("plugins")).unwrap();
+        let mut names: Vec<String> = entries
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+#[test]
+fn a_release_refused_at_the_last_moment_never_starts_and_leaves_nothing() {
+    let _one = one_at_a_time();
+    let f = Fixture::new("refused");
+    let deckly = f.start();
+    let package = f.pack(&f.package(ID, "1", WORKS), ID);
+    let release = f.release(&package, "acme", "1");
+    let install = |why: &'static str| {
+        let file = std::fs::File::open(&package).unwrap();
+        let approve = Box::new(move || Err(why.to_owned()));
+        deckly.host.install_release(file, &release, approve)
+    };
+    assert_eq!(install("it expired").unwrap_err(), "it expired");
+    assert!(deckly.host.plugins().is_empty());
+    assert!(f.plugin_folders().is_empty());
+    assert!(!f.0.join("installs").exists());
+
+    // Over a working copy of the same publisher: that one goes on.
+    deckly.release(&package, &release).unwrap();
+    deckly.runs(ID);
+    let starts = f.starts();
+    assert_eq!(install("it expired").unwrap_err(), "it expired");
+    assert_eq!(deckly.status(ID), Some(Status::Running));
+    assert_eq!(f.starts(), starts);
+    assert_eq!(f.plugin_folders(), [ID]);
+}
+
+#[test]
+fn a_release_never_takes_the_place_of_a_copy_from_elsewhere() {
+    let _one = one_at_a_time();
+    let f = Fixture::new("elsewhere");
+    let (deckly, links) = f.start_dev();
+    let package = f.pack(&f.package(ID, "1", WORKS), ID);
+    let acme = f.release(&package, "acme", "1");
+    let other = f.release(&package, "other", "1");
+    deckly.release(&package, &other).unwrap();
+    deckly.runs(ID);
+    let starts = f.starts();
+    // It is not even asked for its approval then.
+    let refused = |wanted: &str| {
+        let file = std::fs::File::open(&package).unwrap();
+        let approve = Box::new(|| panic!("asked"));
+        let why = deckly.host.install_release(file, &acme, approve);
+        let why = why.unwrap_err();
+        assert!(why.contains(wanted), "{why}");
+    };
+    refused("publisher other");
+    assert_eq!(origin(&deckly, ID), Origin::marketplace("other"));
+    assert_eq!(f.starts(), starts);
+
+    // A copy that changed and was kept is nobody's.
+    let log = f.installed(ID).join("run");
+    let text = std::fs::read_to_string(&log).unwrap() + "\n";
+    std::fs::write(&log, text).unwrap();
+    deckly.host.restart(ID);
+    deckly.refused(ID);
+    refused("publisher other");
+    deckly.host.keep_copy(ID).unwrap();
+    refused("a changed copy you kept");
+
+    // A link counts from the moment it is in the file.
+    deckly.host.remove(ID).unwrap();
+    let project = f.package(ID, "dev", WORKS);
+    let text = serde_json::json!({"plugins": {ID: project}}).to_string();
+    std::fs::write(&links, text).unwrap();
+    refused("linked for development");
+    deckly.host.rescan();
+    deckly.runs(ID);
+    refused("linked for development");
+    assert_eq!(origin(&deckly, ID), Some(Origin::Development));
+    assert!(f.plugin_folders().is_empty());
+}
+
+#[test]
+fn a_release_without_a_program_for_this_system_is_refused() {
+    let _one = one_at_a_time();
+    let f = Fixture::new("system");
+    let deckly = f.start();
+    let dir = f.package(ID, "1", WORKS);
+    let manifest = dir.join("deckly-plugin.json");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    let text = text.replace(&current_target(), "riscv64gc-unknown-linux-gnu");
+    std::fs::write(&manifest, text).unwrap();
+    let package = f.pack(&dir, ID);
+    let why = deckly.release(&package, &f.release(&package, "acme", "1"));
+    assert!(why.unwrap_err().contains("no program for"));
+    assert!(f.plugin_folders().is_empty());
+}
+
+#[test]
+fn a_disabled_plugin_stays_off_until_it_is_enabled() {
+    let _one = one_at_a_time();
+    let f = Fixture::new("disabled");
+    f.install_first();
+    let deckly = f.start();
+    deckly.runs(ID);
+    let starts = f.starts();
+    deckly.host.set_enabled(ID, false).unwrap();
+    let disabled = |deckly: &Deckly| {
+        let plugin = deckly.host.plugins().into_iter().find(|p| p.id == ID);
+        let plugin = plugin.unwrap();
+        // The editor goes on knowing its actions.
+        assert!(plugin.manifest.is_some() && !plugin.enabled);
+        assert_eq!(plugin.recorded.unwrap().origin, Origin::Manual);
+        assert_eq!(plugin.status, Status::Disabled);
+    };
+    disabled(&deckly);
+    assert!(!deckly.host.send(ID, "{}".into()));
+    deckly.host.restart(ID);
+    deckly.host.rescan();
+    assert!(deckly.host.reload(ID).is_ok());
+    disabled(&deckly);
+    drop(deckly);
+
+    let deckly = f.start();
+    wait(
+        || deckly.status(ID) == Some(Status::Disabled),
+        || format!("{:?}", deckly.status(ID)),
+    );
+    // Another version takes its place without being started.
+    deckly.host.install(&f.package(ID, "2", "exit 3")).unwrap();
+    disabled(&deckly);
+    assert_eq!(f.plugin_folders(), [ID]);
+    assert_eq!(f.starts(), starts);
+    deckly.host.install(&f.package(ID, "3", WORKS)).unwrap();
+    deckly.host.set_enabled(ID, true).unwrap();
+    deckly.runs(ID);
+    assert_eq!(f.starts(), starts + 1);
+
+    // One that was removed starts over.
+    deckly.host.set_enabled(ID, false).unwrap();
+    deckly.host.remove(ID).unwrap();
+    assert!(deckly.host.set_enabled(ID, false).is_err());
+    deckly.host.install(&f.package(ID, "3", WORKS)).unwrap();
+    deckly.runs(ID);
+}
+
+#[test]
+fn a_disabled_copy_whose_files_changed_is_not_shown_as_the_one_installed() {
+    let _one = one_at_a_time();
+    let f = Fixture::new("disabled-changed");
+    f.install_first();
+    let deckly = f.start();
+    deckly.runs(ID);
+    deckly.host.set_enabled(ID, false).unwrap();
+    std::fs::write(f.installed(ID).join("run"), "#!/bin/sh\nexit 0\n").unwrap();
+    deckly.host.rescan();
+    deckly.refused(ID);
+    let starts = f.starts();
+    // Keeping it does not turn it on.
+    deckly.host.keep_copy(ID).unwrap();
+    assert_eq!(deckly.status(ID), Some(Status::Disabled));
+    assert_eq!(f.starts(), starts);
 }

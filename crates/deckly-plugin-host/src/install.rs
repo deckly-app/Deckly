@@ -630,6 +630,22 @@ pub(crate) fn place(
     Ok(Some(replacement))
 }
 
+/// Whether there is anything in the places of a plugin's folder, also a copy
+/// kept from a replacement that did not get to its end.
+pub(crate) fn is_installed(plugins_dir: &Path, id: &str) -> bool {
+    let sdk = format!("{id}.sdPlugin");
+    let places = [
+        id.to_owned(),
+        format!(".{id}.previous"),
+        format!(".{sdk}.previous"),
+        sdk,
+    ];
+    // What cannot be looked at counts as there.
+    places
+        .iter()
+        .any(|name| exists(&plugins_dir.join(name)).unwrap_or(true))
+}
+
 /// What uninstalling a plugin deletes: its folder, or the replacements that
 /// did not get to their end. An error when anything there is not the plugin's.
 fn removable(plugins_dir: &Path, uuid: &str) -> Result<(Vec<Replacement>, PathBuf), InstallError> {

@@ -4734,6 +4734,7 @@ fn status_text(status: &Status) -> (String, Color32) {
         Status::Starting => ("Starting…".into(), TEXT_DIM),
         Status::Restarting(why) => (format!("Restarting: {why}"), WARNING),
         Status::Installing(what) => (format!("Installing {what}…"), TEXT_DIM),
+        Status::Disabled => ("Turned off".into(), TEXT_DIM),
         Status::Failed(why) => (format!("Not running: {why}"), WARNING),
     }
 }
