@@ -180,9 +180,19 @@ fn a_replaced_program_never_starts() {
     let why = deckly.refused(ID);
     assert!(why.contains("changed"), "{why}");
     assert_eq!(f.starts(), starts);
-    // What the plugin offers does not reach the app either.
-    let plugin = deckly.host.plugins().into_iter().find(|p| p.id == ID);
-    assert!(plugin.unwrap().manifest.is_none());
+    // What the plugin offers does not reach the app either, not even
+    // while another look at the plugins folder reads it again.
+    let hidden = || {
+        let plugin = deckly.host.plugins().into_iter().find(|p| p.id == ID);
+        plugin.unwrap().manifest.is_none() && deckly.host.plugin_of(&format!("{ID}.a")).is_none()
+    };
+    assert!(hidden());
+    for _ in 0..20 {
+        deckly.host.rescan();
+        assert!(hidden());
+    }
+    assert!(deckly.host.copy_changed(ID));
+    assert_eq!(f.starts(), starts);
 }
 
 #[test]

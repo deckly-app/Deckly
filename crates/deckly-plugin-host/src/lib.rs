@@ -278,7 +278,9 @@ impl Host {
         let s = lock(&self.shared);
         let mut plugins = s.plugins.clone();
         for p in &mut plugins {
-            if s.pending.contains(&p.id) {
+            // A copy refused for changed files stays hidden while a rescan
+            // reads its manifest again, until it passes the check.
+            if s.pending.contains(&p.id) || s.changed.contains(&p.id) {
                 p.manifest = None;
             }
         }
@@ -295,7 +297,7 @@ impl Host {
         let s = lock(&self.shared);
         s.plugins
             .iter()
-            .filter(|p| !s.pending.contains(&p.id))
+            .filter(|p| !s.pending.contains(&p.id) && !s.changed.contains(&p.id))
             .find(|p| {
                 p.manifest
                     .as_ref()

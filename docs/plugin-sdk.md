@@ -312,8 +312,14 @@ Install records and secrets by origin (T18):
   runs. File names that are not valid text and symbolic links are not
   recorded (installs copy regular files only). A plugin that rewrites a
   file it shipped with is refused at its next start.
-- Measured (release build, Linux, ext4/NVMe, warm cache; `measure_check`,
-  ignored by default): see the task report for the numbers.
+- Measured 2026-12-24 (release build, Linux, one run each, files in the
+  page cache; `measure_check` in `provenance.rs`, ignored by default). A
+  bundled plugin (53 files, 3 MB): check 1.5 ms, recording at install 2 ms.
+  A Node.js tree (20,003 files, 159 MB, record 2.4 MB): check 26 ms, 172 ms
+  once after every time changed, recording at install 163 ms. A 100 MB
+  program: 60 ms on every start, since the program is always read in full.
+  A cold disk cache costs more; not measured. Windows and macOS not
+  measured.
 - Settings sent to a Deckly plugin pass the filter with the origin of the
   copy the pipe was started for, and commands name the origin of the copy
   that sent them, so a replacement in between cannot get or set another
