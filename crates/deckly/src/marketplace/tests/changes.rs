@@ -639,5 +639,7 @@ fn not_answering_the_question_removes_nothing() {
     assert_eq!(rig.status(COMMUNITY), Some(Status::Running));
 }
 
+#[path = "missing.rs"]
+mod missing;
 #[path = "updating.rs"]
 mod updating;

@@ -6,7 +6,8 @@
 //! to show, `view` draws it. `manage` changes what is installed, with
 //! packages from `download`; that goes on when the window closes. `updates`
 //! looks for newer versions once a day, without a window; `review` says what
-//! one changes that needs the user's own yes. This module holds the window's
+//! one changes that needs the user's own yes. `missing` finds what the keys
+//! use and nothing here has. This module holds the window's
 //! state.
 
 #[cfg(all(feature = "test-marketplace", not(debug_assertions)))]
@@ -17,11 +18,13 @@ mod download;
 mod fixtures;
 mod listing;
 mod manage;
+mod missing;
 mod review;
 mod source;
 mod updates;
 mod view;
 
+pub use listing::clean;
 pub use updates::Updates;
 
 use crate::logo;
@@ -62,6 +65,17 @@ pub struct Marketplace {
     window: Option<Window>,
     /// From the first opening on.
     manager: Option<Manager>,
+    keys_changed: bool,
+}
+
+/// How many plugins the keys of these profiles use that are not here.
+pub fn missing_plugins(state: &Shared, host: Option<&Host>, profiles: &[String]) -> usize {
+    if profiles.is_empty() {
+        return 0;
+    }
+    let installed = host.map(Host::plugins).unwrap_or_default();
+    let installed: Vec<String> = installed.into_iter().map(|p| p.id).collect();
+    missing::count(&crate::runtime::lock(state), &installed, profiles)
 }
 
 impl Marketplace {
@@ -82,6 +96,27 @@ impl Marketplace {
                 .get_or_insert_with(|| Manager::new(host.clone(), state.clone(), updates.clone()));
             self.window = Some(Window::new(ctx, updates.source(), manager.clone()));
         }
+    }
+
+    /// Opens the window on what is missing on the keys. Nothing is installed
+    /// or removed by that.
+    pub fn open_missing(
+        &mut self,
+        ctx: &egui::Context,
+        host: &Option<Host>,
+        state: &Shared,
+        updates: &Updates,
+    ) {
+        self.open(ctx, host, state, updates);
+        if let Some(window) = &mut self.window {
+            window.select(None);
+            window.view = View::Missing;
+        }
+    }
+
+    /// Whether the user took actions off keys here since this was last asked.
+    pub fn keys_changed(&mut self) -> bool {
+        std::mem::take(&mut self.keys_changed)
     }
 
     pub fn close(&mut self) {
@@ -108,6 +143,7 @@ impl Marketplace {
             window.contents(ui);
         });
         let link = window.link.take();
+        self.keys_changed |= std::mem::take(&mut window.restore.changed);
         if close {
             self.close();
         }
@@ -151,6 +187,8 @@ struct IconSlot {
 enum View {
     Discover,
     Installed,
+    /// Plugins that keys use and that are not here.
+    Missing,
 }
 
 struct Window {
@@ -168,6 +206,8 @@ struct Window {
     /// A plugin to go back to an earlier version of, and whether its own
     /// settings go back with it.
     going_back: Option<(Copy, bool)>,
+    /// What is missing on the keys, and what the user does about it.
+    restore: view::Restore,
     /// Icons of installed plugins, by picture.
     copy_icons: HashMap<u64, TextureHandle>,
 
@@ -210,6 +250,7 @@ impl Window {
             removal: None,
             reviewed: None,
             going_back: None,
+            restore: Default::default(),
             copy_icons: HashMap::new(),
             source,
             index: None,
@@ -345,6 +386,7 @@ impl Window {
             let now = loaded.index.get(&asked.id);
             now.is_some_and(|now| now.same_offer(asked))
         });
+        self.restore.still_offered(&loaded.index);
         let known = |key: &String| loaded.index.categories(true).any(|c| c.key == *key);
         self.category = self.category.take().filter(known);
         self.issued = Some(loaded.issued);
