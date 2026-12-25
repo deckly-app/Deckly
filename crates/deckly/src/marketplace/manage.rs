@@ -480,7 +480,7 @@ impl Manager {
 
     /// How many threads work on the line. Names in `/proc` do not tell: a
     /// new thread has that of the one that started it for a moment.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn workers(&self) -> usize {
         lock(&self.0.line).workers
     }
