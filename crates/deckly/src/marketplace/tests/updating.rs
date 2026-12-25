@@ -608,8 +608,16 @@ fn no_file_of_the_way_back_has_a_secret() {
     rig.is(TIMER, "0.0.2", Status::Running);
     secrets::vault().set(owner, "token", "newer").unwrap();
     let dir = crate::store::data_dir().unwrap().join("plugin-previous");
+    let dir = dir.join(format!("{TIMER}.d"));
+    // The file is written once more after the start, next to the old one.
+    wait("the saved settings", || {
+        let kept = rig.copy(TIMER).kept.unwrap();
+        let text = std::fs::read_to_string(dir.join(format!("{}.json", kept.copy)));
+        let settled = text.is_ok_and(|t| t.contains("\"settled\":true"));
+        settled && std::fs::read_dir(&dir).unwrap().count() == 1
+    });
     let mut files = 0;
-    for entry in std::fs::read_dir(dir.join(format!("{TIMER}.d"))).unwrap() {
+    for entry in std::fs::read_dir(&dir).unwrap() {
         let text = std::fs::read_to_string(entry.unwrap().path()).unwrap();
         assert!(text.contains("mine") && !text.contains("hidden"), "{text}");
         files += 1;

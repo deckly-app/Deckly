@@ -90,8 +90,13 @@ fn open_window(source: Source, host: &Host, state: &Shared) -> Screen {
 }
 
 #[track_caller]
-fn wait(what: &str, mut done: impl FnMut() -> bool) {
-    let until = Instant::now() + Duration::from_secs(20);
+fn wait(what: &str, done: impl FnMut() -> bool) {
+    wait_up_to(Duration::from_secs(20), what, done);
+}
+
+#[track_caller]
+fn wait_up_to(longest: Duration, what: &str, mut done: impl FnMut() -> bool) {
+    let until = Instant::now() + longest;
     while !done() {
         assert!(Instant::now() < until, "waited for {what}");
         std::thread::sleep(Duration::from_millis(10));
