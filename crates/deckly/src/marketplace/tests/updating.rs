@@ -11,6 +11,8 @@ const TIMER: &str = "com.example.timer";
 
 #[path = "revoked.rs"]
 mod revoked;
+#[path = "update_all.rs"]
+mod update_all;
 
 /// How the row of the installed plugins counts one.
 fn one_update() -> String {
@@ -27,6 +29,12 @@ fn v(version: &str) -> semver::Version {
 const SAVES: &str = "cat ready settings\ncat >/dev/null";
 
 impl Rig {
+    fn installed_page(&mut self) -> String {
+        self.screen.window.select(None);
+        self.screen.window.view = View::Installed;
+        self.screen.settle()
+    }
+
     /// Publishes a newer release. The window finds it with "Check now".
     fn release(&mut self, id: &str, version: &str, edit: impl FnOnce(&mut Next)) {
         self.market.fixture.add_release(id, v(version), edit);

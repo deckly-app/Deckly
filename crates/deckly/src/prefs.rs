@@ -3232,7 +3232,7 @@ fn at(o: Pos2, x: f32, y: f32, w: f32, h: f32) -> Rect {
 
 /// A form label, right-aligned in the label column.
 /// Check now, the daily check, and when that was last done.
-fn plugin_updates(ui: &mut Ui, o: Pos2, updates: &Updates) {
+pub(crate) fn plugin_updates(ui: &mut Ui, o: Pos2, updates: &Updates) {
     label(ui, o, 91.0, 30.0, "Plugin Updates:");
     if updates.source().is_none() {
         let text = "This version of Deckly has no Marketplace to get them from.";

@@ -276,7 +276,10 @@ impl Source {
         })?;
         self.by_newest(plugin, ask)
             .unwrap_or_else(|| Err("there is no current catalog".into()))
-            .map_err(|why| format!("The current catalog does not allow it: {why:.200}."))
+            .map_err(|why| {
+                let why = why.trim_end_matches('.');
+                format!("The current catalog does not allow it: {why:.200}.")
+            })
     }
 
     fn by_newest(&self, plugin: &Listed, ask: Ask) -> Option<Result<Authorization, String>> {

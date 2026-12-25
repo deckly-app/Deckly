@@ -27,12 +27,6 @@ impl Rig {
     fn later(&self, hours: u64) {
         AHEAD.fetch_add(hours * 60 * 60, Ordering::Relaxed);
     }
-
-    fn installed_page(&mut self) -> String {
-        self.screen.window.select(None);
-        self.screen.window.view = View::Installed;
-        self.screen.settle()
-    }
 }
 
 #[test]

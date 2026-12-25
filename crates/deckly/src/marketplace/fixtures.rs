@@ -15,7 +15,7 @@ use semver::Version;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -474,6 +474,8 @@ pub struct Server {
     at: SocketAddr,
     files: Arc<Mutex<HashMap<String, Serve>>>,
     stop: Arc<AtomicBool>,
+    /// How many it answers right now, and the most there have been.
+    busy: Arc<(AtomicUsize, AtomicUsize)>,
 }
 
 fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -487,16 +489,21 @@ impl Server {
             at: listener.local_addr()?,
             files: Arc::default(),
             stop: Arc::default(),
+            busy: Arc::default(),
         };
         let (files, stop) = (server.files.clone(), server.stop.clone());
+        let busy = server.busy.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 if stop.load(Ordering::Relaxed) {
                     return;
                 }
-                let (files, stop) = (files.clone(), stop.clone());
+                let (files, stop, busy) = (files.clone(), stop.clone(), busy.clone());
                 std::thread::spawn(move || {
+                    let now = busy.0.fetch_add(1, Ordering::SeqCst) + 1;
+                    busy.1.fetch_max(now, Ordering::SeqCst);
                     let _ = stream.and_then(|s| answer(s, &files, &stop));
+                    busy.0.fetch_sub(1, Ordering::SeqCst);
                 });
             }
         });
@@ -505,6 +512,12 @@ impl Server {
 
     pub fn address(&self) -> String {
         format!("http://{}", self.at)
+    }
+
+    /// The most downloads at the same time since this was last asked.
+    #[cfg_attr(not(all(test, unix)), allow(dead_code))]
+    pub fn most_at_once(&self) -> usize {
+        self.busy.1.swap(0, Ordering::SeqCst)
     }
 
     pub fn put(&self, path: &str, serve: Serve) {
@@ -557,8 +570,8 @@ fn answer(
     match serve {
         Serve::Slow(_, rate) => {
             for part in body.chunks((rate / 20).max(1)) {
-                stream.write_all(part)?;
                 std::thread::sleep(Duration::from_millis(50));
+                stream.write_all(part)?;
             }
             Ok(())
         }

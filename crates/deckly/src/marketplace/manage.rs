@@ -29,7 +29,8 @@ use std::time::{Duration, Instant};
 const REDRAW: Duration = Duration::from_millis(100);
 /// Releases that are downloaded at the same time.
 pub(super) const MAX_AT_ONCE: usize = 3;
-/// How long a removal waits for the plugin's last messages to be handled.
+/// How long a removal waits for the plugin's last messages to be handled,
+/// and an install for the plugin's first one.
 const SETTLE: Duration = Duration::from_secs(5);
 
 /// A plugin on this computer, as the window shows it.
@@ -949,9 +950,26 @@ impl Running {
                 .map_err(|_| "it was cancelled".to_owned())
         };
         match host.install_release(file, &release, Box::new(approve)) {
-            Ok(_) => Ok(()),
+            Ok(_) => {
+                self.started(host);
+                Ok(())
+            }
             Err(_) if self.cancelled() => Err(Stop::Cancelled.into()),
             Err(why) => Err(Trouble::Because(why)),
+        }
+    }
+
+    /// Waits for the first start of a plugin that was not here before; the
+    /// host waits for that of an update. The next one starts only then.
+    fn started(&self, host: &Host) {
+        let until = Instant::now() + SETTLE;
+        let starts = || {
+            let plugins = host.plugins();
+            let plugin = plugins.iter().find(|p| p.id == self.id);
+            plugin.is_some_and(|p| p.status == Status::Starting)
+        };
+        while starts() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 

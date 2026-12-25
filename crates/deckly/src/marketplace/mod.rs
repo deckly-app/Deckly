@@ -347,8 +347,9 @@ impl Window {
 
     fn take(&mut self, update: Update) {
         let loaded = match update {
-            // Trying again must not take away what is already shown.
-            Update::Saved(saved) => saved.filter(|_| self.index.is_none()),
+            // Also when something is shown already: a check without the window
+            // may have saved a newer one, which the next answer calls known.
+            Update::Saved(saved) => saved,
             Update::Checked(result) => {
                 self.updates = None;
                 match result {

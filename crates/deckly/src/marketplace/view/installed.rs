@@ -835,9 +835,13 @@ pub(super) fn dialog(ui: &Ui, id: &str, add: impl FnOnce(&mut Ui, ScrollArea)) -
         )
         .show(ui.ctx(), |ui| {
             ui.set_width((room.x - 100.0).clamp(240.0, 460.0));
+            // The least too: otherwise a dialog that gets more content keeps
+            // the height that it had with less.
+            let height = (room.y - 230.0).max(80.0);
             let scroll = ScrollArea::vertical()
                 .auto_shrink([false, true])
-                .max_height((room.y - 230.0).max(80.0));
+                .min_scrolled_height(height)
+                .max_height(height);
             add(ui, scroll);
         });
     modal.should_close()
