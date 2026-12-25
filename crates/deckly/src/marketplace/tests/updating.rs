@@ -272,10 +272,11 @@ fn the_newest_version_that_works_here_is_offered() {
     let listing = listings.iter_mut().find(|l| l.id == TIMER).unwrap();
     listing.releases.sort_by(|a, b| b.version.cmp(&a.version));
     rig.release(TIMER, "0.0.4", |new| new.release.deckly.min = v("0.0.99"));
+    let elsewhere = if cfg!(windows) { "linux" } else { "windows" };
     rig.release(TIMER, "0.0.5", |new| {
         new.release.deckly.min = v("0.0.4");
         for package in &mut new.release.packages {
-            package.targets.retain(|t| t.target.contains("windows"));
+            package.targets.retain(|t| t.target.contains(elsewhere));
         }
     });
     rig.check_now();

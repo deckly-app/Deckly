@@ -211,7 +211,9 @@ fn what_is_not_part_of_it_is_named_and_stays_as_it_is() {
     // Linked as the plugin tool does it.
     rig.install_by_hand(LINKED);
     let project = rig.root.path().join("project");
-    std::fs::rename(rig.root.path().join("plugins").join(LINKED), &project).unwrap();
+    let installed = rig.root.path().join("plugins").join(LINKED);
+    crate::marketplace::fixtures::plugin::copy_dir(&installed, &project);
+    rig.host.remove(LINKED).unwrap();
     let links = json!({"plugins": {LINKED: project}});
     let file = rig.root.path().join("dev-plugins.json");
     std::fs::write(file, links.to_string()).unwrap();
