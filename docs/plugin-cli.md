@@ -34,7 +34,7 @@ Where the build differs from the proposal below:
 
 ## Release
 
-The author's guide is in `docs/sdk/reference/cli.md`. Decisions behind it:
+The author's guide is `docs/sdk/publish/release.md`. Decisions behind it:
 
 - **Look, check a copy, show, ask, change.** The release commit is first made
   in a temporary clone, tested and built there with `--locked`, and its git
@@ -66,7 +66,7 @@ The author's guide is in `docs/sdk/reference/cli.md`. Decisions behind it:
 
 ## Publish
 
-The author's guide is in `docs/sdk/reference/cli.md`; the rules it has to
+The author's guide is `docs/sdk/publish/submit.md`; the rules it has to
 satisfy are the registry's (`docs/registry.md` there). Decisions behind it:
 
 - **Everything comes from GitHub.** The package is the attached file, the
@@ -102,6 +102,28 @@ satisfy are the registry's (`docs/registry.md` there). Decisions behind it:
   the published release still uses the old file.
 - Open: the registry refuses a branch with 100 or more pushes, and this tool
   keeps one branch for a plugin's whole life. It needs a second name by then.
+
+## After a version is on crates.io
+
+The book tells readers which commands the published version lacks. The tests
+know it from `crates/deckly-cli/tests/published/help.txt`, the help texts of
+that version. Publishing a crate needs the owner's approval; afterwards:
+
+1. Install it into a folder of its own:
+   `cargo install deckly-cli --locked --root <folder>`.
+2. `DECKLY_PUBLISHED_CLI=<folder>/bin/deckly-cli cargo test -p deckly-cli
+   --test docs -- --ignored` compares the file with that program and says how
+   to write it anew.
+3. `cargo test -p deckly-cli --test docs` then fails for each part of
+   `docs/sdk/reference/cli-unreleased.md` that is released now. Move it to
+   `cli.md`, change the version on both pages, and remove the notes on the
+   pages under `docs/sdk/publish`.
+
+Checked on 2026-12-25: the published version is 0.0.2 and lacks `doctor`,
+`marketplace init`, `validate --marketplace`, `release` and `publish`. Its
+`create` writes no `AGENTS.md`, `CLAUDE.md` or `check.yml`. The number in
+`crates/deckly-cli/Cargo.toml` is 0.0.2 as well, so it does not tell them
+apart.
 
 ## Install once, create anywhere
 

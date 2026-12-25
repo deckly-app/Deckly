@@ -126,5 +126,23 @@ tested when it was not.
   prints the plugin's log once.
 - `deckly-cli doctor` says what is missing on this computer.
 - `deckly-cli pack` makes a `.decklyPlugin` for this system.
-- A `v*` tag runs `.github/workflows/release.yml` (when present), which
-  packs on Linux, Windows and macOS and joins them into one file.
+
+## Publishing
+
+Making, testing or packing the plugin is no permission to publish it. Nothing
+here is public until the user says so. **Stop and ask before each of these,
+one at a time**, after showing the exact files and where they go:
+
+1. creating a public repository, making one public, or pushing to it;
+2. a release. Pushing a `v*` tag is one: it runs
+   `.github/workflows/release.yml` (when present), which attaches the plugin
+   for Linux, Windows and macOS to a public GitHub release;
+3. submitting a release to the Deckly Marketplace.
+
+A yes to one is not a yes to the next, and no yes covers a later version.
+Never ask for a token or a password.
+
+Follow this skill for all three:
+https://github.com/deckly-app/Deckly/blob/main/skills/publish-deckly-plugin/SKILL.md
+The rules and the steps for people are in the book:
+https://deckly-app.github.io/Deckly/publish/overview.html
