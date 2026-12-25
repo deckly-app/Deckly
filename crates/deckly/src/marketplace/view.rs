@@ -243,6 +243,8 @@ impl Window {
             spoken.push_str(", installed, update available");
         } else if here {
             spoken.push_str(", installed");
+        } else if plugin.suspended.is_some() {
+            spoken.push_str(", paused by the maintainers");
         } else if !plugin.available() {
             spoken.push_str(", not available on this computer");
         }
@@ -314,6 +316,10 @@ impl Window {
         } else if here {
             let label = format!("{}  Installed", icon::CHECK_CIRCLE);
             paint_text(ui, foot, &label, font(12.0), SUCCESS, 1);
+        } else if let Some(why) = &plugin.suspended {
+            let label = format!("{}  Paused by the maintainers", icon::PAUSE_CIRCLE);
+            paint_text(ui, foot, &label, font(12.0), WARNING, 1);
+            r.on_hover_text(why);
         } else if plugin.available() {
             let categories = plugin.categories.join(", ");
             paint_text(ui, foot, &categories, font(12.0), TEXT_DIM, 1);
@@ -545,7 +551,8 @@ impl Window {
                     self.page_head(ui, plugin);
                     ui.add_space(14.0);
                     self.install_controls(ui, plugin);
-                    if !plugin.available() {
+                    self.standing(ui, plugin);
+                    if !plugin.works_here() {
                         let why = format!(
                             "Not available on this computer. {}",
                             explain(&plugin.reasons)
@@ -580,6 +587,47 @@ impl Window {
                     self.details = details;
                 });
             });
+    }
+
+    /// What the maintainers decided about the plugin.
+    fn standing(&mut self, ui: &mut Ui, plugin: &Listed) {
+        let here = self.copy_of(plugin).is_some_and(|c| c.is_from(plugin));
+        if let Some(why) = &plugin.suspended {
+            let then = match here {
+                true => " The copy on this computer goes on as it is.",
+                false => "",
+            };
+            let what = format!(
+                "The maintainers paused this plugin: {}. For now nobody can install or update \
+                 it.{then}",
+                sentence(why)
+            );
+            banner(ui, icon::PAUSE_CIRCLE, &what, "", None);
+            ui.add_space(14.0);
+        }
+        if let Some(why) = &plugin.unlisted {
+            let what = format!(
+                "This plugin is not listed any more: {}. Copies that are installed go on and \
+                 still get updates; it cannot be installed anew.",
+                sentence(why)
+            );
+            banner(ui, icon::INFO, &what, "", None);
+            ui.add_space(14.0);
+        }
+        if let Some((why, instead)) = &plugin.deprecated {
+            let index = self.index.as_ref();
+            let instead = instead.as_ref().and_then(|id| index?.get(id));
+            let instead = instead.filter(|p| p.installable()).cloned();
+            let mut what = format!("This plugin is no longer recommended: {}.", sentence(why));
+            if let Some(instead) = &instead {
+                what.push_str(&format!(" Use {} instead.", instead.name));
+            }
+            let action = instead.as_ref().map(|_| "Show it");
+            if banner(ui, icon::INFO, &what, "", action) {
+                self.select(instead);
+            }
+            ui.add_space(14.0);
+        }
     }
 
     /// Says why the description, access and screenshots are not there.
@@ -654,7 +702,9 @@ impl Window {
                 });
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let (glyph, label, color) = if plugin.available() {
+                let (glyph, label, color) = if plugin.suspended.is_some() {
+                    (icon::PAUSE_CIRCLE, "Paused", WARNING)
+                } else if plugin.available() {
                     (icon::CHECK_CIRCLE, "Works on this computer", SUCCESS)
                 } else {
                     (icon::PROHIBIT, "Not available", WARNING)
@@ -981,6 +1031,11 @@ fn size_text(bytes: u64) -> String {
         0..1_000_000 => format!("{} KB", bytes.div_ceil(1000)),
         _ => format!("{:.1} MB", bytes as f64 / 1e6),
     }
+}
+
+/// A maintainer's reason without its full stop, to go into a sentence.
+fn sentence(why: &str) -> &str {
+    why.trim().trim_end_matches('.')
 }
 
 /// The start of an error text: it may quote what a host sent.

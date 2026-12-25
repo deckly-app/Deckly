@@ -1354,12 +1354,14 @@ impl Supervisor {
                 };
                 // Without a record it cannot be checked, as before Deckly
                 // kept records; it still runs.
-                let recorded = provenance::record(dir, manifest, &Origin::Manual, None)
-                    .and_then(|copy| {
+                let recorded =
+                    provenance::record(dir, manifest, &Origin::Manual, None).and_then(|copy| {
                         // Its files, put back by hand after it was removed.
                         found.blocked = self.why_blocked(id, &copy);
                         let recorded = copy.id.clone();
-                        self.provenance.push(id, copy).map(|()| found.copy = recorded)
+                        self.provenance
+                            .push(id, copy)
+                            .map(|()| found.copy = recorded)
                     });
                 lock(&self.shared).changed.remove(id);
                 match recorded {

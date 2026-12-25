@@ -5,9 +5,9 @@
 //! `source` loads and verifies on its own threads, `listing` decides what
 //! to show, `view` draws it. `manage` changes what is installed, with
 //! packages from `download`; that goes on when the window closes. `updates`
-//! looks for newer versions once a day, without a window; `review` says what
-//! one changes that needs the user's own yes. This module holds the window's
-//! state.
+//! looks for revoked releases every few hours and for newer versions once a
+//! day, without a window; `review` says what one changes that needs the
+//! user's own yes. This module holds the window's state.
 
 #[cfg(all(feature = "test-marketplace", not(debug_assertions)))]
 compile_error!("`test-marketplace` trusts test keys and must not be in a release build");
@@ -22,6 +22,7 @@ mod source;
 mod updates;
 mod view;
 
+pub use source::Source;
 pub use updates::Updates;
 
 use crate::logo;
@@ -32,7 +33,7 @@ use eframe::egui::{self, Color32, TextureHandle, TextureOptions};
 use listing::{Found, Index, Listed};
 use manage::{Also, Copy, Manager};
 use review::Concern;
-use source::{Done, Files, Job, Problem, Source, Update};
+use source::{Done, Files, Job, Problem, Update};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -339,11 +340,11 @@ impl Window {
         // Nobody agrees to a release that the page no longer shows.
         self.consent = self.consent.take().filter(|asked| {
             let now = loaded.index.get(&asked.id);
-            now.is_some_and(|now| now.same_offer(asked))
+            now.is_some_and(|now| now.installable() && now.same_offer(asked))
         });
         self.reviewed = self.reviewed.take().filter(|(asked, ..)| {
             let now = loaded.index.get(&asked.id);
-            now.is_some_and(|now| now.same_offer(asked))
+            now.is_some_and(|now| now.available() && now.same_offer(asked))
         });
         let known = |key: &String| loaded.index.categories(true).any(|c| c.key == *key);
         self.category = self.category.take().filter(known);
@@ -497,7 +498,7 @@ impl Window {
     }
 
     fn install(&self, ctx: &egui::Context, plugin: &Arc<Listed>) {
-        let ready = plugin.available() && self.blocked().is_none();
+        let ready = plugin.installable() && self.blocked().is_none();
         if let Some(source) = self.source.as_ref().filter(|_| ready) {
             self.manager.install(ctx, source, plugin);
         }

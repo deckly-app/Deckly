@@ -1,9 +1,12 @@
 //! What the Marketplace window lists: which release of each plugin to show,
 //! why one does not work here, and the local search. No I/O.
 
-use deckly_catalog::{Badge, Catalog, Host, Image, Listing, Offer, Package, Release, Session};
+use deckly_catalog::{
+    Badge, Catalog, Host, Image, Listing, Offer, Package, Release, Revocations, Session, Withheld,
+};
 use semver::Version;
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 /// This computer and this Deckly.
@@ -43,6 +46,13 @@ pub struct Listed {
     pub download: Option<u64>,
     /// Why no release works here. Empty: this one does.
     pub reasons: Vec<Reason>,
+    /// Why the maintainers let nobody install or update it for now.
+    pub suspended: Option<String>,
+    /// Why it is offered only to those who have it already.
+    pub unlisted: Option<String>,
+    /// Why the maintainers advise against it, and the ID of a plugin to use
+    /// instead.
+    pub deprecated: Option<(String, Option<String>)>,
     /// A newer release than the one shown, and why it does not work here.
     pub newer: Option<(String, Vec<Reason>)>,
     pub icon: Image,
@@ -110,6 +120,12 @@ impl Listed {
                 Some(_) => Vec::new(),
                 None => why(release),
             },
+            suspended: None,
+            unlisted: None,
+            deprecated: listing
+                .deprecated
+                .as_ref()
+                .map(|d| (clean(&d.reason), d.replacement.clone())),
             newer: (newest.version > release.version)
                 .then(|| (newest.version.to_string(), why(newest))),
             icon: release.icon.clone(),
@@ -131,8 +147,18 @@ impl Listed {
         })
     }
 
-    pub fn available(&self) -> bool {
+    pub fn works_here(&self) -> bool {
         self.reasons.is_empty()
+    }
+
+    /// Whether it can be put in the place of an earlier version.
+    pub fn available(&self) -> bool {
+        self.works_here() && self.suspended.is_none()
+    }
+
+    /// Whether it can be installed anew.
+    pub fn installable(&self) -> bool {
+        self.available() && self.unlisted.is_none()
     }
 
     /// The release for the catalog client, to load its files. It says
@@ -389,11 +415,34 @@ pub struct Category {
     pub available: bool,
 }
 
+/// `catalog` without the releases that are revoked: a stolen signer or a
+/// mistake can list both, and those must not even be offered.
+pub fn allowed<'a>(catalog: &'a Catalog, revocations: &Revocations) -> Cow<'a, Catalog> {
+    let revoked = revocations.revocations.iter().flat_map(|r| &r.packages);
+    let revoked: HashSet<&str> = revoked.map(String::as_str).collect();
+    let is_revoked = |release: &Release| {
+        let mut packages = release.packages.iter();
+        packages.any(|p| revoked.contains(p.sha256.as_str()))
+    };
+    if !catalog.all().flat_map(|l| &l.releases).any(is_revoked) {
+        return Cow::Borrowed(catalog);
+    }
+    let mut catalog = catalog.clone();
+    let withheld = catalog.unlisted.iter_mut().chain(&mut catalog.suspended);
+    let withheld = withheld.map(|w| &mut w.listing);
+    for listing in catalog.listings.iter_mut().chain(withheld) {
+        listing.releases.retain(|r| !is_revoked(r));
+    }
+    Cow::Owned(catalog)
+}
+
 /// The catalog made ready for browsing on one computer.
 #[derive(Debug, Default)]
 pub struct Index {
     /// By name, then by ID.
     rows: Vec<Arc<Listed>>,
+    /// Only for those who have them.
+    unlisted: Vec<Arc<Listed>>,
     categories: Vec<Category>,
 }
 
@@ -408,10 +457,22 @@ pub struct Found {
 
 impl Index {
     pub fn new(catalog: &Catalog, host: &Host) -> Self {
-        let mut rows: Vec<_> = catalog
-            .listings
-            .iter()
+        let withheld = |w: &Withheld| Some((Listed::new(&w.listing, host)?, clean(&w.reason)));
+        let suspended = catalog.suspended.iter().filter_map(withheld);
+        let suspended = suspended.map(|(row, why)| Listed {
+            suspended: Some(why),
+            ..row
+        });
+        let unlisted = catalog.unlisted.iter().filter_map(withheld);
+        let unlisted = unlisted.map(|(row, why)| Listed {
+            unlisted: Some(why),
+            ..row
+        });
+        let unlisted = unlisted.map(Arc::new).collect();
+        let listings = catalog.listings.iter();
+        let mut rows: Vec<_> = listings
             .filter_map(|l| Listed::new(l, host))
+            .chain(suspended)
             .map(Arc::new)
             .collect();
         rows.sort_by(|a, b| (&a.name_key, &a.id).cmp(&(&b.name_key, &b.id)));
@@ -423,24 +484,31 @@ impl Index {
                     label: label.clone(),
                     available: false,
                 });
-                category.available |= row.available();
+                category.available |= row.works_here();
             }
         }
         let categories = categories.into_values().collect();
-        Self { rows, categories }
+        Self {
+            rows,
+            unlisted,
+            categories,
+        }
     }
 
     pub fn is_empty(&self) -> bool {
         self.rows.is_empty()
     }
 
-    /// Every plugin, by name.
-    pub fn all(&self) -> &[Arc<Listed>] {
-        &self.rows
+    /// What copies on this computer can be updated to, as
+    /// [`Catalog::update`] finds it. It may be the version they have.
+    pub fn updates(&self) -> impl Iterator<Item = &Arc<Listed>> {
+        let all = self.rows.iter().chain(&self.unlisted);
+        all.filter(|r| r.available())
     }
 
+    /// The plugin with this ID, also one that is not shown to everybody.
     pub fn get(&self, id: &str) -> Option<&Arc<Listed>> {
-        self.rows.iter().find(|r| r.id == id)
+        self.rows.iter().chain(&self.unlisted).find(|r| r.id == id)
     }
 
     /// The categories to offer. One without anything to show is left out.
@@ -461,7 +529,7 @@ impl Index {
         let mut found = Found::default();
         let mut elsewhere = Vec::new();
         for row in matching {
-            if !row.available() {
+            if !row.works_here() {
                 found.unavailable += 1;
                 if !unavailable {
                     continue;
@@ -554,6 +622,51 @@ mod tests {
                 assert!(!row.reasons.contains(&Reason::Unknown), "{}", row.id);
             }
         }
+    }
+
+    /// The catalog crate decides what an update is; the window must agree.
+    #[test]
+    fn updates_and_what_is_withheld_match_the_catalog() {
+        let mut fixture = fixtures::catalog(12);
+        fixture.add_updates();
+        for host in [
+            linux(),
+            host("x86_64-pc-windows-msvc", None),
+            host("aarch64-apple-darwin", None),
+        ] {
+            let index = Index::new(&fixture.catalog, &host);
+            for listing in fixture.catalog.all() {
+                let expected = fixture.catalog.update(&listing.id, &host);
+                let expected = expected.map(|o| o.release.version.to_string());
+                let found = index.updates().find(|r| r.id == listing.id);
+                assert_eq!(found.map(|r| r.version.clone()), expected, "{}", listing.id);
+            }
+        }
+        let index = Index::new(&fixture.catalog, &linux());
+        let paused = shown(&index, "com.example.long");
+        assert!(paused.works_here() && !paused.available() && !paused.installable());
+        let old = shown(&index, "com.deckly.sample-clock");
+        assert!(old.available() && !old.installable());
+        let all = index.find("", None, true);
+        assert!(all.rows.iter().any(|r| r.id == paused.id));
+        assert!(all.rows.iter().all(|r| r.id != old.id));
+    }
+
+    #[test]
+    fn a_listed_release_that_is_revoked_too_is_left_out() {
+        let mut fixture = fixtures::catalog(12);
+        let nothing = allowed(&fixture.catalog, &fixture.revocations);
+        assert!(matches!(nothing, Cow::Borrowed(_)));
+        let id = "com.example.dice";
+        fixture.add_release(id, Version::new(0, 0, 2), |_| {});
+        let listed = fixture.catalog.clone();
+        fixture.revoke(id, &Version::new(0, 0, 2), "Bad.");
+        let catalog = allowed(&listed, &fixture.revocations);
+        let index = Index::new(&catalog, &linux());
+        assert_eq!(shown(&index, id).version, "0.0.1");
+        fixture.revoke(id, &Version::new(0, 0, 1), "Bad too.");
+        let catalog = allowed(&listed, &fixture.revocations);
+        assert!(Index::new(&catalog, &linux()).get(id).is_none());
     }
 
     #[test]

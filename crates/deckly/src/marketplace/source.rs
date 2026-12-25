@@ -8,9 +8,10 @@
 //! when it comes from the folder of files that were loaded before.
 
 use super::download::Route;
-use super::listing::{Index, Listed, this_host};
+use super::listing::{self, Index, Listed, this_host};
 use crate::prefs::shrink_to;
-use deckly_catalog::{Client, Details, Host, Image};
+use deckly_catalog::{Client, Details, Host, Image, Offer};
+use deckly_plugin_host::{Host as PluginHost, Revoked};
 use deckly_trust::{Authorization, Fresh, Snapshot, Store, TrustRoot};
 use eframe::egui::{Color32, ColorImage, Context};
 use std::io::{Read, Write};
@@ -44,6 +45,8 @@ pub struct Source {
     /// The last catalog that was checked with the host in this run. Only
     /// this allows an install; the saved one never does.
     newest: Arc<Mutex<Option<Fresh>>>,
+    /// Hears of every list of revoked releases that was just checked.
+    plugins: Arc<Mutex<Option<PluginHost>>>,
     pub route: Route,
     /// Made-up listings, signed with test keys. The window says so.
     pub test: bool,
@@ -99,6 +102,7 @@ impl Source {
             files: dir.join("files"),
             open,
             newest: Arc::default(),
+            plugins: Arc::default(),
             route: Route::Web,
             test: false,
         }
@@ -138,14 +142,16 @@ impl Source {
             // one replaces it.
             let saved = source.store.cached().ok().flatten();
             let show = |s: &Snapshot| Loaded {
-                index: Index::new(s.catalog(), &host),
+                index: index(s, &host),
                 issued: s.issued(),
             };
             if !send(Update::Saved(saved.as_ref().map(show))) {
                 return;
             }
             let checked = source.refresh().map(|fresh| {
-                let new = saved.is_none_or(|s| s.bytes() != fresh.bytes());
+                let new = saved.is_none_or(|s| {
+                    s.bytes() != fresh.bytes() || s.revocations() != fresh.revocations()
+                });
                 new.then(|| show(&fresh))
             });
             send(Update::Checked(checked));
@@ -160,13 +166,27 @@ impl Source {
     /// The catalog saved on this computer, without asking the host.
     pub fn saved(&self, host: &Host) -> Option<Index> {
         let saved = self.store.cached().ok().flatten()?;
-        Some(Index::new(saved.catalog(), host))
+        Some(index(&saved, host))
+    }
+
+    /// The packages that the saved catalog says are revoked, also when it
+    /// has expired. None when it is damaged: then only the copies on this
+    /// computer remember.
+    pub fn revoked(&self) -> Vec<Revoked> {
+        let saved = self.store.cached().ok().flatten();
+        saved.as_ref().map(revoked).unwrap_or_default()
+    }
+
+    /// Tells `host` from now on what is revoked, each time this catalog was
+    /// checked, whoever asked for that.
+    pub fn protect(&self, host: &PluginHost) {
+        let mut plugins = self.plugins.lock().unwrap_or_else(PoisonError::into_inner);
+        *plugins = Some(host.clone());
     }
 
     /// Asks the host for the current catalog, and waits for it.
     pub fn check(&self, host: &Host) -> Result<Index, Problem> {
-        let fresh = self.refresh()?;
-        Ok(Index::new(fresh.catalog(), host))
+        Ok(index(&self.refresh()?, host))
     }
 
     /// The details of a release, which the catalog names by their content.
@@ -191,6 +211,11 @@ impl Source {
             .map_err(|e| problem(offline, e))?;
         let snapshot = fresh.snapshot().clone();
         *self.newest.lock().unwrap_or_else(PoisonError::into_inner) = Some(fresh);
+        let plugins = self.plugins.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(plugins) = &*plugins {
+            // Before the next refresh, so that the lists arrive in order.
+            plugins.set_revoked(revoked(&snapshot));
+        }
         Ok(snapshot)
     }
 
@@ -199,7 +224,17 @@ impl Source {
     /// when the last one does not allow it any more. The error is for the
     /// user. Reads files and may wait for the host.
     pub fn authorize(&self, plugin: &Listed) -> Result<Authorization, String> {
-        if let Some(Ok(allowed)) = self.by_newest(plugin) {
+        self.allow(plugin, Fresh::authorize)
+    }
+
+    /// The same for the update of a copy that is on this computer already.
+    /// Plugins that are no longer listed still get those.
+    pub fn authorize_update(&self, plugin: &Listed) -> Result<Authorization, String> {
+        self.allow(plugin, Fresh::authorize_update)
+    }
+
+    fn allow(&self, plugin: &Listed, ask: Ask) -> Result<Authorization, String> {
+        if let Some(Ok(allowed)) = self.by_newest(plugin, ask) {
             return Ok(allowed);
         }
         self.refresh().map_err(|problem| match problem {
@@ -210,19 +245,19 @@ impl Source {
                 format!("The current catalog could not be loaded and verified: {why:.200}.")
             }
         })?;
-        self.by_newest(plugin)
+        self.by_newest(plugin, ask)
             .unwrap_or_else(|| Err("there is no current catalog".into()))
             .map_err(|why| format!("The current catalog does not allow it: {why:.200}."))
     }
 
-    fn by_newest(&self, plugin: &Listed) -> Option<Result<Authorization, String>> {
+    fn by_newest(&self, plugin: &Listed, ask: Ask) -> Option<Result<Authorization, String>> {
         let newest = self.newest.lock().unwrap_or_else(PoisonError::into_inner);
         let fresh = newest.as_ref()?;
         let allow = || {
-            let allowed = fresh.authorize(&plugin.files())?;
+            let allowed = ask(fresh, &plugin.files())?;
             // What the user was asked depends on the badge, which the
             // authorization does not name.
-            let mut listings = fresh.snapshot().catalog().listings.iter();
+            let mut listings = fresh.snapshot().catalog().all();
             let listed = listings.find(|l| l.id == plugin.id);
             if listed.is_none_or(|l| l.badge != plugin.badge) {
                 return Err("its badge has changed".into());
@@ -260,6 +295,29 @@ impl Source {
         })?;
         Ok(Files { requests, results })
     }
+}
+
+/// [`Fresh::authorize`] or [`Fresh::authorize_update`].
+type Ask = fn(&Fresh, &Offer) -> Result<Authorization, String>;
+
+/// What a snapshot offers on this computer, without what it revokes.
+fn index(snapshot: &Snapshot, host: &Host) -> Index {
+    let catalog = listing::allowed(snapshot.catalog(), snapshot.revocations());
+    Index::new(&catalog, host)
+}
+
+fn revoked(snapshot: &Snapshot) -> Vec<Revoked> {
+    let all = snapshot.revocations().revocations.iter();
+    all.flat_map(|r| {
+        // It goes into sentences.
+        let reason = listing::clean(&r.reason);
+        let reason = reason.trim().trim_end_matches('.').to_owned();
+        r.packages.iter().map(move |package| Revoked {
+            sha256: package.clone(),
+            reason: reason.clone(),
+        })
+    })
+    .collect()
 }
 
 fn problem(offline: bool, error: String) -> Problem {

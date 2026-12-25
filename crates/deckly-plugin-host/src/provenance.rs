@@ -313,7 +313,10 @@ impl Copy {
             return;
         }
         let same = |c: &&Copy| c.package_sha256.is_some() && c.contents() == self.contents();
-        self.package_sha256 = known.iter().find(same).and_then(|c| c.package_sha256.clone());
+        self.package_sha256 = known
+            .iter()
+            .find(same)
+            .and_then(|c| c.package_sha256.clone());
     }
 
     pub fn provenance(&self) -> Option<Provenance> {

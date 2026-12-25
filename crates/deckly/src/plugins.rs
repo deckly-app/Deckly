@@ -444,15 +444,16 @@ impl State {
     /// Forgets what plugins drew on their keys once they are turned off or
     /// gone from `next`, so a key does not go on showing something old.
     fn forget_stopped(&mut self, next: &[Arc<CatalogPlugin>]) {
+        let off = |p: &CatalogPlugin| matches!(p.status, Status::Disabled | Status::Blocked(_));
         let runs = |id: &str| {
             let plugin = next.iter().find(|p| p.id == id);
-            plugin.is_some_and(|p| p.status != Status::Disabled)
+            plugin.is_some_and(|p| !off(p))
         };
         let stopped: HashSet<&str> = self
             .catalog
             .plugins
             .iter()
-            .filter(|p| p.status != Status::Disabled && !runs(&p.id))
+            .filter(|p| !off(p) && !runs(&p.id))
             .flat_map(|p| p.actions.iter().map(|a| a.uuid.as_str()))
             .collect();
         if stopped.is_empty() {
@@ -557,6 +558,15 @@ impl Worker {
     fn handle(&mut self, event: HostEvent) {
         match event {
             HostEvent::Changed => self.rebuild_catalog(),
+            HostEvent::Blocked { plugin, reason } => {
+                let mut state = runtime::lock(&self.state);
+                let name = state.catalog.plugins.iter().find(|p| p.id == plugin);
+                let name = name.map_or(plugin, |p| p.name.clone());
+                state.notify(format!(
+                    "{name} was stopped: its version was revoked ({reason}). Its keys and \
+                     settings stay. The Marketplace window lists what you can do, under Installed"
+                ));
+            }
             HostEvent::Started(id) => {
                 self.refused.remove(&id);
                 settle_settings(&self.host, &self.state, &id);

@@ -42,7 +42,7 @@ struct Rig {
 }
 
 /// Deckly's own plugin host for this folder, with what handles its events.
-fn start_host(root: &std::path::Path, state: &Shared) -> Host {
+fn start_host(root: &std::path::Path, state: &Shared, source: &Source) -> Host {
     let (tx, events) = std::sync::mpsc::channel();
     let config = Config {
         plugins_dir: root.join("plugins"),
@@ -62,8 +62,13 @@ fn start_host(root: &std::path::Path, state: &Shared) -> Host {
             links: root.join("dev-plugins.json"),
             run_dir: root.join("dev"),
         }),
+        revoked: Some({
+            let source = source.clone();
+            Box::new(move || source.revoked())
+        }),
     };
     let host = Host::start(config, tx).unwrap();
+    source.protect(&host);
     let (runtime, _) = std::sync::mpsc::channel();
     plugins::start(
         state.clone(),
@@ -75,8 +80,7 @@ fn start_host(root: &std::path::Path, state: &Shared) -> Host {
     host
 }
 
-fn open_window(market: &TestHost, host: &Host, state: &Shared) -> Screen {
-    let source = market.source_at(clock);
+fn open_window(source: Source, host: &Host, state: &Shared) -> Screen {
     let updates = Updates::with_clock(Some(source.clone()), state.clone(), Arc::new(|| {}), clock);
     let manager = Manager::new(Some(host.clone()), state.clone(), updates);
     let mut screen = Screen::with(Some(source), manager);
@@ -109,8 +113,9 @@ impl Rig {
         let mut state = State::new(vec![], Settings::default());
         state.profiles.push(profile);
         let state: Shared = Arc::new(Mutex::new(state));
-        let host = start_host(root.path(), &state);
-        let screen = open_window(&market, &host, &state);
+        let source = market.source_at(clock);
+        let host = start_host(root.path(), &state, &source);
+        let screen = open_window(source, &host, &state);
         Self {
             screen,
             market,
@@ -125,8 +130,9 @@ impl Rig {
     /// Deckly ends and starts again.
     fn restart(&mut self) {
         self.host.shutdown();
-        self.host = start_host(self.root.path(), &self.state);
-        self.screen = open_window(&self.market, &self.host, &self.state);
+        let source = self.market.source_at(clock);
+        self.host = start_host(self.root.path(), &self.state, &source);
+        self.screen = open_window(source, &self.host, &self.state);
     }
 
     /// Serves the fixture's catalog as it is now. The window does not know.

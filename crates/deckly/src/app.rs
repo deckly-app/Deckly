@@ -1070,7 +1070,8 @@ impl App {
             bold(13.0),
             TEXT,
         );
-        let official_only = p.official_only && !matches!(p.status, Status::Failed(_));
+        let stopped = matches!(p.status, Status::Failed(_) | Status::Blocked(_));
+        let official_only = p.official_only && !stopped;
         let (mut status, color) = if official_only {
             (OFFICIAL_ONLY.to_owned(), WARNING)
         } else {
@@ -1100,6 +1101,11 @@ impl App {
         let mut hover = match &p.status {
             _ if official_only => OFFICIAL_ONLY_WHY.to_owned(),
             Status::Failed(why) | Status::Restarting(why) => why.clone(),
+            Status::Blocked(why) => format!(
+                "Version {} was revoked: {why}. Deckly does not start it. Its keys and settings \
+                 stay. What you can do is in the Marketplace window, under Installed.",
+                p.version
+            ),
             _ if p.author.is_empty() => p.id.clone(),
             _ => format!("{}\nby {}", p.id, p.author),
         };
@@ -1146,12 +1152,14 @@ impl App {
                 ui.close();
             }
             let off = p.status == Status::Disabled;
+            let blocked = matches!(p.status, Status::Blocked(_));
             let (glyph, label) = if off {
                 (icon::PLAY, "Turn On")
             } else {
                 (icon::POWER, "Turn Off")
             };
             if p.dev_source.is_none()
+                && !blocked
                 && ui
                     .button(format!("{glyph}  {label}"))
                     .on_hover_text("A plugin that is turned off does not run. Its keys stay.")
@@ -1176,7 +1184,8 @@ impl App {
                 crate::forms::allow(owner, Some(host), &self.state);
                 ui.close();
             }
-            if host.copy_changed(&p.id)
+            if !blocked
+                && host.copy_changed(&p.id)
                 && ui
                     .button(format!("{}  Keep Changed Copy", icon::SEAL_CHECK))
                     .on_hover_text(
@@ -1363,8 +1372,11 @@ impl App {
                 }
                 // Plugin actions, one category per plugin.
                 let catalog = runtime::lock(&self.state).catalog.plugins.clone();
-                // Those of a plugin that is turned off would do nothing.
-                let on = |p: &Arc<plugins::CatalogPlugin>| p.status != Status::Disabled;
+                // Those of a plugin that is turned off or blocked would do
+                // nothing.
+                let on = |p: &Arc<plugins::CatalogPlugin>| {
+                    !matches!(p.status, Status::Disabled | Status::Blocked(_))
+                };
                 for plugin in catalog.into_iter().filter(on) {
                     let items: Vec<&plugins::CatalogAction> = plugin
                         .actions
@@ -3184,7 +3196,7 @@ impl App {
                 ui.label(RichText::new("This action has no settings.").color(TEXT_DIM));
             }
             let (status, color) = status_text(&p.status);
-            if p.official_only && !matches!(p.status, Status::Failed(_)) {
+            if p.official_only && !matches!(p.status, Status::Failed(_) | Status::Blocked(_)) {
                 ui.label(RichText::new(OFFICIAL_ONLY).color(WARNING))
                     .on_hover_text(OFFICIAL_ONLY_WHY);
             } else if p.status != Status::Running {
@@ -4777,6 +4789,7 @@ pub(crate) fn status_text(status: &Status) -> (String, Color32) {
         Status::Restarting(why) => (format!("Restarting: {why}"), WARNING),
         Status::Installing(what) => (format!("Installing {what}…"), TEXT_DIM),
         Status::Disabled => ("Turned off".into(), WARNING),
+        Status::Blocked(why) => (format!("Blocked, its version was revoked: {why}"), WARNING),
         Status::Failed(why) => (format!("Not running: {why}"), WARNING),
     }
 }

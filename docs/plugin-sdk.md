@@ -427,12 +427,14 @@ Install records and saved settings by origin (T18):
 
 Updates of one plugin and the way back (T21):
 
-- `marketplace/updates.rs` reads the signed catalog once a day while
+- `marketplace/updates.rs` looks for updates once a day while
   Deckly runs, unless the user turned that off
   (`check_plugin_updates` in the settings, a switch in the Installed view),
-  and "Check now" or opening the window reads it at any time. The time is
+  and "Check now" or opening the window does it at any time. The time is
   kept in `updates.json` in the Marketplace's folder, so a restart does not
-  ask again. A failed check is tried again after an hour. A time that lies
+  look for updates again. The same signed catalog is also read for revoked
+  releases (T19, below); that tells of no new updates. A failed check is
+  tried again after an hour. A time that lies
   in the future, from before the clock was set back, does not hold up a
   check; the trust store may still refuse the catalog until the clock has
   passed the time of the last one it accepted. A check never installs.
@@ -462,15 +464,47 @@ Updates of one plugin and the way back (T21):
   references to secrets in them, never values.
 - `Host::roll_back` puts the kept copy back by the same steps as an update.
   All its files must match the record, and it must have the same publisher.
-  `Updates::may_go_back` is the one place that can refuse a version; it
-  has nothing to refuse until the catalog can name revoked releases. The
-  global settings go back with it; keys, their settings and the secrets stay
+  `Updates::may_go_back` is the one place in the app that can refuse a
+  version: one that was revoked. The global settings go back with it; keys, their settings and the secrets stay
   as they are. There is one way back and none forward: the version left is
   deleted, and is not counted as an update again until a later one appears,
   but can be installed from its page.
 - Limits: what a newer version changed in its keys' settings, or outside
   Deckly, is not undone. If Deckly is stopped between the last steps of a
   second update, the older kept copy can be lost; the installed one is not.
+
+Revoked, paused and unlisted plugins (T19):
+
+- A refresh of the trust store brings the catalog and the list of revoked
+  packages together, or neither. `Updates::look` refreshes right after
+  Deckly starts and then every four hours, whatever the user chose for
+  updates. `Source::refresh`, which every refresh passes, hands the list to
+  the plugin host with `Host::set_revoked`.
+- Packages are named by SHA-256, so a copy is known however it was
+  installed, as long as its install record has the hash of its package. A
+  folder or a backup has none: it is known when its manifest and program are
+  those of a copy that this computer has, or of a revoked one that it had.
+- The host stops a revoked copy, shows it as `Status::Blocked` with the
+  reason, and does not start it again. Install, restore, update and going
+  back refuse the package. Every start passes the same check. Keys, settings,
+  secrets and other plugins are not touched. Copies linked for development
+  are the user's own and not stopped.
+- The block is written into the plugin's install record (`blocked`), so it
+  holds after a restart without a network, with a damaged catalog, and once
+  the plugin was removed. Before the first plugin starts the host also reads
+  the saved catalog; that only adds blocks. Only a complete refresh ends
+  them, when the package is not on the list any more. The trust store accepts
+  a shorter list only from a new signer.
+- `listing::allowed` leaves out a release that the same snapshot revokes.
+- A paused plugin (`suspended`) is shown with the reason; nobody installs or
+  updates it, and installed copies go on. An unlisted one is not shown and
+  not installed anew, but its copies get updates
+  (`Source::authorize_update`). A deprecated one says why and names another
+  plugin if there is one.
+- Limits: a revoked plugin that comes as a folder or in a backup to a
+  computer that never had it is not known. A person who can write to
+  Deckly's folders can change the records, as for the rest of the install
+  record.
 
 ## Goals
 

@@ -78,16 +78,20 @@ impl Window {
                 ui.add_space(14.0);
             }
             (_, Some(copy)) if copy.is_from(plugin) => {
+                let ways = self.ways_out(copy);
                 strip(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(text(icon::CHECK_CIRCLE, 18.0, SUCCESS));
+                        ui.label(match ways {
+                            Some(_) => text(icon::PROHIBIT, 18.0, WARNING),
+                            None => text(icon::CHECK_CIRCLE, 18.0, SUCCESS),
+                        });
                         let version = format!("Version {} is installed", copy.version);
                         ui.label(text(version, 13.0, TEXT));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             controls(ui, copy, &mut pressed);
                         });
                     });
-                    state(ui, copy);
+                    state(ui, copy, ways);
                     way_back(ui, copy, &mut pressed);
                 });
                 ui.add_space(14.0);
@@ -100,7 +104,7 @@ impl Window {
                 banner(ui, icon::WARNING, &copy.in_the_way(), "", None);
                 ui.add_space(14.0);
             }
-            (_, None) if plugin.available() => {
+            (_, None) if plugin.installable() => {
                 let blocked = self.blocked();
                 ui.horizontal(|ui| {
                     let label = format!("Install {}", plugin.name);
@@ -211,7 +215,10 @@ impl Window {
         };
         let now = self.index.as_ref().and_then(|i| i.get(id));
         let again = task.plugin.as_ref().and_then(|agreed| {
-            let now = now.filter(|now| now.available())?;
+            let now = now.filter(|now| match task.agreed {
+                Some(_) => now.available(),
+                None => now.installable(),
+            })?;
             Some(match (&task.agreed, now.same_offer(agreed)) {
                 (Some(yes), true) => Pressed::UpdateAgain(now.clone(), yes.clone()),
                 // What is new and what changes is on its page.
@@ -323,7 +330,9 @@ impl Window {
                 *pressed = Some(Pressed::CheckDaily(!on));
             }
             ui.label(text(what, 13.0, TEXT)).on_hover_text(
-                "Reads the Marketplace's catalog. Nothing is installed until you press Update.",
+                "Reads the Marketplace's catalog. Nothing is installed until you press Update. \
+                 Even when this is off, Deckly checks every few hours whether a plugin was \
+                 revoked, to stop harmful ones.",
             );
             ui.add_space(12.0);
             if self.updates.is_some() {
@@ -411,7 +420,7 @@ impl Window {
                     let from = came_from(copy, listed.as_deref());
                     ui.add(Label::new(text(from, 12.0, TEXT_DIM)).wrap())
                         .on_hover_text(&copy.id);
-                    state(ui, copy);
+                    state(ui, copy, self.ways_out(copy));
                     if let Some(new) = &update {
                         let left = self.manager.updates().was_left(&new.id, &new.version);
                         let what = match left {
@@ -457,6 +466,37 @@ impl Window {
             });
         });
         open
+    }
+
+    /// What the user can do about a copy that was revoked. `None`: it was
+    /// not.
+    fn ways_out(&self, copy: &Copy) -> Option<String> {
+        let Status::Blocked(_) = &copy.status else {
+            return None;
+        };
+        let listed = self.index.as_ref().and_then(|i| i.get(&copy.id));
+        let mut ways = Vec::new();
+        if let Some(new) = self.update_of(copy) {
+            ways.push(format!("update to version {}", new.version));
+        } else if let Some(new) = listed.filter(|new| new.installable() && !copy.is_from(new)) {
+            ways.push(format!(
+                "remove it and install version {} from the Marketplace",
+                new.version
+            ));
+        }
+        if let Some(kept) = &copy.kept {
+            ways.push(format!("go back to version {}", clean(&kept.version)));
+        }
+        let what = match ways.is_empty() {
+            true => "There is no safe version to change to right now. You can wait for one or \
+                     remove the plugin."
+                .to_owned(),
+            false => format!("You can {}.", ways.join(", or ")),
+        };
+        Some(format!(
+            "Deckly stopped it and does not start it again. Your keys and their settings stay. \
+             {what}"
+        ))
     }
 
     // ----- questions -----------------------------------------------------
@@ -976,7 +1016,8 @@ fn controls(ui: &mut Ui, copy: &Copy, pressed: &mut Option<Pressed>) {
     }
 }
 
-fn state(ui: &mut Ui, copy: &Copy) {
+/// `ways`: what to do about a revoked copy.
+fn state(ui: &mut Ui, copy: &Copy, ways: Option<String>) {
     let (label, color) = status_text(&copy.status);
     let color = if copy.status == Status::Running {
         SUCCESS
@@ -984,7 +1025,9 @@ fn state(ui: &mut Ui, copy: &Copy) {
         color
     };
     ui.add(Label::new(text(short(&label), 12.0, color)).wrap());
-    if copy.withheld {
+    if let Some(ways) = ways {
+        para(ui, &ways, 12.0, TEXT);
+    } else if copy.withheld {
         para(
             ui,
             "It runs without the settings and credentials that another copy saved. You can \
