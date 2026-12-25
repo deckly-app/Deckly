@@ -9,8 +9,8 @@ where it should go, and says what becomes public on the way.
 >
 > Some commands on these pages are **not in deckly-cli 0.0.2**, the version
 > that `cargo install deckly-cli` gives you: `marketplace init`,
-> `validate --marketplace`, `release` and `publish`. Each page also has the way
-> without them. See [Not released yet](../reference/cli-unreleased.md).
+> `validate --marketplace`, `release` and `publish`. The pages also say how to
+> do it by hand. See [Not released yet](../reference/cli-unreleased.md).
 
 ## Where should it go?
 

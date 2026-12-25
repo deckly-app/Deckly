@@ -4,7 +4,7 @@
 //! be missing there. Needs the Deckly repository around this crate; a crate
 //! unpacked on its own skips the checks.
 
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;

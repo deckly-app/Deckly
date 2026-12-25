@@ -57,11 +57,10 @@ impl Action for Clock {
     }
 }
 
-deckly_sdk::plugin!("com.example.clock", "Clock", [Clock]);
-
-# fn test() {
+# fn main() {
 // In a test: a key as version 0.0.1 saved it.
-let mut deck = Harness::start(plugin());
+let plugin = Plugin::new("com.example.clock", "Clock").action::<Clock>();
+let mut deck = Harness::start(plugin);
 deck.appear("key-1", Clock::ID, serde_json::json!({ "tz": "Europe/Oslo" }));
 let face = deck.face("key-1", Duration::from_secs(5)).unwrap();
 assert_eq!(face.label.as_deref(), Some("Europe/Oslo"));
@@ -82,7 +81,8 @@ a real key of that version.
    your own computer and press your keys.
 4. [Prepare a listing](listing.md). `marketplace init` changes nothing else in
    the project.
-5. [Make a release](release.md). `deckly-cli release` replaces
+5. [Make a release](release.md). `deckly-cli release`
+   ([not in 0.0.2](../reference/cli-unreleased.md)) replaces
    `.github/workflows/release.yml`. If you added steps of your own to that
    file, move them to another workflow first.
 6. [Submit it](submit.md).
