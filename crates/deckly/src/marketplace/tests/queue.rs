@@ -187,7 +187,7 @@ fn a_queue_in_which_everything_goes_wrong_changes_only_what_was_agreed_to() {
         rig.put(id, "0.0.2", |bytes| Serve::Held(bytes, Arc::clone(&second)));
     }
     rig.check_now();
-    rig.installed_page();
+    rig.updates_page();
 
     // What one of them declares cannot be loaded for the question.
     let path = rig.details_path(silent_access);

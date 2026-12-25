@@ -1,6 +1,6 @@
 //! What changes the plugins on this computer: the install and update
-//! controls on a plugin's page, the list of installed plugins, and the
-//! questions before a Community plugin is installed, an update that needs a
+//! controls on a plugin's page, the lists of installed plugins and of those
+//! with a newer version, and the questions before a Community plugin is installed, an update that needs a
 //! review is, a plugin goes back to its earlier version, or one is removed.
 
 use super::*;
@@ -293,7 +293,7 @@ impl Window {
             });
     }
 
-    // ----- the list of installed plugins ---------------------------------
+    // ----- the lists of plugins on this computer ------------------------
 
     pub(super) fn installed(&mut self, ui: &mut Ui) {
         let mut pressed = None;
@@ -303,7 +303,7 @@ impl Window {
             .auto_shrink(false)
             .show(ui, |ui| {
                 page_frame().show(ui, |ui| {
-                    let tasks = self.manager.all_tasks();
+                    let mut tasks = self.manager.all_tasks();
                     ui.label(strong("Installed", 17.0));
                     para(
                         ui,
@@ -312,27 +312,8 @@ impl Window {
                         12.0,
                         TEXT_DIM,
                     );
-                    self.update_check(ui, &mut pressed);
                     ui.add_space(10.0);
-                    self.updates_panel(ui, &mut pressed);
-                    // Those are in the panel already.
-                    let all = self.manager.all();
-                    let told = |id: &str| all.as_ref().is_some_and(|all| all.get(id).is_some());
-                    for (id, task) in &tasks {
-                        if task.agreed.is_some() && told(id) {
-                            continue;
-                        }
-                        if !task.runs() {
-                            self.failure(ui, id, task, &mut pressed);
-                            ui.add_space(8.0);
-                        } else if task.plugin.is_some() {
-                            strip(ui, |ui| {
-                                ui.label(strong(&task.name, 14.0));
-                                progress(ui, id, task, &mut pressed);
-                            });
-                            ui.add_space(8.0);
-                        }
-                    }
+                    self.tasks(ui, &tasks, &mut pressed);
                     if self.copies.is_empty() && tasks.is_empty() {
                         placeholder(
                             ui,
@@ -343,21 +324,119 @@ impl Window {
                             |_| {},
                         );
                     }
-                    for copy in self.copies.clone() {
-                        let task = tasks.iter().find(|(id, _)| *id == copy.id);
-                        let task = task.map(|(_, task)| task).filter(|t| t.runs());
-                        if self.row(ui, &copy, task, &mut pressed) {
-                            open = Some(copy.id.clone());
-                        }
-                        ui.add_space(8.0);
-                    }
+                    tasks.retain(|(_, task)| task.runs());
+                    open = self.rows(ui, self.copies.clone(), &tasks, &mut pressed);
                 });
             });
+        self.open_row(open);
+        self.pressed(ui.ctx(), pressed);
+    }
+
+    /// The installed plugins that have a newer version, and "Update all".
+    pub(super) fn updates(&mut self, ui: &mut Ui) {
+        let mut pressed = None;
+        let mut open = None;
+        ScrollArea::vertical()
+            .id_salt("marketplace-updates")
+            .auto_shrink(false)
+            .show(ui, |ui| {
+                page_frame().show(ui, |ui| {
+                    ui.label(strong("Updates", 17.0));
+                    para(
+                        ui,
+                        "Newer versions of the plugins that you installed from the Marketplace. \
+                         Nothing is updated until you say so.",
+                        12.0,
+                        TEXT_DIM,
+                    );
+                    self.update_check(ui, &mut pressed);
+                    ui.add_space(10.0);
+                    self.updates_panel(ui, &mut pressed);
+                    let mut tasks = self.manager.all_tasks();
+                    tasks.retain(|(_, task)| task.agreed.is_some());
+                    self.tasks(ui, &tasks, &mut pressed);
+                    tasks.retain(|(_, task)| task.runs());
+                    let newer = |c: &&Copy| self.update_of(c).is_some();
+                    let mut copies: Vec<Copy> = self.copies.iter().filter(newer).cloned().collect();
+                    // Those the user went back from come last.
+                    copies.sort_by_cached_key(|copy| {
+                        let updates = self.manager.updates();
+                        self.update_of(copy)
+                            .is_some_and(|new| updates.was_left(&new.id, &new.version))
+                    });
+                    if copies.is_empty() && self.manager.all().is_none() {
+                        self.no_updates(ui);
+                    }
+                    open = self.rows(ui, copies, &tasks, &mut pressed);
+                });
+            });
+        self.open_row(open);
+        self.pressed(ui.ctx(), pressed);
+    }
+
+    fn no_updates(&self, ui: &mut Ui) {
+        let (title, body) = match (&self.source, &self.index) {
+            (None, _) => (
+                "The Marketplace is not available yet",
+                "This version of Deckly has none to get updates from.",
+            ),
+            // What is wrong is said above.
+            (_, None) => return,
+            _ => (
+                "No updates found",
+                "Plugins with a newer version that works on this computer are listed here.",
+            ),
+        };
+        placeholder(ui, Some(icon::CHECK_CIRCLE), title, body, |_| {});
+    }
+
+    /// Downloads and changes that go on or failed, without those that the
+    /// panel of "Update all" shows.
+    fn tasks(&self, ui: &mut Ui, tasks: &[(String, Task)], pressed: &mut Option<Pressed>) {
+        let all = self.manager.all();
+        let told = |id: &str| all.as_ref().is_some_and(|all| all.get(id).is_some());
+        for (id, task) in tasks {
+            if task.agreed.is_some() && told(id) {
+                continue;
+            }
+            if !task.runs() {
+                self.failure(ui, id, task, pressed);
+                ui.add_space(8.0);
+            } else if task.plugin.is_some() {
+                strip(ui, |ui| {
+                    ui.label(strong(&task.name, 14.0));
+                    progress(ui, id, task, pressed);
+                });
+                ui.add_space(8.0);
+            }
+        }
+    }
+
+    /// Returns the ID of the plugin whose page to open. `tasks` are those
+    /// that run.
+    fn rows(
+        &mut self,
+        ui: &mut Ui,
+        copies: Vec<Copy>,
+        tasks: &[(String, Task)],
+        pressed: &mut Option<Pressed>,
+    ) -> Option<String> {
+        let mut open = None;
+        for copy in copies {
+            let task = tasks.iter().find(|(id, _)| *id == copy.id);
+            if self.row(ui, &copy, task.map(|(_, task)| task), pressed) {
+                open = Some(copy.id);
+            }
+            ui.add_space(8.0);
+        }
+        open
+    }
+
+    fn open_row(&mut self, id: Option<String>) {
         let index = self.index.as_ref();
-        if let Some(plugin) = open.and_then(|id| index?.get(&id).cloned()) {
+        if let Some(plugin) = id.and_then(|id| index?.get(&id).cloned()) {
             self.select(Some(plugin));
         }
-        self.pressed(ui.ctx(), pressed);
     }
 
     /// When updates were looked for, and whether that happens by itself.

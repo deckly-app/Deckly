@@ -14,7 +14,7 @@ mod revoked;
 #[path = "update_all.rs"]
 mod update_all;
 
-/// How the row of the installed plugins counts one.
+/// How the row of the updates counts one.
 fn one_update() -> String {
     format!("{}  1", egui_phosphor::regular::ARROW_CIRCLE_UP)
 }
@@ -32,6 +32,12 @@ impl Rig {
     fn installed_page(&mut self) -> String {
         self.screen.window.select(None);
         self.screen.window.view = View::Installed;
+        self.screen.settle()
+    }
+
+    fn updates_page(&mut self) -> String {
+        self.screen.window.select(None);
+        self.screen.window.view = View::Updates;
         self.screen.settle()
     }
 
@@ -152,6 +158,12 @@ impl Rig {
             "a first part",
             || matches!(manager.task(id).unwrap().step, Step::Downloading(n) if n > 0),
         );
+    }
+
+    fn put_missing(&self, id: &str, version: &str) {
+        let mut all = self.market.fixture.packages.keys();
+        let path = all.find(|p| p.contains(id) && p.contains(version));
+        self.market.packages.put(path.unwrap(), Serve::Missing);
     }
 
     fn slow(&self, id: &str, version: &str) {
@@ -857,7 +869,7 @@ fn without_a_network_the_check_waits_an_hour_and_the_window_says_so() {
     // What is known stays known, but is not installed.
     assert_eq!(rig.count(), 1);
     rig.screen.window.select(None);
-    rig.screen.window.view = View::Installed;
+    rig.screen.window.view = View::Updates;
     rig.click("  Check now");
     let texts = rig.screen.settle();
     assert_has(
@@ -880,7 +892,7 @@ fn without_a_network_the_check_waits_an_hour_and_the_window_says_so() {
 #[test]
 fn turning_the_daily_check_off_is_a_setting() {
     let mut rig = Rig::new();
-    rig.screen.window.view = View::Installed;
+    rig.screen.window.view = View::Updates;
     rig.screen.settle();
     assert!(runtime::lock(&rig.state).settings.check_plugin_updates);
     let updates = rig.screen.window.manager.updates().clone();
@@ -902,4 +914,68 @@ fn removing_a_plugin_forgets_its_way_back() {
     let left = std::fs::read_dir(rig.root.path().join("plugins")).unwrap();
     assert_eq!(left.count(), 0);
     rig.screen.settle();
+}
+
+#[test]
+fn the_updates_have_a_view_of_their_own() {
+    let mut rig = Rig::new();
+    for id in [TIMER, DECKLY, COMMUNITY] {
+        rig.forget_saved(id);
+        rig.install(id);
+    }
+    let texts = rig.updates_page();
+    assert_has(&texts, &["No updates found", "Look for plugin updates"]);
+    assert!(!texts.contains("Sample Focus Timer"), "{texts}");
+
+    rig.release(TIMER, "0.0.2", |_| {});
+    rig.release(COMMUNITY, "0.0.2", |_| {});
+    rig.screen
+        .window
+        .manager
+        .updates()
+        .leave(COMMUNITY, "0.0.2");
+    rig.check_now();
+    let texts = rig.updates_page();
+    let wanted = [
+        &one_update(),
+        "1 update is available",
+        "Update all",
+        "Sample Focus Timer",
+        "Version 0.0.2 is available",
+        "you went back from it",
+    ];
+    assert_has(&texts, &wanted);
+    // The one the user went back from comes last, and one without a newer
+    // version is not here.
+    assert!(texts.find("Sample Focus Timer") < texts.find("Sample Translator"));
+    assert!(!texts.contains("Sample Clock"), "{texts}");
+    // The list of everything stays, without the controls for updates.
+    let texts = rig.installed_page();
+    assert_has(&texts, &["Sample Clock", "Version 0.0.2 is available"]);
+    for word in ["Update all", "Look for plugin updates"] {
+        assert!(!texts.contains(word), "{word}");
+    }
+
+    // Its page has what is new, and leads back here.
+    rig.updates_page();
+    rig.click("See the update");
+    let texts = rig.screen.settle();
+    assert_has(&texts, &["Back to Updates", "What's new in 0.0.2"]);
+    rig.screen.open(TIMER);
+    rig.put_missing(TIMER, "0.0.2");
+    rig.click("  Update");
+    assert!(rig.finish(TIMER).is_some());
+    let failed = "no longer where the catalog says";
+    assert_has(&rig.updates_page(), &[failed, "Try again"]);
+    rig.click("Dismiss");
+    assert!(!rig.updates_page().contains(failed));
+}
+
+#[test]
+fn without_a_marketplace_the_updates_say_so() {
+    let mut screen = Screen::new(None);
+    screen.window.view = View::Updates;
+    let texts = screen.settle();
+    assert_has(&texts, &["The Marketplace is not available yet"]);
+    assert!(!texts.contains("No updates found"), "{texts}");
 }

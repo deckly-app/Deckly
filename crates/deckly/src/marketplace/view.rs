@@ -60,6 +60,7 @@ impl Window {
             .show(ui, |ui| match self.selected.clone() {
                 Some(plugin) => self.page(ui, &plugin),
                 None if self.view == View::Installed => self.installed(ui),
+                None if self.view == View::Updates => self.updates(ui),
                 None if self.view == View::Missing => self.missing(ui),
                 None => self.discover(ui),
             });
@@ -122,10 +123,14 @@ impl Window {
             pick = Some(None);
         }
         let installed = self.view == View::Installed;
-        let updates = self.updates_to_tell();
-        if side_row(ui, icon::PUZZLE_PIECE, "Installed", installed, updates) {
+        if side_row(ui, icon::PUZZLE_PIECE, "Installed", installed, 0) {
             self.select(None);
             self.view = View::Installed;
+        }
+        let (on, count) = (self.view == View::Updates, self.updates_to_tell());
+        if side_row(ui, icon::ARROWS_CLOCKWISE, "Updates", on, count) {
+            self.select(None);
+            self.view = View::Updates;
         }
         self.missing_row(ui);
         let index = self.index.clone().filter(|i| !i.is_empty());
@@ -547,6 +552,7 @@ impl Window {
                     let to = match self.view {
                         View::Discover => "Back to Discover",
                         View::Installed => "Back to Installed",
+                        View::Updates => "Back to Updates",
                         View::Missing => "Back to Missing",
                     };
                     let back = button(ui, icon::ARROW_LEFT, to);
@@ -1213,8 +1219,7 @@ fn side_row(ui: &mut Ui, glyph: &str, label: &str, on: bool, updates: usize) -> 
     let r = r.on_hover_cursor(CursorIcon::PointingHand);
     let spoken = match updates {
         0 => label.to_owned(),
-        1 => format!("{label}, 1 update"),
-        n => format!("{label}, {n} updates"),
+        n => format!("{label}, {n} available"),
     };
     r.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, on, &spoken));
     if ui.is_rect_visible(rect) {

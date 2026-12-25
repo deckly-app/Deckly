@@ -177,6 +177,8 @@ struct IconSlot {
 enum View {
     Discover,
     Installed,
+    /// Installed plugins that have a newer version.
+    Updates,
     /// Plugins that keys use and that are not here.
     Missing,
 }

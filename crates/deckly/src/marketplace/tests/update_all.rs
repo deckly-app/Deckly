@@ -49,7 +49,7 @@ impl Rig {
         }
         self.publish();
         self.check_now();
-        self.installed_page();
+        self.updates_page();
     }
 
     /// Presses "Update all" and waits for what the question says.
@@ -245,7 +245,7 @@ fn what_is_not_part_of_it_is_named_and_stays_as_it_is() {
     rig.check_now();
     // High enough for the whole list.
     rig.screen.size.y = 2600.0;
-    let texts = rig.installed_page();
+    let texts = rig.updates_page();
     // With the two to review, and without the one the user went back from.
     assert_has(&texts, &["4 updates are available"]);
 
@@ -311,7 +311,7 @@ fn a_failure_does_not_stop_the_others_and_only_failures_are_tried_again() {
     rig.publish();
     rig.put(SCORE, "0.0.2", |_| Serve::Missing);
     rig.check_now();
-    rig.installed_page();
+    rig.updates_page();
     rig.update_all(5);
     let all = rig.all_done();
     assert_eq!(all.summary(), "3 updated, 2 failed");
@@ -492,7 +492,7 @@ fn it_goes_on_without_the_window_and_the_next_one_shows_the_result() {
     let reopen = |rig: &mut Rig| {
         rig.screen = Screen::with(source.clone(), manager.clone());
         rig.screen.size = vec2(1180.0, 1400.0);
-        rig.installed_page()
+        rig.updates_page()
     };
     rig.downloading(DICE);
     assert_has(&reopen(&mut rig), &["Updating, ", "of 3 done"]);
@@ -560,7 +560,7 @@ fn a_stop_of_deckly_leaves_whole_versions_and_the_updates_on_offer() {
         rig.is(id, "0.0.1", Status::Running);
     }
     assert!(rig.screen.window.manager.all().is_none());
-    assert_has(&rig.installed_page(), &["4 updates are available"]);
+    assert_has(&rig.updates_page(), &["4 updates are available"]);
     // Only for this test: a Deckly that ended has no threads.
     before.cancel_all();
     wait("the old line", || !before.all().unwrap().runs());
