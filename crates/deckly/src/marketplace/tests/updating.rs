@@ -235,7 +235,7 @@ fn what_changes_who_or_what_a_plugin_is_needs_a_review() {
         ),
         (
             |new| new.details.paid_services.push("Example Gold".into()),
-            "It needs a paid service now: Example Gold",
+            "It can use or need a paid service now: Example Gold",
         ),
     ];
     for (edit, wanted) in cases {

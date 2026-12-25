@@ -201,6 +201,7 @@ fn a_page_shows_everything_to_decide_with() {
             "sample-arcade",
             "Community",
             "Example Translate, from 5 euros a month",
+            "It can use or need the paid services above",
             "Clipboard",
             "Reads the text to translate when you press the key.",
             "Deckly does not enforce it",

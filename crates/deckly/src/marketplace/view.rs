@@ -951,7 +951,7 @@ fn costs(ui: &mut Ui, details: &Details) {
             icon::CHECK,
             SUCCESS,
             "Free",
-            "The publisher names no paid service that it needs.",
+            "The publisher names no paid service.",
         );
         return;
     }
@@ -960,7 +960,7 @@ fn costs(ui: &mut Ui, details: &Details) {
     }
     para(
         ui,
-        "The plugin is free, but it needs the paid services above.",
+        "The plugin is free. It can use or need the paid services above.",
         12.0,
         TEXT_DIM,
     );

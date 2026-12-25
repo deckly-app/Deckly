@@ -1029,7 +1029,7 @@ fn show(ui: &mut Ui, concern: &Concern) {
             ui,
             icon::CREDIT_CARD,
             WARNING,
-            &format!("It needs a paid service now: {service}"),
+            &format!("It can use or need a paid service now: {service}"),
             "",
         ),
         Concern::Removed { action, places } => {
