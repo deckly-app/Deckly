@@ -13,6 +13,7 @@ use crate::actions;
 use crate::official::BUILT_IN;
 use crate::runtime::State;
 use deckly_core::{Page, Profile};
+use deckly_plugin_host::Status;
 use deckly_plugin_host::manifest::valid_uuid;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -175,10 +176,13 @@ fn uses<'a>(
     found
 }
 
-/// A plugin the host has and the editor does not know yet. What its actions
-/// are is a moment away, so none of them is called missing.
+/// A plugin the host has and the editor does not know yet, or whose new
+/// version is starting. What its actions are is a moment away, so none of
+/// them is called missing.
 fn arriving(state: &State, id: &str, installed: &HashSet<&str>) -> bool {
-    installed.contains(id) && !state.catalog.plugins.iter().any(|p| p.id == id)
+    let known = state.catalog.plugins.iter().find(|p| p.id == id);
+    installed.contains(id)
+        && known.is_none_or(|p| p.actions.is_empty() && p.status == Status::Starting)
 }
 
 /// How many plugins the keys of these profiles wait for. `installed` are the

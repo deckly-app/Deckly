@@ -646,7 +646,8 @@ fn a_changed_earlier_version_is_not_offered() {
 }
 
 /// The host tells nothing of a new copy before it has started. The list
-/// goes on naming what is known, in the same order.
+/// goes on naming what is known, in the same order, and the plugin's keys
+/// are not called missing.
 #[test]
 fn a_plugin_keeps_its_row_while_its_new_version_starts() {
     let mut rig = Rig::new();
@@ -662,10 +663,17 @@ fn a_plugin_keeps_its_row_while_its_new_version_starts() {
             .collect()
     };
     let before = shown(&rig);
-    rig.screen.open(TIMER);
+    let key = KeyConfig::new(format!("{TIMER}.action0"), json!({}));
+    runtime::lock(&rig.state).profiles[0].pages[0].keys = [(3, key)].into();
+    let texts = rig.screen.open(TIMER);
+    assert!(!texts.contains("Missing ("), "{texts}");
     rig.click("  Update");
     wait("a start", || rig.log().len() == 3);
-    wait("the new copy", || rig.copy(TIMER).is_new());
+    wait("the new copy", || {
+        let s = runtime::lock(&rig.state);
+        let known = s.catalog.plugins.iter().find(|p| p.id == TIMER);
+        known.is_none_or(|p| p.actions.is_empty()) && rig.host.replacement_pending(TIMER)
+    });
     rig.screen.window.select(None);
     rig.screen.window.view = View::Installed;
     let texts = rig.screen.frame(Vec::new());
@@ -673,6 +681,7 @@ fn a_plugin_keeps_its_row_while_its_new_version_starts() {
     assert_eq!(shown(&rig), before);
     assert!(!texts.contains("Unknown version"), "{texts}");
     assert!(!texts.contains("cannot tell where"), "{texts}");
+    assert!(!texts.contains("Missing ("), "{texts}");
 }
 
 /// Deckly stopped after the new version was in place, before it had started.
