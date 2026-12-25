@@ -728,3 +728,18 @@ fn without_a_terminal_or_yes_it_lists_the_missing_flags() {
     // Nothing was written.
     assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
 }
+
+/// As in `deckly-cli help | head -1`: the reader is gone before all is said.
+#[test]
+fn a_reader_that_stops_early_is_no_crash() {
+    let mut child = Command::new(CLI)
+        .arg("help")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let output = child.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success() && said.is_empty(), "{said}");
+}

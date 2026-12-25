@@ -3,12 +3,12 @@
 Two real plugins are being prepared for the Marketplace. They show its two
 badges.
 
-> Neither is released or listed yet, and their repositories are not public.
+> Neither is released or listed yet; their source is public.
 > The listings below are drafts of the parts that differ.
 
 | | Weather | Dice |
 | --- | --- | --- |
-| Repository | `deckly-app/weather` | `auuruum/dice` |
+| Repository | [deckly-app/weather](https://github.com/deckly-app/weather) | [auuruum/dice](https://github.com/auuruum/dice) |
 | Plugin ID | `com.deckly.weather` | `com.auuruum.dice` |
 | Badge | Deckly: made by the Deckly project | Community |
 | Category | Utilities | Fun |

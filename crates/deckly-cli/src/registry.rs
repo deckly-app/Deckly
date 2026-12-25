@@ -456,12 +456,12 @@ impl Registry {
                 Some(format!(
                     "This publisher is new to the Marketplace. Before the first submission a \
                      maintainer has to\nadd it to the registry's policy.json, in a change of \
-                     their own. Open an issue at\n{}\nand send this (it becomes public):\n\
+                     their own. Fill in this form with the\nlines below:\n{}\nSend this (it becomes public):\n\
                      \x20 Publisher ID    {publisher} (your choice; it stays for good)\n\
                      \x20 Publisher name  {}\n\
                      \x20 GitHub account  {}, number {}{submitter}\n\
                      \x20 First plugin    {id}, {}",
-                    issues(),
+                    confirm_publisher(),
                     clean_line(&name),
                     owner.login,
                     owner.id,
@@ -513,7 +513,12 @@ fn reserved(id: &str) -> bool {
 }
 
 fn issues() -> String {
-    format!("https://github.com/{REGISTRY}/issues/new")
+    format!("https://github.com/{REGISTRY}/issues/new/choose")
+}
+
+/// The form for a publisher's first submission.
+fn confirm_publisher() -> String {
+    format!("https://github.com/{REGISTRY}/issues/new?template=confirm-publisher.yml")
 }
 
 /// Where git finds a repository. `gh`'s login goes with it.
