@@ -3694,7 +3694,7 @@ mod tests {
                         kind: DeviceKind::Mk2,
                         host: None,
                         updater: &Updater::new(None, std::sync::Arc::new(|| {})),
-                        plugin_updates: &no_updates(&state),
+                        plugin_updates: &no_updates(state),
                         video_setup: &mut Default::default(),
                     };
                     match tab {
