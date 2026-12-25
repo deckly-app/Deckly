@@ -131,7 +131,8 @@ impl Deckly {
             expected.push(id.clone());
             if copy.version == "0.0.1" {
                 assert!(copy.kept.is_none(), "{id}");
-                assert_eq!(self.settings(&id), json!({"mine": id}));
+                // After going back they are put back right after the start.
+                wait("its settings", || self.settings(&id) == json!({"mine": id}));
             } else {
                 let kept = copy.kept.unwrap();
                 assert_eq!(kept.version, "0.0.1");
