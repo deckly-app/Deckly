@@ -34,6 +34,8 @@ pub enum Job {
     Offer(Box<Scan>),
     /// The import is read and waits for a go-ahead.
     Review(Box<Scan>),
+    /// The backup has plugins, and the user is asked about them.
+    Restore(Box<backup::Backup>),
     Done(Summary),
     /// An import ended.
     Imported(Outcome),
