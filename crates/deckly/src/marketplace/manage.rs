@@ -53,6 +53,9 @@ pub struct Copy {
     /// The version before it that the user can go back to.
     pub kept: Option<Provenance>,
     pub icon: Option<plugins::Image>,
+    /// Whether its manifest can be read; the host hides that of a copy that
+    /// was just put in place until it has started.
+    pub readable: bool,
 }
 
 impl Copy {
@@ -69,6 +72,11 @@ impl Copy {
         self.linked.is_none()
             && self.id == plugin.id
             && updates::is_update(plugin, self.origin.as_ref(), &self.version)
+    }
+
+    /// Whether it was just put in place and has not started yet.
+    pub fn is_new(&self) -> bool {
+        self.status == Status::Starting && self.linked.is_none() && !self.readable
     }
 
     /// What the installed release said about itself, if that was kept.
@@ -165,6 +173,11 @@ impl Task {
         );
         early && !self.cancelled
     }
+}
+
+/// By name, as they are listed.
+pub fn sort(copies: &mut [Copy]) {
+    copies.sort_by_cached_key(|c| (c.name.to_lowercase(), c.id.clone()));
 }
 
 /// What to delete together with a plugin.
@@ -319,6 +332,7 @@ impl Manager {
                         && origin.is_some()
                         && secrets::withheld(owner).is_some(),
                     icon: shown.and_then(|c| c.icon.clone()),
+                    readable: p.manifest.is_some(),
                     status: p.status,
                     enabled: p.enabled,
                     linked: p.source,
@@ -329,7 +343,7 @@ impl Manager {
                 }
             })
             .collect();
-        copies.sort_by_cached_key(|c| (c.name.to_lowercase(), c.id.clone()));
+        sort(&mut copies);
         copies
     }
 
