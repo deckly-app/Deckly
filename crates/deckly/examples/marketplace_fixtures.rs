@@ -15,7 +15,7 @@
 //!
 //! `/tmp/market/host-later` is what the same Marketplace offers later on, with
 //! updates of a few plugins: Sample Focus Timer and Sample Clock are plain
-//! ones, Sample Translator needs a review, and Sample Captions does not
+//! ones, as are those of the numbered plugins, Sample Translator needs a review, and Sample Captions does not
 //! start any more. Install the old versions, then swap the two folders and
 //! press "Check now". Serve only after both are written, as above.
 //! It also revokes version 0.0.1 of Sample Dice, pauses the plugin with the

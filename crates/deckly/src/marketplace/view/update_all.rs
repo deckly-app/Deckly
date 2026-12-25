@@ -175,6 +175,8 @@ impl Window {
                     );
                     ui.add_space(8.0);
                 }
+                // Close together: there can be hundreds.
+                ui.spacing_mut().interact_size.y = 16.0;
                 for asked in question.ready() {
                     ui.horizontal(|ui| {
                         let versions =

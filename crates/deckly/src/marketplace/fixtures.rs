@@ -146,7 +146,7 @@ impl Fixture {
 
     /// Newer releases of several plugins, one for each way an update can go,
     /// and one plugin for each thing that maintainers can decide later.
-    /// Needs the first twelve.
+    /// The numbered ones all get a plain update. Needs the first twelve.
     #[cfg_attr(test, allow(dead_code))]
     pub fn add_updates(&mut self) {
         let next = Version::new(0, 0, 2);
@@ -184,6 +184,10 @@ impl Fixture {
         self.add_release("com.example.dice", next, |new| {
             new.details.changelog = "Rolls the dice here and tells nobody.".into();
         });
+        let numbered = (12..self.catalog.listings.len()).map(|n| format!("com.example.number-{n}"));
+        for id in numbered.collect::<Vec<_>>() {
+            self.add_release(&id, Version::new(0, 0, 2), |_| {});
+        }
         let first = Version::new(0, 0, 1);
         self.revoke(
             "com.example.dice",

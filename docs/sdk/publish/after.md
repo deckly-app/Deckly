@@ -26,6 +26,9 @@ update
 - changes the publisher's name or the repository;
 - removes an action that is on a key.
 
+Users can also update all their plugins at once. An update that needs such a
+question is not part of that: it waits until the user has looked at it.
+
 If the new version does not start, Deckly puts the old one back. So answer
 quickly at the start, and do slow work later (see
 [Timers and threads](../guide/timers.md)).

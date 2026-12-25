@@ -3267,10 +3267,7 @@ pub(crate) fn plugin_updates(ui: &mut Ui, o: Pos2, updates: &Updates) {
             format!("The Marketplace could not be read. {last}."),
             WARNING,
         ),
-        false => (
-            format!("{last}. Updates are installed only when you say so, in the Marketplace."),
-            TEXT_DIM,
-        ),
+        false => (format!("{last}. Deckly installs none by itself."), TEXT_DIM),
     };
     wrapped(ui, o, VALUE_X, 121.0, 500.0, &text, color);
 }
