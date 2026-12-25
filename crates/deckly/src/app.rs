@@ -4176,6 +4176,8 @@ impl App {
         let left = NOTICE_TIME.saturating_sub(at.elapsed());
         if left.is_zero() {
             s.notice = None;
+            // What waited for its turn can be shown now.
+            ctx.request_repaint();
             return;
         }
         drop(s);
@@ -4610,7 +4612,11 @@ impl eframe::App for App {
         self.plugin_settings_window(&ctx);
         self.rename_window(&ctx);
         self.update_banner(&ctx);
-        if let Some(host) = &self.host
+        // News waits for its turn: the same check may have stopped a plugin,
+        // and that must not disappear behind it.
+        let quiet = runtime::lock(&self.state).notice.is_none();
+        if quiet
+            && let Some(host) = &self.host
             && let Some(news) = self.background.plugin_manager.updates().news(host)
         {
             runtime::lock(&self.state).notify(news);
