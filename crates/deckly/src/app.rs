@@ -43,6 +43,8 @@ const SAVE_DELAY: Duration = Duration::from_millis(400);
 /// The official window gives the canvas about 58% of the left column.
 const DEFAULT_SPLIT: f32 = 0.58;
 const MIN_CANVAS: f32 = 260.0;
+/// Of an action that nothing here has, shown in the inspector.
+const MAX_ID_CHARS: usize = 60;
 const MIN_INSPECTOR: f32 = 150.0;
 const MAX_LIST_WIDTH: f32 = 560.0;
 /// The canvas keeps at least this width when the action list is widened.
@@ -2904,6 +2906,7 @@ impl App {
         };
         let mut remove = false;
         let mut reset_folder_exit = false;
+        let mut find_plugin = false;
         // The header, preview and form sit centred in the panel. Their width
         // is known only once drawn, so this frame uses the last frame's.
         let width_id = egui::Id::new("inspector-body-width");
@@ -2924,11 +2927,17 @@ impl App {
                 None => {
                     let glyph = def.map_or(icon::PUZZLE_PIECE, |d| d.icon);
                     ui.label(RichText::new(glyph).size(18.0).color(ITEM_ICON));
-                    let name = def.map_or(key.action.as_str(), |d| d.name);
+                    // The ID of a missing action can be any length.
+                    let id = || key.action.chars().take(MAX_ID_CHARS).collect();
+                    let name: String = def.map_or_else(id, |d| d.name.to_owned());
                     ui.label(RichText::new(name).font(bold(14.0)));
                     match def {
                         Some(d) => ui.label(RichText::new(d.tooltip).color(TEXT_DIM)),
-                        None => ui.label(RichText::new("Plugin not installed").color(WARNING)),
+                        None => {
+                            let r = ui.label(RichText::new("Plugin not installed").color(WARNING));
+                            find_plugin = ui.button("Find it…").clicked();
+                            r
+                        }
                     };
                 }
             }
@@ -2949,6 +2958,9 @@ impl App {
                 });
             }
         });
+        if find_plugin {
+            self.find_missing(ui.ctx());
+        }
         ui.add_space(8.0);
         ui.separator();
         ui.add_space(8.0);
@@ -4008,6 +4020,16 @@ impl App {
             video_setup: &mut self.video_setup,
         };
         self.prefs.show(ctx, &mut env);
+        if std::mem::take(&mut self.prefs.find_missing) {
+            self.find_missing(ctx);
+        }
+    }
+
+    /// Opens the Marketplace window on the plugins that keys wait for.
+    fn find_missing(&mut self, ctx: &egui::Context) {
+        let updates = &self.background.plugin_updates;
+        self.marketplace
+            .open_missing(ctx, &self.host, &self.state, updates);
     }
 
     /// The "Turn on video import" window, and the video import it waits
@@ -4593,6 +4615,9 @@ impl eframe::App for App {
             && let Err(e) = crate::os::open_url(&url)
         {
             runtime::lock(&self.state).notify(e);
+        }
+        if self.marketplace.keys_changed() {
+            let _ = self.runtime.send(Msg::Refresh);
         }
         self.plugin_settings_window(&ctx);
         self.rename_window(&ctx);

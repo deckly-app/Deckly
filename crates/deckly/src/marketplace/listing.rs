@@ -417,7 +417,7 @@ pub struct Category {
 
 /// `catalog` without the releases that are revoked: a stolen signer or a
 /// mistake can list both, and those must not even be offered.
-pub fn allowed<'a>(catalog: &'a Catalog, revocations: &Revocations) -> Cow<'a, Catalog> {
+fn allowed<'a>(catalog: &'a Catalog, revocations: &Revocations) -> Cow<'a, Catalog> {
     let revoked = revocations.revocations.iter().flat_map(|r| &r.packages);
     let revoked: HashSet<&str> = revoked.map(String::as_str).collect();
     let is_revoked = |release: &Release| {
@@ -443,6 +443,8 @@ pub struct Index {
     rows: Vec<Arc<Listed>>,
     /// Only for those who have them.
     unlisted: Vec<Arc<Listed>>,
+    /// Plugins of which nothing is left, by ID, and why.
+    revoked: BTreeMap<String, String>,
     categories: Vec<Category>,
 }
 
@@ -491,8 +493,31 @@ impl Index {
         Self {
             rows,
             unlisted,
+            revoked: BTreeMap::new(),
             categories,
         }
+    }
+
+    /// What a snapshot offers, without the releases that it revokes.
+    pub fn of(catalog: &Catalog, revocations: &Revocations, host: &Host) -> Self {
+        let mut index = Self::new(&allowed(catalog, revocations), host);
+        for revoked in &revocations.revocations {
+            if index.get(&revoked.id).is_none() {
+                let why = clean(&revoked.reason);
+                index.revoked.insert(revoked.id.clone(), why);
+            }
+        }
+        index
+    }
+
+    /// Why the plugin was revoked, if it has no other release.
+    pub fn revoked(&self, id: &str) -> Option<&str> {
+        self.revoked.get(id).map(String::as_str)
+    }
+
+    /// Every plugin that [`Index::get`] knows.
+    pub fn all(&self) -> impl Iterator<Item = &Arc<Listed>> {
+        self.rows.iter().chain(&self.unlisted)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -502,13 +527,12 @@ impl Index {
     /// What copies on this computer can be updated to, as
     /// [`Catalog::update`] finds it. It may be the version they have.
     pub fn updates(&self) -> impl Iterator<Item = &Arc<Listed>> {
-        let all = self.rows.iter().chain(&self.unlisted);
-        all.filter(|r| r.available())
+        self.all().filter(|r| r.available())
     }
 
     /// The plugin with this ID, also one that is not shown to everybody.
     pub fn get(&self, id: &str) -> Option<&Arc<Listed>> {
-        self.rows.iter().chain(&self.unlisted).find(|r| r.id == id)
+        self.all().find(|r| r.id == id)
     }
 
     /// The categories to offer. One without anything to show is left out.
@@ -661,12 +685,13 @@ mod tests {
         fixture.add_release(id, Version::new(0, 0, 2), |_| {});
         let listed = fixture.catalog.clone();
         fixture.revoke(id, &Version::new(0, 0, 2), "Bad.");
-        let catalog = allowed(&listed, &fixture.revocations);
-        let index = Index::new(&catalog, &linux());
+        let index = Index::of(&listed, &fixture.revocations, &linux());
         assert_eq!(shown(&index, id).version, "0.0.1");
+        assert_eq!(index.revoked(id), None);
         fixture.revoke(id, &Version::new(0, 0, 1), "Bad too.");
-        let catalog = allowed(&listed, &fixture.revocations);
-        assert!(Index::new(&catalog, &linux()).get(id).is_none());
+        let index = Index::of(&listed, &fixture.revocations, &linux());
+        assert!(index.get(id).is_none());
+        assert!(index.revoked(id).is_some());
     }
 
     #[test]

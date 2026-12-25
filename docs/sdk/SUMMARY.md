@@ -17,6 +17,17 @@
 - [Packaging and installing](guide/packaging.md)
 - [Logs and troubleshooting](guide/troubleshooting.md)
 
+# Publishing
+
+- [Publish a plugin](publish/overview.md)
+- [Prepare a listing](publish/listing.md)
+- [Make a release](publish/release.md)
+- [Submit to the Marketplace](publish/submit.md)
+- [After it is published](publish/after.md)
+- [Move an existing plugin](publish/migrate.md)
+- [Two examples: Weather and Dice](publish/examples.md)
+- [When something fails](publish/problems.md)
+
 # Reference
 
 - [deckly-plugin.json](reference/manifest.md)
@@ -24,6 +35,7 @@
 - [Limits](reference/limits.md)
 - [Plugin folders](reference/folders.md)
 - [deckly-cli](reference/cli.md)
+- [deckly-cli: not released yet](reference/cli-unreleased.md)
 - [Protocol](reference/protocol.md)
 - [API reference (rustdoc)](reference/api.md)
 

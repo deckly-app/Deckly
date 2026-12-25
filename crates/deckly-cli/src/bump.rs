@@ -190,4 +190,28 @@ mod tests {
         assert!(nested.contains("    with:\n      project-dir: \"plugins/a b\"\n\n  release:"));
         assert!(workflow("com.example.a", "a${{ x }}").is_err());
     }
+
+    /// The book shows this workflow to people who release without this tool.
+    #[test]
+    fn the_book_shows_this_workflow() {
+        let crate_dir = std::env::var_os("CARGO_MANIFEST_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into());
+        let Some(page) = crate_dir
+            .ancestors()
+            .nth(2)
+            .map(|root| root.join("docs/sdk/publish/release.md"))
+            .filter(|page| page.is_file())
+        else {
+            return;
+        };
+        let text = std::fs::read_to_string(page).unwrap().replace("\r\n", "\n");
+        let block = text.split("<!-- workflow:").nth(1).unwrap();
+        let block = block.split("```yaml\n").nth(1).unwrap();
+        assert_eq!(
+            block.split("```").next().unwrap(),
+            workflow("com.example.clock", "").unwrap(),
+            "copy the workflow into docs/sdk/publish/release.md again"
+        );
+    }
 }

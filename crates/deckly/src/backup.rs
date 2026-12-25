@@ -68,6 +68,7 @@ pub fn export_profile(path: &Path, mut profile: Profile) -> Result<Summary, Stri
         Ok(Summary {
             title: "Profile exported".to_owned(),
             lines: vec![format!("Saved to {}.", path.display())],
+            ..Summary::default()
         })
     })();
     if result.is_err() {
@@ -181,6 +182,7 @@ fn write_backup(
     Ok(Summary {
         title: "Backup created".to_owned(),
         lines,
+        ..Summary::default()
     })
 }
 
@@ -447,6 +449,7 @@ pub fn restore(
         }
     }
     lines.insert(0, format!("{} profiles restored.", profiles.len()));
+    let ids = profiles.iter().map(|p| p.id.clone()).collect();
     runtime::lock(state).adopt_profiles(profiles);
 
     if let Some(settings) = unpack_settings(&mut backup, &root)? {
@@ -461,6 +464,7 @@ pub fn restore(
     Ok(Summary {
         title: "Backup restored".to_owned(),
         lines,
+        profiles: ids,
     })
 }
 

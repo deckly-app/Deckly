@@ -46,6 +46,8 @@ pub type SharedJob = Arc<Mutex<Job>>;
 pub struct Summary {
     pub title: String,
     pub lines: Vec<String>,
+    /// The profiles it brought in, by ID.
+    pub profiles: Vec<String>,
 }
 
 /// What an import did, for its result window.
@@ -55,6 +57,8 @@ pub struct Outcome {
     pub totals: Vec<(String, String)>,
     /// Worst first.
     pub sections: Vec<Section>,
+    /// The profiles it brought in, by ID.
+    pub profiles: Vec<String>,
 }
 
 /// One thing about an import that the user should know.
@@ -615,6 +619,8 @@ pub fn commit(
                 s.place_imported(&scan.order);
                 s.drop_placeholders();
                 s.save_settings();
+                let ids = scan.profiles.iter().map(|c| c.profile.id.clone());
+                outcome.profiles = ids.collect();
                 n
             }
             Err(e) => {

@@ -310,3 +310,65 @@ fn a_plugin_nobody_looks_after_names_another_one() {
     rig.click("Show it");
     assert_eq!(rig.screen.window.selected.as_ref().unwrap().id, DECKLY);
 }
+
+/// Three downloads at a time are under way and others wait for them.
+#[test]
+fn a_notice_does_not_wait_for_installs() {
+    let mut rig = Rig::new();
+    rig.install(TIMER);
+    let ids = [
+        "com.example.dice",
+        "com.example.score",
+        "com.example.captions",
+        DECKLY,
+        COMMUNITY,
+    ];
+    for id in ids {
+        // Longer than the test, unless it is cancelled.
+        rig.serve(id, |bytes| {
+            let rate = bytes.len() / 60;
+            Serve::Slow(bytes, rate.max(1))
+        });
+    }
+    let window = &rig.screen.window;
+    let index = window.index.clone().unwrap();
+    for id in ids {
+        window.install(&rig.screen.ctx, index.get(id).unwrap());
+    }
+    let manager = window.manager.clone();
+    let step = |id: &str| manager.task(id).map(|t| t.step);
+    let waiting = || ids.into_iter().filter(|id| step(id) == Some(Step::Waiting));
+    let loading = || {
+        let loads = |id: &&str| matches!(step(id), Some(Step::Downloading(n)) if n > 0);
+        ids.into_iter().filter(loads).count()
+    };
+    wait("the installs", || loading() == 3 && waiting().count() == 2);
+    let next = waiting().next().unwrap();
+    rig.market.fixture.revoke(TIMER, &v("0.0.1"), WHY);
+    rig.market.fixture.revoke(next, &v("0.0.1"), WHY);
+    let generation = rig.generation + 1;
+    rig.generation = generation;
+    let files = rig
+        .market
+        .fixture
+        .publish(&rig.market.authority, |edition| {
+            edition.generation = generation;
+            edition.revision = generation;
+            edition.expires += Duration::from_secs(DAY);
+        });
+    *rig.market.served.lock().unwrap() = Some(files);
+    rig.later(4);
+    rig.look();
+    rig.is(TIMER, "0.0.1", blocked());
+    assert_eq!((loading(), waiting().count()), (3, 2));
+
+    // The one that waits and was revoked meanwhile is not installed.
+    for id in ids.into_iter().filter(|id| *id != next) {
+        manager.cancel(id);
+    }
+    assert!(rig.finish(next).is_some());
+    for id in ids {
+        rig.finish(id);
+    }
+    assert_eq!(rig.host.plugins().len(), 1);
+}

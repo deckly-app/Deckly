@@ -1,0 +1,130 @@
+deckly-cli 0.0.2 (new projects use deckly-sdk 0.0.2)
+deckly-cli: create, build, run and package Deckly plugins
+
+Usage: deckly-cli <command> [options]
+       cargo deckly <command> [options]
+
+Commands:
+  create [name]   Make a new plugin project in a new folder (alias: new)
+  dev             Build, link into Deckly, and rebuild and restart on every save
+  build           Build the plugin folder target/deckly/<plugin id>
+  link            Show this plugin's folder to the local Deckly
+  unlink [id]     Remove the link (this plugin's, or the plugin with that id)
+  list            List the linked plugins
+  validate        Check the plugin folder and start the plugin once
+  pack            Validate, then make target/deckly/<id>-<version>-<target>.decklyPlugin
+  log             Print the plugin's log (-f to follow it)
+  help [command]  Show this, or a command's options
+
+Every command except create works in the plugin's folder or any folder
+inside it. Run `deckly-cli help <command>` for its options.
+=== create
+deckly-cli create [name] [options]   (alias: new)
+
+Asks a few questions, then makes a ready plugin project in ./<name>: the
+code with an example action and its tests, icons, a README, a licence, a git
+repository and a release workflow; builds it and links it into Deckly.
+
+Every question has a flag. With --yes, questions without a flag take their
+default. Without a terminal, missing answers are an error, never a prompt.
+
+  --author <name>         Author (default: git user.name, else the login name)
+  --id <id>               Plugin id, reverse-DNS (default: com.<author>.<name>)
+  --description <text>    One line about the plugin
+  --example <kind>        counter (a key with a setting and a face) or minimal
+  --license <licence>     mit, apache-2.0, mit-or-apache-2.0 or none
+  --dir <folder>          Where to make the project folder (default: here)
+  -y, --yes               Take the defaults; do not ask
+  --no-git                Do not make a git repository
+  --no-ci                 Leave out the release workflow
+  --no-build              Do not build the plugin
+  --no-link               Do not link it into Deckly
+  --sdk-path <folder>     Use deckly-sdk from a local folder (also DECKLY_SDK_PATH)
+  --sdk-git <url>         Use deckly-sdk from a git repository (also DECKLY_SDK_GIT)
+  --sdk-branch <branch>   The branch for --sdk-git
+  --config-dir <folder>   Deckly's settings folder (also DECKLY_CONFIG_DIR)
+=== dev
+deckly-cli dev [options]
+
+Builds the plugin, links it into Deckly and restarts it there; then
+rebuilds and restarts it on every save of src/, assets/ or Cargo.toml,
+and prints its log. A failed build leaves the running plugin alone.
+Ctrl+C stops the tool; the plugin stays linked (deckly-cli unlink).
+
+Options:
+  -p, --package <name>    The plugin's package, in a workspace with several
+  --release               Build with optimizations
+  --config-dir <folder>   Deckly's settings folder (also DECKLY_CONFIG_DIR)
+  --no-log                Do not print the plugin's log
+=== build
+deckly-cli build [options]
+
+Builds the program and assembles the plugin folder
+target/deckly/<plugin id>: the program, assets/ and deckly-plugin.json.
+
+Options:
+  -p, --package <name>    The plugin's package, in a workspace with several
+  --release               Build with optimizations
+  --config-dir <folder>   Deckly's settings folder (also DECKLY_CONFIG_DIR)
+=== link
+deckly-cli link [options]
+
+Builds the plugin and links its folder into Deckly: Deckly runs it from
+there as a development plugin, from a fresh copy at each restart.
+
+Options:
+  -p, --package <name>    The plugin's package, in a workspace with several
+  --release               Build with optimizations
+  --config-dir <folder>   Deckly's settings folder (also DECKLY_CONFIG_DIR)
+=== unlink
+deckly-cli unlink [plugin id] [options]
+
+Removes a link; without an id, this plugin's.
+
+Options:
+  -p, --package <name>    The plugin's package, in a workspace with several
+  --release               Build with optimizations
+  --config-dir <folder>   Deckly's settings folder (also DECKLY_CONFIG_DIR)
+=== list
+deckly-cli list [options]
+
+Lists the linked plugins.
+
+Options:
+  -p, --package <name>    The plugin's package, in a workspace with several
+  --release               Build with optimizations
+  --config-dir <folder>   Deckly's settings folder (also DECKLY_CONFIG_DIR)
+=== validate
+deckly-cli validate [options]
+
+Builds the plugin, checks its folder as Deckly will, then starts it once
+as Deckly does: it must answer hello, and exit when its input closes.
+
+Options:
+  -p, --package <name>    The plugin's package, in a workspace with several
+  --release               Build with optimizations
+  --config-dir <folder>   Deckly's settings folder (also DECKLY_CONFIG_DIR)
+  --no-start              Check the folder only
+=== pack
+deckly-cli pack [options]
+       deckly-cli pack --merge <file>... [-o <file>]
+
+Builds with optimizations, validates, and makes one .decklyPlugin file in
+target/deckly. --merge joins files packed on different systems into one.
+
+Options:
+  -p, --package <name>    The plugin's package, in a workspace with several
+  --release               Build with optimizations
+  --config-dir <folder>   Deckly's settings folder (also DECKLY_CONFIG_DIR)
+  --merge <file>...       Join .decklyPlugin files of the same plugin and version
+  -o, --output <file>     Where to write the file
+=== log
+deckly-cli log [plugin id] [options]
+
+Prints the plugin's log from Deckly's logs folder.
+
+Options:
+  -p, --package <name>    The plugin's package, in a workspace with several
+  --release               Build with optimizations
+  --config-dir <folder>   Deckly's settings folder (also DECKLY_CONFIG_DIR)
+  -f, --follow            Keep printing new lines

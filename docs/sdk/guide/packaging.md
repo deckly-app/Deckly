@@ -98,9 +98,8 @@ The result lists every program:
 The files must be the same plugin and version, built from the same code.
 The workflow that `deckly-cli create` writes,
 `.github/workflows/release.yml`, does all of this when a `v*` tag is
-pushed and attaches the joined file to the GitHub release. Development
-builds of `deckly-cli` can also prepare the version, the tag and that workflow
-for you: see [Release on GitHub](../reference/cli.md#release-on-github-development-builds).
+pushed and attaches the joined file to the GitHub release. That is public:
+see [Make a release](../publish/release.md).
 
 Deckly starts the program for its own target. When the exact target is
 missing, it takes one for the same processor and system, so a `musl` build
@@ -132,8 +131,9 @@ from the project (its `.git`, `.env` or logs) can end up in it.
 - **Restart** in a plugin's right-click menu restarts it, and **Uninstall**
   removes it.
 
-A plugin catalog inside Deckly is planned. Until then, share the
-`.decklyPlugin` file, for example attached to a GitHub release.
+A Marketplace inside Deckly is being built and is not open yet. Until then,
+share the `.decklyPlugin` file, for example attached to a GitHub release. See
+[Publish a plugin](../publish/overview.md).
 
 ## While developing
 

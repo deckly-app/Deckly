@@ -300,10 +300,8 @@ impl Source {
 /// [`Fresh::authorize`] or [`Fresh::authorize_update`].
 type Ask = fn(&Fresh, &Offer) -> Result<Authorization, String>;
 
-/// What a snapshot offers on this computer, without what it revokes.
 fn index(snapshot: &Snapshot, host: &Host) -> Index {
-    let catalog = listing::allowed(snapshot.catalog(), snapshot.revocations());
-    Index::new(&catalog, host)
+    Index::of(snapshot.catalog(), snapshot.revocations(), host)
 }
 
 fn revoked(snapshot: &Snapshot) -> Vec<Revoked> {

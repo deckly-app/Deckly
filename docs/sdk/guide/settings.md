@@ -43,8 +43,10 @@ A new key starts with `Default`. The SDK reads saved settings over
   settings writes the whole object, so a property the type lacks is
   dropped. To keep properties you do not read, add a catch-all:
   `#[serde(flatten)] rest: serde_json::Map<String, serde_json::Value>`.
-- To rename a field, keep the old name readable:
-  `#[serde(alias = "old_name")]`.
+- To rename a field, rename it in Rust only and keep the saved name:
+  `#[serde(rename = "old_name")]`; the form uses the saved name too. Do not
+  use `#[serde(alias = "old_name")]`: SDK 0.0.2 then loses the saved value
+  and takes the default.
 
 ## Reading and storing
 

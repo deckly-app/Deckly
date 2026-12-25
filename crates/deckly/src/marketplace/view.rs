@@ -21,6 +21,9 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 mod installed;
+mod missing;
+
+pub(super) use missing::Restore;
 
 const SIDE: f32 = 208.0;
 const CARD: Color32 = LIST_HEADER;
@@ -39,6 +42,7 @@ const MAX_QUERY_CHARS: usize = 200;
 impl Window {
     pub(super) fn contents(&mut self, ui: &mut Ui) {
         self.refresh_copies();
+        self.refresh_missing();
         self.shortcuts(ui);
         egui::Panel::left("marketplace-side")
             .exact_size(SIDE)
@@ -55,6 +59,7 @@ impl Window {
             .show(ui, |ui| match self.selected.clone() {
                 Some(plugin) => self.page(ui, &plugin),
                 None if self.view == View::Installed => self.installed(ui),
+                None if self.view == View::Missing => self.missing(ui),
                 None => self.discover(ui),
             });
         self.enlarged_picture(ui);
@@ -69,7 +74,8 @@ impl Window {
                 || self.consent.is_some()
                 || self.removal.is_some()
                 || self.reviewed.is_some()
-                || self.going_back.is_some();
+                || self.going_back.is_some()
+                || self.restore.asks();
             let page = self.selected.is_some() && !front;
             let find = find && !front;
             (find, page && i.consume_key(Modifiers::NONE, Key::Escape))
@@ -119,6 +125,7 @@ impl Window {
             self.select(None);
             self.view = View::Installed;
         }
+        self.missing_row(ui);
         let index = self.index.clone().filter(|i| !i.is_empty());
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             let Some(index) = index else { return };
@@ -538,6 +545,7 @@ impl Window {
                     let to = match self.view {
                         View::Discover => "Back to Discover",
                         View::Installed => "Back to Installed",
+                        View::Missing => "Back to Missing",
                     };
                     let back = button(ui, icon::ARROW_LEFT, to);
                     if std::mem::take(&mut self.focus_back) {
