@@ -27,8 +27,19 @@ const PORT: &str = dev::PORT_FILE;
 /// sends nothing in time is a later start asking for the window.
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// The held lock. It is released explicitly: a child process that is just
+/// being started has a copy of the open file for a moment, and closing only
+/// our own would leave the lock held until that copy is gone too.
+struct Lock(File);
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 pub struct Instance {
-    lock: File,
+    lock: Lock,
     listener: TcpListener,
     token: String,
 }
@@ -58,6 +69,7 @@ pub fn claim(dir: &Path, wait: Duration) -> io::Result<Option<Instance>> {
             Err(TryLockError::Error(e)) => return Err(e),
         }
     }
+    let lock = Lock(lock);
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let token = uuid::Uuid::new_v4().simple().to_string();
     write_private(&dir.join(dev::TOKEN_FILE), &token)?;
@@ -239,6 +251,16 @@ mod tests {
     fn a_released_lock_can_be_claimed_again() {
         let dir = folder("released");
         drop(claim(&dir, Duration::ZERO).unwrap().unwrap());
+        assert!(claim(&dir, Duration::ZERO).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_copy_of_the_open_file_does_not_keep_the_lock() {
+        let dir = folder("copied");
+        let first = claim(&dir, Duration::ZERO).unwrap().unwrap();
+        // What a child process has between its start and its own program.
+        let _copy = first.lock.0.try_clone().unwrap();
+        drop(first);
         assert!(claim(&dir, Duration::ZERO).unwrap().is_some());
     }
 
