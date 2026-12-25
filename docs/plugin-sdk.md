@@ -474,7 +474,8 @@ Updates of one plugin and the way back (T21):
   Deckly, is not undone. If Deckly is stopped between the last steps of a
   second update, the older kept copy can be lost; the installed one is not.
 
-Many updates after one question (T22):
+Many updates after one question (T22; how it holds up with 1,000 plugins and
+when things go wrong is in [stress-results.md](marketplace/stress-results.md)):
 
 - "Update all" in the Installed view (`marketplace/update_all.rs`) first
   loads what each new release declares, three at a time, and compares it as
