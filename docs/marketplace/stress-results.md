@@ -96,6 +96,15 @@ not change what was installed:
 
 Test for both: `a_plugin_keeps_its_row_while_its_new_version_starts`.
 
+Letters could stay invisible in the Marketplace ("iscover" for "Discover"),
+seen in 1 of 15 starts on X11 with the main window covered. eframe 0.36.2
+(and 0.38.1, read only) keeps new letters of a covered or hidden window to
+itself until that window is drawn again. Deckly drew its notice after the
+Marketplace, so letters that the notice used first were missing there. It now
+draws the other windows last. The cause was found in the code and is held by
+the test `other_windows_get_all_new_letters`; the program itself was not
+watched again for it.
+
 ## Limits
 
 Reached here: 10,000 plugins listed; 125 plugins installed; 124 updates in one
@@ -109,10 +118,6 @@ seconds.
 
 ## Unknown
 
-- **Letters missing on screen.** In 1 of 15 starts of the program on X11 a few
-  letters stayed invisible in the Marketplace ("iscover" for "Discover"). The
-  cause was not found, and 12 more starts did not show it again. All were with
-  a software renderer; whether it happens with a graphics card is unknown.
 - **Windows and macOS.** The code and the tests compile for both. The tests
   with plugins are shell scripts and run on Unix only, so on Windows nothing
   of this is tested; there a running program's files cannot be replaced, which

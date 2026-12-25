@@ -4607,6 +4607,13 @@ impl eframe::App for App {
             let _ = self.runtime.send(Msg::Refresh);
         }
 
+        self.plugin_settings_window(&ctx);
+        self.rename_window(&ctx);
+        self.update_banner(&ctx);
+        self.notice(&ctx);
+        // Windows of their own come last. New letters go to the window that
+        // is drawn next, and eframe keeps those for this one to itself while
+        // it is covered or on another workspace: the others would show gaps.
         self.preferences(
             &ctx,
             device.as_ref().map(|d| d.serial.as_str()),
@@ -4621,10 +4628,6 @@ impl eframe::App for App {
         if self.marketplace.keys_changed() {
             let _ = self.runtime.send(Msg::Refresh);
         }
-        self.plugin_settings_window(&ctx);
-        self.rename_window(&ctx);
-        self.update_banner(&ctx);
-        self.notice(&ctx);
         // Plugins dropped on the window are installed.
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
@@ -5634,6 +5637,45 @@ mod tray_tests {
         assert!(!app.prefs.is_open());
         pass(&mut app, &ctx, false);
         assert!(app.prefs.is_open());
+    }
+
+    /// With the main window covered, letters were missing in the Marketplace
+    /// after a notice had used them first.
+    #[test]
+    fn other_windows_get_all_new_letters() {
+        use std::cell::Cell;
+        thread_local!(static CHILD: Cell<usize> = const { Cell::new(0) });
+        egui::Context::set_immediate_viewport_renderer(|ctx, mut viewport| {
+            let mut input = egui::RawInput {
+                viewport_id: viewport.ids.this,
+                ..Default::default()
+            };
+            input.viewports.entry(viewport.ids.this).or_default();
+            let mut output = ctx.run_ui(input, |ui| (viewport.viewport_ui_cb)(ui));
+            CHILD.set(CHILD.get() + output.textures_delta.set.len());
+            output.textures_delta.clear();
+        });
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        ctx.set_embed_viewports(false);
+        let mut app = tray_editor(false);
+        app.marketplace.open(&ctx, &app.background.plugin_manager);
+        let mut frame = eframe::Frame::_new_kittest();
+        for notice in [None, Some("Plugin updates: 123 updated"), Some("%&@#[]{}")] {
+            if let Some(text) = notice {
+                runtime::lock(&app.state).notify(text.to_owned());
+            }
+            for _ in 0..3 {
+                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    eframe::App::ui(&mut app, ui, &mut frame);
+                });
+                let left = output.textures_delta.set.len();
+                output.textures_delta.clear();
+                assert_eq!(left, 0, "only the main window has them: {notice:?}");
+            }
+        }
+        assert!(CHILD.get() > 0);
+        assert!(app.marketplace.is_open());
     }
 
     #[test]
