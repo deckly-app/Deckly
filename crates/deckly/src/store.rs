@@ -63,10 +63,14 @@ pub fn data_dir() -> Option<PathBuf> {
 
 /// Unit tests never read or write the user's real Deckly folders: every path
 /// above points into one throwaway folder per test process instead. Folders
-/// left by earlier test runs are removed when the next run starts.
+/// left by earlier test runs are removed when the next run starts. A test
+/// that starts test processes and kills them names the folder they share.
 fn test_root() -> PathBuf {
     static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     ROOT.get_or_init(|| {
+        if let Some(shared) = std::env::var_os("DECKLY_TEST_ROOT") {
+            return shared.into();
+        }
         let parent = std::env::temp_dir().join("deckly-tests");
         sweep_old_test_roots(&parent);
         parent.join(std::process::id().to_string())

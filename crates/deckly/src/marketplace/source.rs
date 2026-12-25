@@ -615,8 +615,11 @@ pub mod tests {
 
     impl TestHost {
         pub fn new(count: usize) -> Self {
+            Self::with(fixtures::catalog(count))
+        }
+
+        pub fn with(fixture: Fixture) -> Self {
             let authority = Authority::new().unwrap();
-            let fixture = fixtures::catalog(count);
             let served = fixture.publish(&authority, |_| {});
             let packages = Server::start().unwrap();
             for (path, bytes) in &fixture.packages {
