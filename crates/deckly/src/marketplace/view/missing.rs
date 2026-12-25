@@ -3,9 +3,7 @@
 //! what to install, and the questions before that and before their actions
 //! are taken off the keys.
 
-use super::installed::{
-    Pressed, community_warning, dialog, install_button, main_button, progress, strip,
-};
+use super::installed::{Pressed, community_warning, dialog, install_button, progress, strip};
 use super::*;
 use crate::marketplace::listing::Index;
 use crate::marketplace::missing::{self, Action, Missing, Plugin, Standing};
@@ -216,6 +214,8 @@ impl Window {
                 if let Standing::Ready(listed) = &plugin.standing {
                     let mut on = self.restore.chosen.contains(&plugin.id);
                     let name = strong(&plugin.name, 14.0);
+                    // An empty box is hard to see on this ground.
+                    ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.0, TEXT_FAINT);
                     let r = ui.add_enabled(!running, egui::Checkbox::new(&mut on, name));
                     let spoken = format!("Select {} by {}", plugin.name, listed.publisher);
                     let enabled = !running;
@@ -330,6 +330,9 @@ impl Window {
             };
             ui.label(strong(title, 18.0));
             ui.add_space(6.0);
+            let names: Vec<_> = review.iter().map(|p| p.name.as_str()).collect();
+            line(ui, text(names.join(", "), 13.0, TEXT)).on_hover_text(names.join("\n"));
+            ui.add_space(8.0);
             scroll.show(ui, |ui| {
                 if review.iter().any(|p| p.badge == Badge::Community) {
                     ui.label(strong("About each Community plugin", 14.0));
@@ -396,7 +399,9 @@ impl Window {
             ui.horizontal(|ui| {
                 cancel = button(ui, "", "Cancel").clicked();
                 let spoken = format!("Remove {} from {}", plugin.name, keys(plugin.keys));
-                remove = main_button(ui, icon::TRASH, "Remove", &spoken, true).clicked();
+                let r = button(ui, icon::TRASH, "Remove");
+                r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &spoken));
+                remove = r.clicked();
             });
         });
         if remove {

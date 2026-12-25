@@ -754,7 +754,7 @@ pub(super) fn community_warning(ui: &mut Ui) {
         icon::MAGNIFYING_GLASS,
         LINK,
         "What the review means",
-        "This release and its source above were looked at before it was listed. The \
+        "This release and its source were looked at before it was listed. The \
          review can miss things: it does not promise that the plugin is safe or \
          works well, and the Deckly project did not make it.",
     );
@@ -905,13 +905,7 @@ pub(super) fn install_button(ui: &mut Ui, label: &str, spoken: &str, enabled: bo
     main_button(ui, icon::DOWNLOAD_SIMPLE, label, spoken, enabled)
 }
 
-pub(super) fn main_button(
-    ui: &mut Ui,
-    glyph: &str,
-    label: &str,
-    spoken: &str,
-    enabled: bool,
-) -> Response {
+fn main_button(ui: &mut Ui, glyph: &str, label: &str, spoken: &str, enabled: bool) -> Response {
     let content = format!("{glyph}  {label}");
     let r = ui.add_enabled(
         enabled,

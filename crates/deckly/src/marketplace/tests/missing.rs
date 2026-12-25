@@ -102,7 +102,7 @@ impl Import {
         let (state, host) = (&rig.state, Some(&rig.host));
         let progress = Progress::unseen();
         let done = transfer::commit(scan, true, true, state, host, &runtime, &progress);
-        assert_eq!(done.profiles, [profile.id.clone()]);
+        assert_eq!(done.profiles, std::slice::from_ref(&profile.id));
         // Dice, the timer, the future one, the scoreboard and the lamp.
         assert_eq!(missing_plugins(state, host, &done.profiles), 5);
         let mut import = Self { rig, trap, profile };
@@ -263,7 +263,7 @@ fn only_the_selected_plugin_is_installed_and_its_keys_work() {
         down.filter(|m| m.contains(&format!(r#""action":"{action}""#)))
             .count()
     };
-    let press = |key| runtime::press(&import.rig.state, &import.rig.host, &device, key);
+    let press = |key| runtime::press(&import.rig.state, &import.rig.host, &device, key).unwrap();
     let (first, second) = (action(DICE), format!("{DICE}.action1"));
     press(0);
     wait("a key on the page", || presses(&first) == 1);
