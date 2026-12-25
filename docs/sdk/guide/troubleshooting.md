@@ -28,6 +28,14 @@ after 1 s, then 2 s, 4 s and so on. After 5 crashes within 10 minutes it
 stops trying and the Plugins tab shows the plugin as failed. **Restart** in
 the plugin's menu starts it again.
 
+A panic in a handler ends the plugin, so it restarts and every key's state
+(the fields of your actions) is lost. A panic in `choices` is the exception:
+the form shows it as an error. Return errors instead of panicking, and show
+them with `key.show_alert()` and a line in the log.
+
+Run `deckly-cli log -f` in the project to follow the log in a terminal;
+`deckly-cli dev` prints it as it grows.
+
 ## Programs your plugin starts
 
 A program that your plugin starts can go on after the plugin has stopped.
@@ -37,14 +45,6 @@ Windows, Deckly ends what the plugin left running before it updates, rolls
 back or removes the plugin, or copies a linked one again. Start a program
 that has to go on with another working directory and the creation flag
 `CREATE_BREAKAWAY_FROM_JOB`.
-
-A panic in a handler ends the plugin, so it restarts and every key's state
-(the fields of your actions) is lost. A panic in `choices` is the exception:
-the form shows it as an error. Return errors instead of panicking, and show
-them with `key.show_alert()` and a line in the log.
-
-Run `deckly-cli log -f` in the project to follow the log in a terminal;
-`deckly-cli dev` prints it as it grows.
 
 ## Check before Deckly
 
