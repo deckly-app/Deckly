@@ -173,7 +173,11 @@ pub fn removed(
 
 /// Calls `visit` with the action of a key and, by number, of each step
 /// inside it.
-fn each_action(key: &KeyConfig, step: Option<usize>, visit: &mut impl FnMut(&str, Option<usize>)) {
+pub fn each_action<'a>(
+    key: &'a KeyConfig,
+    step: Option<usize>,
+    visit: &mut impl FnMut(&'a str, Option<usize>),
+) {
     visit(&key.action, step);
     for (n, inner) in key.groups.iter().flatten().enumerate() {
         each_action(inner, Some(n + 1), visit);
@@ -181,7 +185,7 @@ fn each_action(key: &KeyConfig, step: Option<usize>, visit: &mut impl FnMut(&str
 }
 
 /// `Work, page 2, key 4, action 3 inside it`.
-fn place(profile: &Profile, page: &Page, index: u8, step: Option<usize>) -> String {
+pub fn place(profile: &Profile, page: &Page, index: u8, step: Option<usize>) -> String {
     let on = match profile.pages.iter().position(|p| p.id == page.id) {
         Some(n) if page.name.is_empty() => format!("page {}", n + 1),
         Some(_) => format!("page {}", page.name),

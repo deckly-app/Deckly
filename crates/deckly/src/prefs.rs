@@ -12,6 +12,7 @@ use crate::cropper::{Cropper, Purpose};
 use crate::fonts;
 use crate::image_editor::{self, Editor, ImageChoice, Mode, Selection};
 use crate::logo;
+use crate::marketplace::{clean, missing_plugins};
 use crate::os::autostart;
 use crate::plugins;
 use crate::render::{self, Live, Renderer};
@@ -87,6 +88,8 @@ pub struct Env<'a> {
 }
 
 pub struct Preferences {
+    /// The user wants to see which plugins an import or restore lacks.
+    pub find_missing: bool,
     open: bool,
     tab: Tab,
     /// Device shown on the Devices tab.
@@ -315,6 +318,7 @@ impl Preferences {
             style: None,
             autostart: None,
             official: None,
+            find_missing: false,
             job: SharedJob::default(),
             import_profiles: true,
             import_plugins: true,
@@ -966,6 +970,7 @@ impl Preferences {
     fn job_dialog(&mut self, ctx: &egui::Context, env: &Env<'_>) {
         let mut close = false;
         let mut import = false;
+        let mut find = false;
         let job = self.job.clone();
         let mut job = match job.lock() {
             Ok(job) => job,
@@ -1053,13 +1058,25 @@ impl Preferences {
                                 ui.add_space(4.0);
                             }
                         });
+                    let missing = missing_plugins(env.state, env.host, &summary.profiles);
+                    if missing > 0 {
+                        ui.add_space(4.0);
+                        ui.label(missing_text(missing));
+                    }
                     ui.add_space(12.0);
-                    close = ui.button("OK").clicked();
+                    ui.horizontal(|ui| {
+                        close = ui.button("OK").clicked();
+                        find = missing > 0 && ui.button(FIND_MISSING).clicked();
+                    });
                 });
             }
-            Job::Imported(outcome) => close = import_result(ctx, outcome),
+            Job::Imported(outcome) => {
+                let missing = missing_plugins(env.state, env.host, &outcome.profiles);
+                (close, find) = import_result(ctx, outcome, missing);
+            }
         }
-        if close {
+        self.find_missing |= find;
+        if close || find {
             *job = Job::Idle;
         } else if import {
             let taken = std::mem::take(&mut *job);
@@ -1987,6 +2004,7 @@ impl Preferences {
                         Summary {
                             title: "Profile duplicated".into(),
                             lines: vec![format!("Created \"{name}\".")],
+                            ..Summary::default()
                         }
                     });
                     finished("Duplicate failed", result)
@@ -2367,6 +2385,7 @@ fn finished(failed: &str, result: Result<Summary, String>) -> Job {
     Job::Done(result.unwrap_or_else(|e| Summary {
         title: failed.to_owned(),
         lines: vec![e],
+        ..Summary::default()
     }))
 }
 
@@ -2445,7 +2464,16 @@ fn welcome(ctx: &egui::Context, logo: &TextureHandle, totals: &[(String, String)
 
 /// The window after an import: how much came across, then what did not and
 /// what to do about it. Returns whether the user closed it.
-fn import_result(ctx: &egui::Context, outcome: &Outcome) -> bool {
+const FIND_MISSING: &str = "Find missing plugins…";
+
+fn missing_text(missing: usize) -> String {
+    let plugins = transfer::count(missing, "plugin");
+    format!("The keys use {plugins} that this computer does not have. They stay as they are.")
+}
+
+/// `missing`: how many plugins its keys wait for. Returns whether the window
+/// was closed, and whether the user wants to look for those.
+fn import_result(ctx: &egui::Context, outcome: &Outcome, missing: usize) -> (bool, bool) {
     let (glyph, color, title, lead) = match outcome.sections.iter().map(|s| s.tone).min() {
         Some(Tone::Problem) => (
             icon::WARNING_CIRCLE,
@@ -2459,6 +2487,12 @@ fn import_result(ctx: &egui::Context, outcome: &Outcome) -> bool {
             "Import finished",
             "Almost there, a few things still need you.",
         ),
+        _ if missing > 0 => (
+            icon::CHECK_CIRCLE,
+            SUCCESS,
+            "Import finished",
+            "Almost there, some keys wait for their plugins.",
+        ),
         _ => (
             icon::CHECK_CIRCLE,
             SUCCESS,
@@ -2466,7 +2500,7 @@ fn import_result(ctx: &egui::Context, outcome: &Outcome) -> bool {
             "Everything came across and is ready to use.",
         ),
     };
-    let mut close = false;
+    let (mut close, mut find) = (false, false);
     egui::Modal::new(egui::Id::new("job-imported"))
         .frame(card())
         .show(ctx, |ui| {
@@ -2483,7 +2517,8 @@ fn import_result(ctx: &egui::Context, outcome: &Outcome) -> bool {
             if !outcome.sections.is_empty() {
                 ui.add_space(12.0);
                 // Room for the rest of the window, however it is resized.
-                let height = (ui.ctx().content_rect().height() - 262.0).max(120.0);
+                let below = if missing > 0 { 292.0 } else { 262.0 };
+                let height = (ui.ctx().content_rect().height() - below).max(120.0);
                 egui::ScrollArea::vertical()
                     .max_height(height)
                     .show(ui, |ui| {
@@ -2493,14 +2528,19 @@ fn import_result(ctx: &egui::Context, outcome: &Outcome) -> bool {
                         }
                     });
             }
+            if missing > 0 {
+                ui.add_space(12.0);
+                ui.label(RichText::new(missing_text(missing)).color(TEXT_DIM));
+            }
             ui.add_space(14.0);
             let row = vec2(ui.available_width(), 32.0);
             let right = egui::Layout::right_to_left(egui::Align::Center);
             ui.allocate_ui_with_layout(row, right, |ui| {
                 close = ui.add(primary("Done", 96.0)).clicked();
+                find = missing > 0 && ui.button(FIND_MISSING).clicked();
             });
         });
-    close
+    (close, find)
 }
 
 fn import_totals(ui: &mut Ui, totals: &[(String, String)]) {
@@ -2548,8 +2588,12 @@ fn import_section(ui: &mut Ui, section: &Section) {
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                        for (name, keys) in &section.names {
+                        for (name, keys) in section.names.iter().take(MAX_NAMES) {
                             name_chip(ui, name, *keys);
+                        }
+                        let more = section.names.len().saturating_sub(MAX_NAMES);
+                        if more > 0 {
+                            ui.label(format!("and {more} more"));
                         }
                     });
                 }
@@ -2558,10 +2602,13 @@ fn import_section(ui: &mut Ui, section: &Section) {
     });
 }
 
+/// Names shown of one kind; a profile can hold any number.
+const MAX_NAMES: usize = 200;
+
 /// A plugin or action name, with the keys it concerns when there are any.
 fn name_chip(ui: &mut Ui, name: &str, keys: usize) {
     // Names come from plugin manifests and can be any length.
-    let name: String = name.chars().take(48).collect();
+    let name = clean(&name.chars().take(48).collect::<String>()).replace(char::is_control, " ");
     let painter = ui.painter();
     let name = painter.layout_no_wrap(name, font(13.0), TEXT);
     let keys = (keys > 0)
@@ -3627,6 +3674,7 @@ mod tests {
                 names: vec![("Discord".into(), 12)],
                 lines: vec!["Default Profile: not supported".into()],
             }],
+            ..Default::default()
         };
         let mut shapes = Vec::new();
         for _ in 0..3 {
@@ -3635,7 +3683,7 @@ mod tests {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SIZE)),
                     ..Default::default()
                 },
-                |ui| assert!(!import_result(ui.ctx(), &outcome)),
+                |ui| assert_eq!(import_result(ui.ctx(), &outcome, 2), (false, false)),
             );
             output.textures_delta.clear();
             shapes = output.shapes;
@@ -3649,6 +3697,8 @@ mod tests {
             "Default Profile: not supported",
             "Discord",
             "12 keys",
+            "use 2 plugins that this computer does not have",
+            "Find missing plugins",
             "Done",
         ] {
             assert!(says(&shapes, text), "{text}");

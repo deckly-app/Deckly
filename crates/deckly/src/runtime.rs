@@ -2053,6 +2053,42 @@ fn refresh(
 /// How long a notice stays visible in the editor.
 pub const NOTICE_TIME: Duration = Duration::from_secs(6);
 
+/// Presses and releases a key of a device that is not there, and runs what is
+/// on it to its end.
+#[cfg(all(test, unix))]
+pub fn press(state: &Shared, host: &Host, device: &ConnectedDevice, key: u8) {
+    let devices = DeviceManager::disabled();
+    let mut links = Links::from([(device.handle, Link::new(device))]);
+    let mut groups = Groups::default();
+    let (actions, _jobs) = channel();
+    let (results, steps) = channel();
+    for pressed in [true, false] {
+        let hit = key_event(state, &devices, &mut links, device.handle, key, pressed);
+        let tools = Tools {
+            state,
+            actions: &actions,
+            host: Some(host),
+            links: &links,
+            results: &results,
+        };
+        dispatch(&tools, &mut groups, device.handle, hit, pressed);
+    }
+    while !groups.runs.is_empty() {
+        match steps.recv_timeout(Duration::from_secs(20)) {
+            Ok(Msg::PluginStep {
+                handle,
+                step,
+                pressed,
+            }) => plugin_step(state, Some(host), &links, handle, &step, pressed),
+            Ok(Msg::RunDone { context, .. }) => {
+                groups.runs.remove(&context);
+            }
+            Ok(_) => {}
+            Err(e) => panic!("the key did not end: {e}"),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

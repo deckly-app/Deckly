@@ -11,7 +11,7 @@ use crate::marketplace::review::{self, Concern};
 use deckly_plugin_host::{Origin, Status};
 
 /// What the user pressed, done after everything is drawn.
-enum Pressed {
+pub(super) enum Pressed {
     Install(Arc<Listed>),
     /// The same release again; the user agreed to it already.
     Again(Arc<Listed>),
@@ -38,7 +38,7 @@ impl Window {
             .retain(|id, _| copies.iter().flat_map(|c| &c.icon).any(|i| i.id == *id));
     }
 
-    fn pressed(&mut self, ctx: &egui::Context, pressed: Option<Pressed>) {
+    pub(super) fn pressed(&mut self, ctx: &egui::Context, pressed: Option<Pressed>) {
         match pressed {
             None => {}
             Some(Pressed::Install(plugin)) => self.ask_to_install(ctx, &plugin),
@@ -205,7 +205,13 @@ impl Window {
 
     /// Says what went wrong, and offers another try while the catalog still
     /// has the plugin.
-    fn failure(&self, ui: &mut Ui, id: &str, task: &Task, pressed: &mut Option<Pressed>) {
+    pub(super) fn failure(
+        &self,
+        ui: &mut Ui,
+        id: &str,
+        task: &Task,
+        pressed: &mut Option<Pressed>,
+    ) {
         let Step::Failed(why) = &task.step else {
             return;
         };
@@ -466,6 +472,7 @@ impl Window {
         self.removal_question(ui);
         self.review_question(ui);
         self.back_question(ui);
+        self.missing_questions(ui);
     }
 
     /// Before an update that changes who makes the plugin, what it uses, or
@@ -614,6 +621,20 @@ impl Window {
         }
     }
 
+    /// Exactly what would be installed, and from whom.
+    pub(super) fn offer(&mut self, ui: &mut Ui, plugin: &Listed) {
+        ui.horizontal(|ui| {
+            badge(ui, plugin.badge);
+            line(ui, strong(&plugin.name, 14.0));
+        });
+        ui.add_space(8.0);
+        fact(ui, "Version", &plugin.version);
+        fact(ui, "Publisher", &plugin.publisher);
+        fact(ui, "Publisher ID", &plugin.publisher_id);
+        self.link(ui, icon::GIT_BRANCH, "Source code", &plugin.repository);
+        fact(ui, "Reviewed source", &plugin.revision);
+    }
+
     /// Before a Community plugin is installed.
     fn consent_question(&mut self, ui: &mut Ui) {
         let Some(plugin) = self.consent.clone() else {
@@ -625,34 +646,8 @@ impl Window {
             ui.label(strong("Install a Community plugin?", 18.0));
             ui.add_space(6.0);
             scroll.show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    badge(ui, plugin.badge);
-                    line(ui, strong(&plugin.name, 14.0));
-                });
-                ui.add_space(8.0);
-                fact(ui, "Version", &plugin.version);
-                fact(ui, "Publisher", &plugin.publisher);
-                fact(ui, "Publisher ID", &plugin.publisher_id);
-                self.link(ui, icon::GIT_BRANCH, "Source code", &plugin.repository);
-                fact(ui, "Reviewed source", &plugin.revision);
-                ui.add_space(6.0);
-                item(
-                    ui,
-                    icon::WARNING,
-                    WARNING,
-                    "It runs with all the rights of your user account",
-                    "It can read and change your files, use the network and start programs. \
-                     Deckly does not limit it.",
-                );
-                item(
-                    ui,
-                    icon::MAGNIFYING_GLASS,
-                    LINK,
-                    "What the review means",
-                    "This release and its source above were looked at before it was listed. The \
-                     review can miss things: it does not promise that the plugin is safe or \
-                     works well, and the Deckly project did not make it.",
-                );
+                self.offer(ui, &plugin);
+                community_warning(ui);
             });
             ui.add_space(10.0);
             if let Some(why) = blocked {
@@ -743,9 +738,31 @@ impl Window {
     }
 }
 
+/// What installing a Community plugin means.
+pub(super) fn community_warning(ui: &mut Ui) {
+    ui.add_space(6.0);
+    item(
+        ui,
+        icon::WARNING,
+        WARNING,
+        "It runs with all the rights of your user account",
+        "It can read and change your files, use the network and start programs. \
+         Deckly does not limit it.",
+    );
+    item(
+        ui,
+        icon::MAGNIFYING_GLASS,
+        LINK,
+        "What the review means",
+        "This release and its source above were looked at before it was listed. The \
+         review can miss things: it does not promise that the plugin is safe or \
+         works well, and the Deckly project did not make it.",
+    );
+}
+
 /// A question in front of the window. The part in the scroll area shrinks
 /// until the buttons fit. Returns whether it was closed without an answer.
-fn dialog(ui: &Ui, id: &str, add: impl FnOnce(&mut Ui, ScrollArea)) -> bool {
+pub(super) fn dialog(ui: &Ui, id: &str, add: impl FnOnce(&mut Ui, ScrollArea)) -> bool {
     let room = ui.ctx().content_rect().size();
     let modal = egui::Modal::new(Id::new(id))
         .frame(
@@ -774,7 +791,7 @@ fn choice(ui: &mut Ui, on: &mut bool, label: &str, what: &str) {
     ui.add_space(6.0);
 }
 
-fn strip(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+pub(super) fn strip(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     Frame::new()
         .fill(CARD)
         .corner_radius(CornerRadius::same(10))
@@ -884,11 +901,17 @@ pub(in crate::marketplace) fn ago(now: SystemTime, at: SystemTime) -> String {
     }
 }
 
-fn install_button(ui: &mut Ui, label: &str, spoken: &str, enabled: bool) -> Response {
+pub(super) fn install_button(ui: &mut Ui, label: &str, spoken: &str, enabled: bool) -> Response {
     main_button(ui, icon::DOWNLOAD_SIMPLE, label, spoken, enabled)
 }
 
-fn main_button(ui: &mut Ui, glyph: &str, label: &str, spoken: &str, enabled: bool) -> Response {
+pub(super) fn main_button(
+    ui: &mut Ui,
+    glyph: &str,
+    label: &str,
+    spoken: &str,
+    enabled: bool,
+) -> Response {
     let content = format!("{glyph}  {label}");
     let r = ui.add_enabled(
         enabled,
@@ -911,6 +934,7 @@ fn step_text(task: &Task) -> String {
         return "Cancelling".into();
     }
     match &task.step {
+        Step::Waiting => "Waiting for other downloads".into(),
         Step::Checking => "Checking the catalog".into(),
         Step::Downloading(done) => {
             let size = task.plugin.as_ref().and_then(|p| p.download).unwrap_or(0);
@@ -924,7 +948,7 @@ fn step_text(task: &Task) -> String {
 }
 
 /// How far a running task got, with Cancel as long as that is possible.
-fn progress(ui: &mut Ui, id: &str, task: &Task, pressed: &mut Option<Pressed>) {
+pub(super) fn progress(ui: &mut Ui, id: &str, task: &Task, pressed: &mut Option<Pressed>) {
     ui.horizontal(|ui| {
         ui.add(egui::Spinner::new().size(16.0).color(LINK));
         ui.label(text(step_text(task), 13.0, TEXT));

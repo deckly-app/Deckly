@@ -2892,6 +2892,7 @@ impl App {
         };
         let mut remove = false;
         let mut reset_folder_exit = false;
+        let mut find_plugin = false;
         // The header, preview and form sit centred in the panel. Their width
         // is known only once drawn, so this frame uses the last frame's.
         let width_id = egui::Id::new("inspector-body-width");
@@ -2916,7 +2917,10 @@ impl App {
                     ui.label(RichText::new(name).font(bold(14.0)));
                     match def {
                         Some(d) => ui.label(RichText::new(d.tooltip).color(TEXT_DIM)),
-                        None => ui.label(RichText::new("Plugin not installed").color(WARNING)),
+                        None => {
+                            find_plugin = ui.button("Find it…").clicked();
+                            ui.label(RichText::new("Plugin not installed").color(WARNING))
+                        }
                     };
                 }
             }
@@ -2937,6 +2941,9 @@ impl App {
                 });
             }
         });
+        if find_plugin {
+            self.find_missing(ui.ctx());
+        }
         ui.add_space(8.0);
         ui.separator();
         ui.add_space(8.0);
@@ -3996,6 +4003,16 @@ impl App {
             video_setup: &mut self.video_setup,
         };
         self.prefs.show(ctx, &mut env);
+        if std::mem::take(&mut self.prefs.find_missing) {
+            self.find_missing(ctx);
+        }
+    }
+
+    /// Opens the Marketplace window on the plugins that keys wait for.
+    fn find_missing(&mut self, ctx: &egui::Context) {
+        let updates = &self.background.plugin_updates;
+        self.marketplace
+            .open_missing(ctx, &self.host, &self.state, updates);
     }
 
     /// The "Turn on video import" window, and the video import it waits
@@ -4581,6 +4598,9 @@ impl eframe::App for App {
             && let Err(e) = crate::os::open_url(&url)
         {
             runtime::lock(&self.state).notify(e);
+        }
+        if self.marketplace.keys_changed() {
+            let _ = self.runtime.send(Msg::Refresh);
         }
         self.plugin_settings_window(&ctx);
         self.rename_window(&ctx);

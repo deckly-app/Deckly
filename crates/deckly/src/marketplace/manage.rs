@@ -15,11 +15,15 @@ use deckly_plugin_host::{Declared, Host, Origin, Provenance, Release, Status};
 use eframe::egui::Context;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 /// How often a running download redraws the window.
 const REDRAW: Duration = Duration::from_millis(100);
+/// Releases that are downloaded and put in place at the same time.
+const MAX_AT_ONCE: usize = 3;
+/// How often one that waits for its turn looks whether it was cancelled.
+const LOOK: Duration = Duration::from_millis(100);
 /// How long a removal waits for the plugin's last messages to be handled.
 const SETTLE: Duration = Duration::from_secs(5);
 
@@ -99,6 +103,8 @@ impl Copy {
 /// How far something got.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Step {
+    /// Others are downloaded first.
+    Waiting,
     /// Making sure that the catalog is current and lists the release.
     Checking,
     /// This many bytes are here.
@@ -131,7 +137,7 @@ impl Task {
     pub fn can_cancel(&self) -> bool {
         let early = matches!(
             self.step,
-            Step::Checking | Step::Downloading(_) | Step::Unpacking
+            Step::Waiting | Step::Checking | Step::Downloading(_) | Step::Unpacking
         );
         early && !self.cancelled
     }
@@ -154,6 +160,19 @@ struct Inner {
     updates: Updates,
     /// By plugin ID: at most one change at a time for each plugin.
     tasks: Mutex<BTreeMap<String, Task>>,
+    /// How many releases are being put in place.
+    busy: Mutex<usize>,
+    turn: Condvar,
+}
+
+/// The right to download and put a release in place, until it is dropped.
+struct Turn(Manager);
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        *self.0.busy() -= 1;
+        self.0.0.turn.notify_one();
+    }
 }
 
 /// Ends its task, also when its thread ends without a result.
@@ -182,7 +201,13 @@ impl Manager {
             state,
             updates,
             tasks: Mutex::default(),
+            busy: Mutex::default(),
+            turn: Condvar::new(),
         }))
+    }
+
+    pub fn state(&self) -> &Shared {
+        &self.0.state
     }
 
     pub fn updates(&self) -> &Updates {
@@ -191,6 +216,10 @@ impl Manager {
 
     fn tasks(&self) -> MutexGuard<'_, BTreeMap<String, Task>> {
         self.0.tasks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn busy(&self) -> MutexGuard<'_, usize> {
+        self.0.busy.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn task(&self, id: &str) -> Option<Task> {
@@ -480,6 +509,26 @@ impl Running {
         self.manager.task(&self.id).is_none_or(|t| t.cancelled)
     }
 
+    /// Waits until few enough others are being put in place.
+    fn turn(&self) -> Result<Turn, Stop> {
+        let manager = &self.manager;
+        let mut busy = manager.busy();
+        if *busy >= MAX_AT_ONCE {
+            self.go_on(Step::Waiting)?;
+            while *busy >= MAX_AT_ONCE {
+                if self.cancelled() {
+                    return Err(Stop::Cancelled);
+                }
+                let waited = manager.0.turn.wait_timeout(busy, LOOK);
+                busy = waited.unwrap_or_else(PoisonError::into_inner).0;
+            }
+            self.go_on(Step::Checking)?;
+        }
+        *busy += 1;
+        drop(busy);
+        Ok(Turn(manager.clone()))
+    }
+
     /// Takes the task off the list, or leaves why it failed on it. A text is
     /// told in Deckly's main window.
     fn end(&self, result: Result<String, Stop>) {
@@ -624,6 +673,7 @@ impl Running {
         prepare: impl FnOnce() -> Result<(), String>,
     ) -> Result<(), Trouble> {
         let host = self.host()?;
+        let _turn = self.turn()?;
         let before = self.manager.installed(&plugin.id);
         let mut allowed = source.authorize(plugin)?;
         let details = source.details(plugin).map_err(|problem| match problem {
