@@ -654,3 +654,12 @@ fn not_answering_the_question_removes_nothing() {
 mod missing;
 #[path = "updating.rs"]
 mod updating;
+
+#[test]
+fn a_problem_is_reported_in_the_browser() {
+    let mut rig = Rig::new();
+    rig.screen.open(COMMUNITY);
+    rig.click("Report a problem");
+    let address = "https://github.com/deckly-app/marketplace/issues/new/choose";
+    assert_eq!(rig.screen.window.link.as_deref(), Some(address));
+}

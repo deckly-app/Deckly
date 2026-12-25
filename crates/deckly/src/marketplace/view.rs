@@ -39,6 +39,9 @@ const CARD_HEIGHT: f32 = 226.0;
 const CARD_ART: f32 = 76.0;
 const GAP: f32 = 16.0;
 const MAX_QUERY_CHARS: usize = 200;
+/// Where the registry takes reports. The page also leads to the private way
+/// for security problems.
+const REPORT: &str = "https://github.com/deckly-app/marketplace/issues/new/choose";
 
 impl Window {
     pub(super) fn contents(&mut self, ui: &mut Ui) {
@@ -903,6 +906,14 @@ impl Window {
             if let Some(details) = details {
                 self.link(ui, icon::LIFEBUOY, "Support", &details.support_url);
             }
+            self.link(ui, icon::FLAG, "Report a problem", REPORT);
+            para(
+                ui,
+                "For a listing that breaks a rule or a security problem, which you can report \
+                 in private. If the plugin does not work, ask its publisher.",
+                11.0,
+                TEXT_DIM,
+            );
         });
     }
 
