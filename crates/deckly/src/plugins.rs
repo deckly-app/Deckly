@@ -10,7 +10,7 @@
 use crate::actions;
 use crate::os;
 use crate::render;
-use crate::runtime::{self, Msg, Repaint, Shared, State};
+use crate::runtime::{self, Msg, NOTICE_TIME, Repaint, Shared, State};
 use crate::secrets;
 use crate::store;
 use deckly_core::{DeviceKind, FeedbackMarks, KeyConfig, MarkStyle, Page};
@@ -496,6 +496,8 @@ pub fn start(
             repaint,
             face_icons: HashMap::new(),
             refused: HashSet::new(),
+            blocked: Vec::new(),
+            blocked_at: None,
         };
         worker.rebuild_catalog();
         while let Ok(event) = events.recv() {
@@ -544,6 +546,44 @@ struct Worker {
     /// Plugins whose settings were refused since their last start, to say
     /// so once in their log.
     refused: HashSet<String>,
+    /// The plugins that the notice about revoked versions names: ID, name
+    /// and reason.
+    blocked: Vec<(String, String, String)>,
+    /// When the last of them was stopped.
+    blocked_at: Option<Instant>,
+}
+
+/// Plugins that a notice about revoked versions names; more are counted.
+const MAX_BLOCKED_NAMES: usize = 5;
+/// Longest name or reason when a notice has several.
+const MAX_BLOCKED_CHARS: usize = 60;
+
+/// What the editor says about plugins (ID, name and reason) whose versions
+/// were revoked.
+fn blocked_notice(blocked: &[(String, String, String)]) -> String {
+    let what_to_do = "The Marketplace window lists what you can do, under Installed";
+    if let [(_, name, reason)] = blocked {
+        return format!(
+            "{name} was stopped: its version was revoked ({reason}). Its keys and settings stay. \
+             {what_to_do}"
+        );
+    }
+    let short = |text: &str| match text.char_indices().nth(MAX_BLOCKED_CHARS) {
+        Some((end, _)) => format!("{}…", text.get(..end).unwrap_or_default().trim_end()),
+        None => text.to_owned(),
+    };
+    let named = blocked.iter().take(MAX_BLOCKED_NAMES);
+    let named = named.map(|(_, name, why)| format!("{} ({})", short(name), short(why)));
+    let mut names = named.collect::<Vec<_>>().join(", ");
+    let more = blocked.len().saturating_sub(MAX_BLOCKED_NAMES);
+    if more > 0 {
+        names.push_str(&format!(" and {more} more"));
+    }
+    format!(
+        "{} plugins were stopped because their versions were revoked: {names}. Their keys and \
+         settings stay. {what_to_do}",
+        blocked.len()
+    )
 }
 
 /// Face icons kept decoded; more start the cache over.
@@ -559,13 +599,18 @@ impl Worker {
         match event {
             HostEvent::Changed => self.rebuild_catalog(),
             HostEvent::Blocked { plugin, reason } => {
+                // Several come one after another, and there is one notice.
+                let shown = self.blocked_at.is_some_and(|at| at.elapsed() < NOTICE_TIME);
+                if !shown {
+                    self.blocked.clear();
+                }
+                self.blocked_at = Some(Instant::now());
+                self.blocked.retain(|(id, ..)| *id != plugin);
                 let mut state = runtime::lock(&self.state);
                 let name = state.catalog.plugins.iter().find(|p| p.id == plugin);
-                let name = name.map_or(plugin, |p| p.name.clone());
-                state.notify(format!(
-                    "{name} was stopped: its version was revoked ({reason}). Its keys and \
-                     settings stay. The Marketplace window lists what you can do, under Installed"
-                ));
+                let name = name.map_or_else(|| plugin.clone(), |p| p.name.clone());
+                self.blocked.push((plugin, name, reason));
+                state.notify(blocked_notice(&self.blocked));
             }
             HostEvent::Started(id) => {
                 self.refused.remove(&id);
@@ -1586,6 +1631,8 @@ mod tests {
             repaint: Arc::new(|| {}),
             face_icons: HashMap::new(),
             refused: HashSet::new(),
+            blocked: Vec::new(),
+            blocked_at: None,
         };
         let key_settings = |w: &Worker| {
             let s = runtime::lock(&w.state);
@@ -1681,6 +1728,36 @@ mod tests {
         ] {
             assert!(!is_global_settings_name(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_notice_names_every_revoked_plugin_up_to_a_limit() {
+        let blocked = |n: usize| -> Vec<_> {
+            let one = |n| {
+                (
+                    format!("com.example.p{n}"),
+                    format!("P{n}"),
+                    "It is bad".into(),
+                )
+            };
+            (1..=n).map(one).collect()
+        };
+        let one = blocked_notice(&blocked(1));
+        assert!(one.starts_with("P1 was stopped: its version was revoked (It is bad)."));
+        let two = blocked_notice(&blocked(2));
+        assert!(two.starts_with("2 plugins were stopped"), "{two}");
+        assert!(
+            two.contains("P1 (It is bad), P2 (It is bad). Their keys"),
+            "{two}"
+        );
+        let many = blocked_notice(&blocked(1000));
+        assert!(many.contains("P5 (It is bad) and 995 more."), "{many}");
+        assert!(!many.contains("P6"), "{many}");
+        // However long the texts are.
+        let long: Vec<_> = (0..1000)
+            .map(|n| (n.to_string(), "ä".repeat(500), "ö".repeat(500)))
+            .collect();
+        assert!(blocked_notice(&long).chars().count() < 1000);
     }
 
     #[test]
