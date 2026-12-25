@@ -27,12 +27,6 @@ impl Rig {
     fn later(&self, hours: u64) {
         AHEAD.fetch_add(hours * 60 * 60, Ordering::Relaxed);
     }
-
-    fn installed_page(&mut self) -> String {
-        self.screen.window.select(None);
-        self.screen.window.view = View::Installed;
-        self.screen.settle()
-    }
 }
 
 #[test]
@@ -175,7 +169,7 @@ fn going_back_is_offered_only_to_what_is_not_revoked() {
     assert!(!rig.screen.open(TIMER).contains("Go back to"));
     // Nor done for somebody who asked before.
     let window = &rig.screen.window;
-    window.manager.roll_back(&rig.screen.ctx, &asked);
+    window.manager.roll_back(&asked);
     let why = rig.finish(TIMER).unwrap();
     assert!(why.contains("was revoked and is blocked"), "{why}");
     rig.is(TIMER, "0.0.2", Status::Running);
@@ -227,7 +221,7 @@ fn a_revoked_release_that_is_still_listed_is_not_offered() {
     // Not even for a window that still shows it.
     let source = rig.screen.window.source.clone().unwrap();
     let window = &rig.screen.window;
-    window.manager.install(&rig.screen.ctx, &source, &old);
+    window.manager.install(&source, &old);
     assert!(rig.finish(TIMER).is_some());
     rig.untouched();
 }
@@ -262,7 +256,7 @@ fn a_paused_plugin_says_why_and_its_copies_go_on() {
     let plugin = rig.screen.window.selected.clone().unwrap();
     let source = rig.screen.window.source.clone().unwrap();
     let window = &rig.screen.window;
-    window.manager.install(&rig.screen.ctx, &source, &plugin);
+    window.manager.install(&source, &plugin);
     assert!(rig.finish(TIMER).is_some());
     assert!(rig.host.plugins().is_empty());
 }
@@ -288,7 +282,7 @@ fn a_plugin_that_is_not_listed_any_more_still_gets_updates() {
     assert!(!offers_install(&rig.screen.open(TIMER)));
     let source = rig.screen.window.source.clone().unwrap();
     let window = &rig.screen.window;
-    window.manager.install(&rig.screen.ctx, &source, &plugin);
+    window.manager.install(&source, &plugin);
     assert!(rig.finish(TIMER).is_some());
     assert!(rig.host.plugins().is_empty());
 }
@@ -333,7 +327,7 @@ fn a_notice_does_not_wait_for_installs() {
     let window = &rig.screen.window;
     let index = window.index.clone().unwrap();
     for id in ids {
-        window.install(&rig.screen.ctx, index.get(id).unwrap());
+        window.install(index.get(id).unwrap());
     }
     let manager = window.manager.clone();
     let step = |id: &str| manager.task(id).map(|t| t.step);

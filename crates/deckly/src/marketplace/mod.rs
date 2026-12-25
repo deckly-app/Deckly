@@ -7,7 +7,8 @@
 //! packages from `download`; that goes on when the window closes. `updates`
 //! looks for revoked releases every few hours and for newer versions once a
 //! day, without a window; `review` says what one changes that needs the
-//! user's own yes. `missing` finds what the keys use and nothing here has.
+//! user's own yes. `update_all` updates many plugins after one question.
+//! `missing` finds what the keys use and nothing here has.
 //! This module holds the window's state.
 
 #[cfg(all(feature = "test-marketplace", not(debug_assertions)))]
@@ -21,10 +22,12 @@ mod manage;
 mod missing;
 mod review;
 mod source;
+mod update_all;
 mod updates;
 mod view;
 
 pub use listing::clean;
+pub use manage::Manager;
 pub use source::Source;
 pub use updates::Updates;
 
@@ -34,13 +37,14 @@ use deckly_catalog::{Badge, Details};
 use deckly_plugin_host::Host;
 use eframe::egui::{self, Color32, TextureHandle, TextureOptions};
 use listing::{Found, Index, Listed};
-use manage::{Also, Copy, Manager};
+use manage::{Also, Copy};
 use review::Concern;
 use source::{Done, Files, Job, Problem, Update};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use update_all::{Compared, Question};
 
 const SIZE: [f32; 2] = [1180.0, 800.0];
 const MIN_SIZE: [f32; 2] = [760.0, 520.0];
@@ -64,8 +68,6 @@ pub fn source() -> Option<Source> {
 #[derive(Default)]
 pub struct Marketplace {
     window: Option<Window>,
-    /// From the first opening on.
-    manager: Option<Manager>,
     keys_changed: bool,
 }
 
@@ -80,35 +82,20 @@ pub fn missing_plugins(state: &Shared, host: Option<&Host>, profiles: &[String])
 }
 
 impl Marketplace {
-    /// Opens the window, or brings it to the front. `host` and `state` are
-    /// Deckly's own, to manage its plugins with.
-    pub fn open(
-        &mut self,
-        ctx: &egui::Context,
-        host: &Option<Host>,
-        state: &Shared,
-        updates: &Updates,
-    ) {
+    /// Opens the window, or brings it to the front. `manager` outlives it.
+    pub fn open(&mut self, ctx: &egui::Context, manager: &Manager) {
         if self.window.is_some() {
             ctx.send_viewport_cmd_to(viewport_id(), egui::ViewportCommand::Focus);
         } else {
-            let manager = self
-                .manager
-                .get_or_insert_with(|| Manager::new(host.clone(), state.clone(), updates.clone()));
-            self.window = Some(Window::new(ctx, updates.source(), manager.clone()));
+            let source = manager.updates().source();
+            self.window = Some(Window::new(ctx, source, manager.clone()));
         }
     }
 
     /// Opens the window on what is missing on the keys. Nothing is installed
     /// or removed by that.
-    pub fn open_missing(
-        &mut self,
-        ctx: &egui::Context,
-        host: &Option<Host>,
-        state: &Shared,
-        updates: &Updates,
-    ) {
-        self.open(ctx, host, state, updates);
+    pub fn open_missing(&mut self, ctx: &egui::Context, manager: &Manager) {
+        self.open(ctx, manager);
         if let Some(window) = &mut self.window {
             window.select(None);
             window.view = View::Missing;
@@ -207,6 +194,8 @@ struct Window {
     /// A plugin to go back to an earlier version of, and whether its own
     /// settings go back with it.
     going_back: Option<(Copy, bool)>,
+    /// The question before many plugins are updated.
+    update_all: Option<Question>,
     /// What is missing on the keys, and what the user does about it.
     restore: view::Restore,
     /// Icons of installed plugins, by picture.
@@ -251,6 +240,7 @@ impl Window {
             removal: None,
             reviewed: None,
             going_back: None,
+            update_all: None,
             restore: Default::default(),
             copy_icons: HashMap::new(),
             source,
@@ -307,6 +297,7 @@ impl Window {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
+        self.compare_updates();
         while let Some(updates) = &self.updates {
             match updates.try_recv() {
                 Ok(update) => self.update(update),
@@ -356,8 +347,9 @@ impl Window {
 
     fn take(&mut self, update: Update) {
         let loaded = match update {
-            // Trying again must not take away what is already shown.
-            Update::Saved(saved) => saved.filter(|_| self.index.is_none()),
+            // Also when something is shown already: a check without the window
+            // may have saved a newer one, which the next answer calls known.
+            Update::Saved(saved) => saved,
             Update::Checked(result) => {
                 self.updates = None;
                 match result {
@@ -387,6 +379,10 @@ impl Window {
             let now = loaded.index.get(&asked.id);
             now.is_some_and(|now| now.available() && now.same_offer(asked))
         });
+        self.update_all = self
+            .update_all
+            .take()
+            .filter(|q| q.still_offered(&loaded.index));
         self.restore.still_offered(&loaded.index);
         let known = |key: &String| loaded.index.categories(true).any(|c| c.key == *key);
         self.category = self.category.take().filter(known);
@@ -492,7 +488,7 @@ impl Window {
 
     /// The user pressed Update for the version whose details the page
     /// shows. What needs a review is asked first.
-    fn ask_to_update(&mut self, ctx: &egui::Context, plugin: &Arc<Listed>) {
+    fn ask_to_update(&mut self, plugin: &Arc<Listed>) {
         let Some(copy) = self.copy_of(plugin).cloned() else {
             return;
         };
@@ -501,16 +497,74 @@ impl Window {
         };
         let concerns = self.manager.review(&copy, plugin, details);
         if concerns.is_empty() {
-            self.update_plugin(ctx, plugin, concerns);
+            self.update_plugin(plugin, concerns);
         } else {
             self.reviewed = Some((plugin.clone(), copy, concerns));
         }
     }
 
-    fn update_plugin(&self, ctx: &egui::Context, plugin: &Arc<Listed>, agreed: Vec<Concern>) {
+    fn update_plugin(&self, plugin: &Arc<Listed>, agreed: Vec<Concern>) {
         let ready = plugin.available() && self.blocked().is_none();
         if let Some(source) = self.source.as_ref().filter(|_| ready) {
-            self.manager.update(ctx, source, plugin, agreed);
+            self.manager.update(source, plugin, agreed);
+        }
+    }
+
+    /// The user pressed "Update all". What the new versions declare is
+    /// loaded and compared before they can say yes.
+    fn ask_to_update_all(&mut self, ctx: &egui::Context) {
+        let ready = self.source.as_ref().filter(|_| self.blocked().is_none());
+        let (Some(source), Some(index)) = (ready, &self.index) else {
+            return;
+        };
+        let question = Question::new(&self.copies, index, self.manager.updates());
+        match source.compare(ctx, question.plugins()) {
+            Ok(answers) => {
+                self.update_all = Some(Question {
+                    answers: Some(answers),
+                    ..question
+                });
+            }
+            Err(e) => {
+                let why = format!("Deckly cannot start this: {e}");
+                crate::runtime::lock(self.manager.state()).notify(why);
+            }
+        }
+    }
+
+    fn compare_updates(&mut self) {
+        let Some(question) = &mut self.update_all else {
+            return;
+        };
+        while let Some(answers) = &question.answers {
+            match answers.try_recv() {
+                Ok((at, details)) => {
+                    let Some(asked) = question.updates.get_mut(at) else {
+                        continue;
+                    };
+                    asked.compared = match details {
+                        Ok(details) => {
+                            let found = self.manager.review(&asked.copy, &asked.plugin, &details);
+                            match found.is_empty() {
+                                true => Compared::Same,
+                                false => Compared::Review,
+                            }
+                        }
+                        Err(_) => Compared::Unknown,
+                    };
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => question.compared_all(),
+            }
+        }
+    }
+
+    /// The user said yes to the question that is shown.
+    fn update_all(&mut self) {
+        let question = self.update_all.take().filter(Question::is_ready);
+        let ready = self.source.as_ref().filter(|_| self.blocked().is_none());
+        if let (Some(question), Some(source)) = (question, ready) {
+            self.manager.update_all(source, question.yes());
         }
     }
 
@@ -532,17 +586,17 @@ impl Window {
 
     /// The user pressed Install. A Community plugin needs their consent
     /// first.
-    fn ask_to_install(&mut self, ctx: &egui::Context, plugin: &Arc<Listed>) {
+    fn ask_to_install(&mut self, plugin: &Arc<Listed>) {
         match plugin.badge {
-            Badge::Deckly => self.install(ctx, plugin),
+            Badge::Deckly => self.install(plugin),
             Badge::Community => self.consent = Some(plugin.clone()),
         }
     }
 
-    fn install(&self, ctx: &egui::Context, plugin: &Arc<Listed>) {
+    fn install(&self, plugin: &Arc<Listed>) {
         let ready = plugin.installable() && self.blocked().is_none();
         if let Some(source) = self.source.as_ref().filter(|_| ready) {
-            self.manager.install(ctx, source, plugin);
+            self.manager.install(source, plugin);
         }
     }
 
@@ -619,6 +673,25 @@ impl Window {
         };
         self.icons.insert(image.sha256.clone(), slot);
         None
+    }
+}
+
+/// When updates were last looked for, in words.
+pub fn last_checked(updates: &Updates) -> String {
+    match updates.last() {
+        Some(at) => format!("Last checked {}", ago(SystemTime::now(), at)),
+        None => "Not checked yet".to_owned(),
+    }
+}
+
+/// How long ago something was, in words.
+fn ago(now: SystemTime, at: SystemTime) -> String {
+    let hours = now.duration_since(at).map_or(0, |d| d.as_secs() / 3600);
+    match hours {
+        0 => "less than an hour ago".into(),
+        1 => "an hour ago".into(),
+        2..48 => format!("{hours} hours ago"),
+        _ => format!("on {}", date(at)),
     }
 }
 

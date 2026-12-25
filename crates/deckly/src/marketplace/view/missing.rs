@@ -367,7 +367,7 @@ impl Window {
             self.restore.review.clear();
             self.restore.chosen.clear();
             for plugin in &review {
-                self.install(ui.ctx(), plugin);
+                self.install(plugin);
             }
         } else if cancel || modal {
             self.restore.review.clear();

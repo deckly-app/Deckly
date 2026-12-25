@@ -1,11 +1,18 @@
-//! Installs, updates, puts back, turns off and on, and removes plugins, each
-//! on a thread of its own. What runs belongs to Deckly and not to the window: closing the
-//! window changes nothing, and the next one shows how far it got.
+//! Installs, updates, puts back, turns off and on, and removes plugins. What
+//! runs belongs to Deckly and not to a window: closing the window changes
+//! nothing, and the next one shows how far it got.
+//!
+//! Installs and updates stand in one line. At most three threads work on it,
+//! so at most three releases are downloaded at a time, however long the line
+//! is, and one at a time is put in place. The line ends with Deckly: what was
+//! not put in place by then is simply not installed, and an update is offered
+//! again after the next start.
 
 use super::download::{self, Stop};
-use super::listing::{Listed, clean};
+use super::listing::{Index, Listed, clean};
 use super::review::{self, Concern};
 use super::source::{Problem, Source};
+use super::update_all::UpdateAll;
 use super::updates::{self, Updates};
 use crate::runtime::{self, Shared};
 use crate::{kept_settings, plugins, secrets};
@@ -13,19 +20,17 @@ use deckly_catalog::Details;
 use deckly_core::KeyConfig;
 use deckly_plugin_host::{Declared, Host, Origin, Provenance, Release, Status};
 use deckly_trust::Authorization;
-use eframe::egui::Context;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 /// How often a running download redraws the window.
 const REDRAW: Duration = Duration::from_millis(100);
-/// Releases that are downloaded and put in place at the same time.
-const MAX_AT_ONCE: usize = 3;
-/// How often one that waits for its turn looks whether it was cancelled.
-const LOOK: Duration = Duration::from_millis(100);
-/// How long a removal waits for the plugin's last messages to be handled.
+/// Releases that are downloaded at the same time.
+pub(super) const MAX_AT_ONCE: usize = 3;
+/// How long a removal waits for the plugin's last messages to be handled,
+/// and an install for the plugin's first one.
 const SETTLE: Duration = Duration::from_secs(5);
 
 /// A plugin on this computer, as the window shows it.
@@ -104,13 +109,15 @@ impl Copy {
 /// How far something got.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Step {
-    /// Others are downloaded first.
+    /// It stands in line; others are downloaded first.
     Waiting,
     /// Making sure that the catalog is current and lists the release.
     Checking,
     /// This many bytes are here.
     Downloading(u64),
-    /// The package is complete and is being unpacked.
+    /// The package is here, and another one is being put in place.
+    Ready,
+    /// The package is being unpacked.
     Unpacking,
     /// Past the point where it can be cancelled.
     Activating,
@@ -128,9 +135,25 @@ pub struct Task {
     pub agreed: Option<Vec<Concern>>,
     pub step: Step,
     pub cancelled: bool,
+    /// Whether "Update all" started it.
+    pub all: bool,
+    /// It stopped at something that the user has to look at first.
+    pub review: bool,
 }
 
 impl Task {
+    fn new(name: &str, plugin: Option<&Arc<Listed>>, step: Step) -> Self {
+        Self {
+            name: name.to_owned(),
+            plugin: plugin.cloned(),
+            agreed: None,
+            step,
+            cancelled: false,
+            all: false,
+            review: false,
+        }
+    }
+
     pub fn runs(&self) -> bool {
         !matches!(self.step, Step::Failed(_))
     }
@@ -138,7 +161,7 @@ impl Task {
     pub fn can_cancel(&self) -> bool {
         let early = matches!(
             self.step,
-            Step::Waiting | Step::Checking | Step::Downloading(_) | Step::Unpacking
+            Step::Waiting | Step::Checking | Step::Downloading(_) | Step::Ready | Step::Unpacking
         );
         early && !self.cancelled
     }
@@ -159,51 +182,81 @@ struct Inner {
     host: Option<Host>,
     state: Shared,
     updates: Updates,
+    repaint: runtime::Repaint,
     /// By plugin ID: at most one change at a time for each plugin.
     tasks: Mutex<BTreeMap<String, Task>>,
-    /// How many releases are being put in place.
-    busy: Mutex<usize>,
-    turn: Condvar,
+    line: Mutex<Line>,
+    /// Whether a release is being put in place.
+    placing: Mutex<bool>,
+    /// Somebody who waits for that has a reason to look again.
+    placed: Condvar,
+    /// The last "Update all", until the user dismisses it.
+    all: Mutex<Option<UpdateAll>>,
 }
 
-/// The right to download and put a release in place, until it is dropped.
-struct Turn(Manager);
+/// Installs and updates that wait for a thread, and the threads there are.
+#[derive(Default)]
+struct Line {
+    jobs: VecDeque<Job>,
+    workers: usize,
+}
 
-impl Drop for Turn {
+type Work = Box<dyn FnOnce(&Running) -> Result<String, Stop> + Send>;
+
+struct Job {
+    id: String,
+    all: bool,
+    work: Work,
+}
+
+/// The right to put a release in place, until it is dropped.
+struct Placing(Manager);
+
+impl Drop for Placing {
     fn drop(&mut self) {
-        *self.0.busy() -= 1;
-        self.0.0.turn.notify_one();
+        *lock(&self.0.0.placing) = false;
+        self.0.0.placed.notify_all();
     }
 }
 
 /// Ends its task, also when its thread ends without a result.
 struct Running {
     manager: Manager,
-    ctx: Context,
     id: String,
+    ended: bool,
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
-        // A task that ended well is gone already.
-        if let Some(task) = self.manager.tasks().get_mut(&self.id)
-            && task.runs()
-        {
-            task.step = Step::Failed("It stopped unexpectedly.".into());
+        if !self.ended {
+            let why = "It stopped unexpectedly.".into();
+            self.manager.end(&self.id, Err(Stop::Failed(why)));
         }
-        self.ctx.request_repaint();
     }
 }
 
+fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
+    value.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 impl Manager {
-    pub fn new(host: Option<Host>, state: Shared, updates: Updates) -> Self {
+    /// `repaint` shows the window again, if there is one.
+    pub fn new(
+        host: Option<Host>,
+        state: Shared,
+        updates: Updates,
+        repaint: runtime::Repaint,
+    ) -> Self {
         Self(Arc::new(Inner {
             host,
             state,
             updates,
+            repaint,
             tasks: Mutex::default(),
-            busy: Mutex::default(),
-            turn: Condvar::new(),
+            line: Mutex::default(),
+            placing: Mutex::default(),
+            placed: Condvar::new(),
+            all: Mutex::default(),
         }))
     }
 
@@ -216,11 +269,7 @@ impl Manager {
     }
 
     fn tasks(&self) -> MutexGuard<'_, BTreeMap<String, Task>> {
-        self.0.tasks.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn busy(&self) -> MutexGuard<'_, usize> {
-        self.0.busy.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.0.tasks)
     }
 
     pub fn task(&self, id: &str) -> Option<Task> {
@@ -336,25 +385,30 @@ impl Manager {
         plugins.into_iter().find(|p| p.id == id)?.kept
     }
 
-    /// Runs `work` for a plugin unless something runs for it already.
+    /// Puts a task on the list, unless something runs for the plugin already.
+    fn claim(&self, id: &str, task: Task) -> bool {
+        let mut tasks = self.tasks();
+        if tasks.get(id).is_some_and(Task::runs) {
+            return false;
+        }
+        tasks.insert(id.to_owned(), task);
+        true
+    }
+
+    /// Runs `work` for a plugin at once, unless something runs for it already.
     fn start(
         &self,
-        ctx: &Context,
         id: &str,
         task: Task,
         work: impl FnOnce(&Running) -> Result<String, Stop> + Send + 'static,
     ) {
-        {
-            let mut tasks = self.tasks();
-            if tasks.get(id).is_some_and(Task::runs) {
-                return;
-            }
-            tasks.insert(id.to_owned(), task);
+        if !self.claim(id, task) {
+            return;
         }
         let running = Running {
             manager: self.clone(),
-            ctx: ctx.clone(),
             id: id.to_owned(),
+            ended: false,
         };
         let spawned = std::thread::Builder::new()
             .name("deckly-plugin-change".into())
@@ -363,18 +417,115 @@ impl Manager {
                 running.end(result);
             });
         if let Err(e) = spawned {
-            self.set(id, Step::Failed(format!("Deckly cannot start this: {e}")));
+            self.end(id, Err(no_thread(&e)));
         }
     }
 
-    fn set(&self, id: &str, step: Step) {
-        if let Some(task) = self.tasks().get_mut(id) {
-            task.step = step;
+    /// The same for an install or update, which waits for its turn. What
+    /// belongs to "Update all" lets everything else go first.
+    fn line_up(
+        &self,
+        id: &str,
+        task: Task,
+        work: impl FnOnce(&Running) -> Result<String, Stop> + Send + 'static,
+    ) -> bool {
+        let all = task.all;
+        if !self.claim(id, task) {
+            return false;
         }
+        let mut line = lock(&self.0.line);
+        let first = line.jobs.iter().position(|job| job.all && !all);
+        let at = first.unwrap_or(line.jobs.len());
+        let job = Job {
+            id: id.to_owned(),
+            all,
+            work: Box::new(work),
+        };
+        line.jobs.insert(at, job);
+        if line.workers >= MAX_AT_ONCE {
+            return true;
+        }
+        let manager = self.clone();
+        let spawned = std::thread::Builder::new()
+            .name("deckly-plugin-install".into())
+            .spawn(move || manager.work());
+        match spawned {
+            Ok(_) => line.workers += 1,
+            // The others take over; without any, nobody would.
+            Err(e) if line.workers == 0 => {
+                let jobs = std::mem::take(&mut line.jobs);
+                drop(line);
+                for job in jobs {
+                    self.end(&job.id, Err(no_thread(&e)));
+                }
+            }
+            Err(_) => {}
+        }
+        true
+    }
+
+    /// What each thread of the line does until the line is empty.
+    fn work(self) {
+        let next = || {
+            let mut line = lock(&self.0.line);
+            let job = line.jobs.pop_front();
+            if job.is_none() {
+                line.workers = line.workers.saturating_sub(1);
+            }
+            job
+        };
+        while let Some(job) = next() {
+            let running = Running {
+                manager: self.clone(),
+                id: job.id,
+                ended: false,
+            };
+            let result = (job.work)(&running);
+            running.end(result);
+        }
+    }
+
+    /// Takes a task off the list, or leaves why it failed on it. A text is
+    /// told in Deckly's main window.
+    fn end(&self, id: &str, result: Result<String, Stop>) {
+        let ended = {
+            let mut tasks = self.tasks();
+            let Some(task) = tasks.get_mut(id) else {
+                return;
+            };
+            match &result {
+                Err(Stop::Failed(why)) => {
+                    task.step = Step::Failed(why.clone());
+                    task.clone()
+                }
+                _ => {
+                    let task = task.clone();
+                    tasks.remove(id);
+                    task
+                }
+            }
+        };
+        // Also an update that the user started from the plugin's page is one
+        // that "Update all" need not wait for or complain about any more.
+        let summary = ended.agreed.is_some().then(|| {
+            let mut all = lock(&self.0.all);
+            all.as_mut()?.ended(id, &result, ended.review)
+        });
+        let told = match result {
+            // One message for all of them, at the end.
+            _ if ended.all => summary.flatten().unwrap_or_default(),
+            Ok(text) => text,
+            Err(Stop::Cancelled) => String::new(),
+            Err(Stop::Failed(why)) => format!("{}: {why}", ended.name),
+        };
+        if !told.is_empty() {
+            runtime::lock(&self.0.state).notify(told);
+        }
+        (self.0.repaint)();
     }
 
     /// Shows a new step. An error when the user cancelled.
-    fn go_on(&self, ctx: &Context, id: &str, step: Step) -> Result<(), Stop> {
+    fn go_on(&self, id: &str, step: Step) -> Result<(), Stop> {
         let mut tasks = self.tasks();
         let task = tasks.get_mut(id).ok_or(Stop::Cancelled)?;
         if task.cancelled {
@@ -382,21 +533,15 @@ impl Manager {
         }
         task.step = step;
         drop(tasks);
-        ctx.request_repaint();
+        (self.0.repaint)();
         Ok(())
     }
 
     /// Installs the release that `plugin` shows. The user has agreed to it.
-    pub fn install(&self, ctx: &Context, source: &Source, plugin: &Arc<Listed>) {
-        let task = Task {
-            name: plugin.name.clone(),
-            plugin: Some(plugin.clone()),
-            agreed: None,
-            step: Step::Checking,
-            cancelled: false,
-        };
+    pub fn install(&self, source: &Source, plugin: &Arc<Listed>) {
+        let task = Task::new(&plugin.name, Some(plugin), Step::Waiting);
         let (source, plugin) = (source.clone(), plugin.clone());
-        self.start(ctx, &plugin.id.clone(), task, move |running| {
+        self.line_up(&plugin.id.clone(), task, move |running| {
             running.install(&source, &plugin)
         });
     }
@@ -404,31 +549,32 @@ impl Manager {
     /// Puts the release that `plugin` shows in the place of the installed
     /// one. The user asked for it and has agreed to `agreed`; anything else
     /// that needs a review stops it.
-    pub fn update(
+    pub fn update(&self, source: &Source, plugin: &Arc<Listed>, agreed: Vec<Concern>) {
+        self.line_up_update(source, plugin, agreed, false);
+    }
+
+    fn line_up_update(
         &self,
-        ctx: &Context,
         source: &Source,
         plugin: &Arc<Listed>,
         agreed: Vec<Concern>,
-    ) {
+        all: bool,
+    ) -> bool {
         let task = Task {
-            name: plugin.name.clone(),
-            plugin: Some(plugin.clone()),
             agreed: Some(agreed.clone()),
-            step: Step::Checking,
-            cancelled: false,
+            all,
+            ..Task::new(&plugin.name, Some(plugin), Step::Waiting)
         };
         let (source, plugin) = (source.clone(), plugin.clone());
-        self.start(ctx, &plugin.id.clone(), task, move |running| {
+        self.line_up(&plugin.id.clone(), task, move |running| {
             running.update(&source, &plugin, agreed)
-        });
+        })
     }
 
     /// Goes back to the version before the installed one.
-    pub fn roll_back(&self, ctx: &Context, copy: &Copy) {
+    pub fn roll_back(&self, copy: &Copy) {
         let copy = copy.clone();
         self.start(
-            ctx,
             &copy.id.clone(),
             change(&copy, "Going back"),
             move |running| running.roll_back(&copy),
@@ -437,16 +583,93 @@ impl Manager {
 
     /// Stops an install, unless the plugin is being put in place already.
     pub fn cancel(&self, id: &str) {
+        let waiting = {
+            let jobs = &mut lock(&self.0.line).jobs;
+            let at = jobs.iter().position(|job| job.id == id);
+            at.and_then(|at| jobs.remove(at)).is_some()
+        };
+        if waiting {
+            return self.end(id, Err(Stop::Cancelled));
+        }
         if let Some(task) = self.tasks().get_mut(id)
             && task.can_cancel()
         {
             task.cancelled = true;
         }
+        // Held for a moment, so that nobody looks at the task before the
+        // change and waits after the call.
+        drop(lock(&self.0.placing));
+        self.0.placed.notify_all();
     }
 
-    pub fn set_enabled(&self, ctx: &Context, copy: &Copy, enabled: bool) {
+    // ----- "Update all" --------------------------------------------------
+
+    /// The last "Update all", also a finished one.
+    pub fn all(&self) -> Option<UpdateAll> {
+        lock(&self.0.all).clone()
+    }
+
+    /// Starts what `all` has open, unless an earlier one is not done. The
+    /// user has confirmed it once for all of them; each one that turns out
+    /// to need a review stops there.
+    pub fn update_all(&self, source: &Source, all: UpdateAll) {
+        {
+            let mut now = lock(&self.0.all);
+            if now.as_ref().is_some_and(UpdateAll::runs) {
+                return;
+            }
+            *now = Some(all);
+        }
+        self.start_open(source);
+    }
+
+    fn start_open(&self, source: &Source) {
+        for plugin in self.all().iter().flat_map(UpdateAll::open) {
+            if !self.line_up_update(source, plugin, Vec::new(), true) {
+                let why = "Something else is changing this plugin right now.";
+                if let Some(all) = &mut *lock(&self.0.all) {
+                    all.ended(&plugin.id, &Err(why.into()), false);
+                }
+            }
+        }
+    }
+
+    /// Tries once more what has failed, with the releases that `index` has
+    /// now. What was updated stays as it is.
+    pub fn retry_failed(&self, source: &Source, index: &Index) {
+        let copies = self.copies();
+        if let Some(all) = &mut *lock(&self.0.all) {
+            all.reopen(|id| {
+                let copy = copies.iter().find(|c| c.id == id)?;
+                let now = index.get(id).filter(|now| copy.is_older_than(now))?;
+                Some((now.clone(), copy.version.clone()))
+            });
+        }
+        self.start_open(source);
+    }
+
+    /// Cancels what "Update all" has not put in place yet.
+    pub fn cancel_all(&self) {
+        // The last one first: otherwise each one that is cancelled makes
+        // room for the next.
+        let all = self.all();
+        let open: Vec<_> = all.iter().flat_map(UpdateAll::open).collect();
+        for plugin in open.into_iter().rev() {
+            self.cancel(&plugin.id);
+        }
+    }
+
+    /// Forgets a finished "Update all" and why its plugins failed.
+    pub fn dismiss_all(&self) {
+        let done = lock(&self.0.all).take_if(|all| !all.runs());
+        for entry in done.iter().flat_map(|all| &all.entries) {
+            self.dismiss(&entry.plugin.id);
+        }
+    }
+
+    pub fn set_enabled(&self, copy: &Copy, enabled: bool) {
         let doing = if enabled { "Turning on" } else { "Turning off" };
-        self.start(ctx, &copy.id, change(copy, doing), move |running| {
+        self.start(&copy.id, change(copy, doing), move |running| {
             let host = running.host()?;
             host.set_enabled(&running.id, enabled)
                 .map_err(|e| format!("It was not changed: {e}."))?;
@@ -456,10 +679,9 @@ impl Manager {
 
     /// Removes a plugin, and what `also` says of what this copy saved. Its
     /// keys stay in any case.
-    pub fn remove(&self, ctx: &Context, copy: &Copy, also: Also) {
+    pub fn remove(&self, copy: &Copy, also: Also) {
         let copy = copy.clone();
         self.start(
-            ctx,
             &copy.id.clone(),
             change(&copy, "Removing"),
             move |running| running.remove(&copy, also),
@@ -468,13 +690,11 @@ impl Manager {
 }
 
 fn change(copy: &Copy, doing: &'static str) -> Task {
-    Task {
-        name: copy.name.clone(),
-        plugin: None,
-        agreed: None,
-        step: Step::Changing(doing),
-        cancelled: false,
-    }
+    Task::new(&copy.name, None, Step::Changing(doing))
+}
+
+fn no_thread(e: &std::io::Error) -> Stop {
+    format!("Deckly cannot start this: {e}").into()
 }
 
 /// Why a release was not put in place.
@@ -501,63 +721,37 @@ impl Trouble {
 }
 
 impl Running {
+    fn end(mut self, result: Result<String, Stop>) {
+        self.ended = true;
+        self.manager.end(&self.id, result);
+    }
+
     fn host(&self) -> Result<&Host, String> {
         let host = self.manager.0.host.as_ref();
         host.ok_or_else(|| "Deckly could not start its plugins, so it cannot change them.".into())
     }
 
     fn go_on(&self, step: Step) -> Result<(), Stop> {
-        self.manager.go_on(&self.ctx, &self.id, step)
+        self.manager.go_on(&self.id, step)
     }
 
     fn cancelled(&self) -> bool {
         self.manager.task(&self.id).is_none_or(|t| t.cancelled)
     }
 
-    /// Waits until few enough others are being put in place.
-    fn turn(&self) -> Result<Turn, Stop> {
-        let manager = &self.manager;
-        let mut busy = manager.busy();
-        if *busy >= MAX_AT_ONCE {
-            self.go_on(Step::Waiting)?;
-            while *busy >= MAX_AT_ONCE {
-                if self.cancelled() {
-                    return Err(Stop::Cancelled);
-                }
-                let waited = manager.0.turn.wait_timeout(busy, LOOK);
-                busy = waited.unwrap_or_else(PoisonError::into_inner).0;
-            }
-            self.go_on(Step::Checking)?;
+    /// Waits until no other release is being put in place.
+    fn placing(&self) -> Result<Placing, Stop> {
+        let inner = &self.manager.0;
+        let busy = lock(&inner.placing);
+        let waits = |busy: &mut bool| *busy && !self.cancelled();
+        let waited = inner.placed.wait_while(busy, waits);
+        let mut busy = waited.unwrap_or_else(PoisonError::into_inner);
+        if self.cancelled() {
+            return Err(Stop::Cancelled);
         }
-        *busy += 1;
+        *busy = true;
         drop(busy);
-        Ok(Turn(manager.clone()))
-    }
-
-    /// Takes the task off the list, or leaves why it failed on it. A text is
-    /// told in Deckly's main window.
-    fn end(&self, result: Result<String, Stop>) {
-        let name = self.manager.task(&self.id).map(|t| t.name);
-        let name = name.unwrap_or_else(|| self.id.clone());
-        let told = match result {
-            Ok(text) => {
-                self.manager.tasks().remove(&self.id);
-                text
-            }
-            Err(Stop::Cancelled) => {
-                self.manager.tasks().remove(&self.id);
-                String::new()
-            }
-            Err(Stop::Failed(why)) => {
-                let told = format!("{name}: {why}");
-                self.manager.set(&self.id, Step::Failed(why));
-                told
-            }
-        };
-        if !told.is_empty() {
-            runtime::lock(&self.manager.0.state).notify(told);
-        }
-        self.ctx.request_repaint();
+        Ok(Placing(self.manager.clone()))
     }
 
     fn install(&self, source: &Source, plugin: &Listed) -> Result<String, Stop> {
@@ -608,9 +802,14 @@ impl Running {
                 let now = manager.compare(&copy.id, copy.declared(), new);
                 match review::not_agreed(&now, &agreed).is_empty() {
                     true => Ok(()),
-                    false => Err("it changes something that you have to look at first; \
-                                  open its page and review the update"
-                        .into()),
+                    false => {
+                        if let Some(task) = manager.tasks().get_mut(&copy.id) {
+                            task.review = true;
+                        }
+                        Err("it changes something that you have to look at first; \
+                             open its page and review the update"
+                            .into())
+                    }
                 }
             }
         };
@@ -662,6 +861,7 @@ impl Running {
                 }
             }
         };
+        let _placing = self.placing()?;
         host.roll_back(&copy.id, Box::new(approve))
             .map_err(|why| format!("Deckly did not go back to version {}: {why}.", kept.version))?;
         self.settle();
@@ -685,7 +885,7 @@ impl Running {
         prepare: impl FnOnce() -> Result<(), String>,
     ) -> Result<(), Trouble> {
         let host = self.host()?;
-        let _turn = self.turn()?;
+        self.go_on(Step::Checking)?;
         let before = self.manager.installed(&plugin.id);
         let mut allowed = authorize()?;
         let details = source.details(plugin).map_err(|problem| match problem {
@@ -718,8 +918,10 @@ impl Running {
             &mut file,
             &mut progress,
         )?;
+        self.go_on(Step::Ready)?;
+        let _placing = self.placing()?;
         self.go_on(Step::Unpacking)?;
-        // The download may have outlasted the catalog. A newer one can still
+        // The download and the wait may have outlasted the catalog. A newer one can still
         // list the very same package.
         if allowed.check().is_err() {
             allowed = authorize()?;
@@ -733,7 +935,7 @@ impl Running {
             declared: Some(declared.clone()),
         };
         prepare().map_err(Trouble::Because)?;
-        let (manager, ctx, id) = (self.manager.clone(), self.ctx.clone(), self.id.clone());
+        let (manager, id) = (self.manager.clone(), self.id.clone());
         let approve = move || {
             allowed
                 .check()
@@ -744,13 +946,30 @@ impl Running {
             review(&declared)?;
             // From here on it cannot be cancelled.
             manager
-                .go_on(&ctx, &id, Step::Activating)
+                .go_on(&id, Step::Activating)
                 .map_err(|_| "it was cancelled".to_owned())
         };
         match host.install_release(file, &release, Box::new(approve)) {
-            Ok(_) => Ok(()),
+            Ok(_) => {
+                self.started(host);
+                Ok(())
+            }
             Err(_) if self.cancelled() => Err(Stop::Cancelled.into()),
             Err(why) => Err(Trouble::Because(why)),
+        }
+    }
+
+    /// Waits for the first start of a plugin that was not here before; the
+    /// host waits for that of an update. The next one starts only then.
+    fn started(&self, host: &Host) {
+        let until = Instant::now() + SETTLE;
+        let starts = || {
+            let plugins = host.plugins();
+            let plugin = plugins.iter().find(|p| p.id == self.id);
+            plugin.is_some_and(|p| p.status == Status::Starting)
+        };
+        while starts() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 

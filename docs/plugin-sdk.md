@@ -429,7 +429,8 @@ Updates of one plugin and the way back (T21):
 
 - `marketplace/updates.rs` looks for updates once a day while
   Deckly runs, unless the user turned that off
-  (`check_plugin_updates` in the settings, a switch in the Installed view),
+  (`check_plugin_updates` in the settings, a switch in the Installed view
+  and in Preferences),
   and "Check now" or opening the window does it at any time. The time is
   kept in `updates.json` in the Marketplace's folder, so a restart does not
   look for updates again. The same signed catalog is also read for revoked
@@ -472,6 +473,36 @@ Updates of one plugin and the way back (T21):
 - Limits: what a newer version changed in its keys' settings, or outside
   Deckly, is not undone. If Deckly is stopped between the last steps of a
   second update, the older kept copy can be lost; the installed one is not.
+
+Many updates after one question (T22):
+
+- "Update all" in the Installed view (`marketplace/update_all.rs`) first
+  loads what each new release declares, three at a time, and compares it as
+  above. One question then lists what is updated, what needs a review by
+  itself, and what is left out with the reason: a version the user went back
+  from, a paused plugin, a release that does not work here, another
+  publisher, a revoked copy without a replacement, manual and kept copies,
+  development links. It says once that running plugins restart. Nothing that
+  needs a review is agreed to this way: each update compares again before
+  the download and before the files change, and ends as "to review".
+- Installs and updates stand in one line in `manage.rs`, whether they come
+  from "Update all" or from a plugin's page; the latter go first. At most
+  three threads work on the line, so at most three releases are downloaded
+  at a time. One release at a time is put in place, and the next one waits
+  until the plugin has answered. Going back waits for the same turn.
+- A failed update keeps its old version and the line goes on. Cancelling
+  drops what waits, downloads or is downloaded; the one that is being put in
+  place finishes. "Try failed again" takes only the failures, with the
+  releases of the current catalog. Updated, failed, cancelled, to review and
+  left out are kept apart.
+- The line and the last result belong to `Background`, not to a window, and
+  last until the user dismisses the result or Deckly ends. They are not
+  saved. When Deckly ends, what waits or downloads is dropped, the plugin
+  host undoes a replacement that was not finished, and the updates are on
+  offer after the next start. There is no list of old results.
+- Preferences > General > Plugin Updates has the daily check, when updates
+  were last looked for, and "Check Now" (`Updates::check_now`). It only
+  looks; there are no installs without a click.
 
 Revoked, paused and unlisted plugins (T19):
 

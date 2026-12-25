@@ -15,7 +15,7 @@ use semver::Version;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -146,7 +146,7 @@ impl Fixture {
 
     /// Newer releases of several plugins, one for each way an update can go,
     /// and one plugin for each thing that maintainers can decide later.
-    /// Needs the first twelve.
+    /// The numbered ones all get a plain update. Needs the first twelve.
     #[cfg_attr(test, allow(dead_code))]
     pub fn add_updates(&mut self) {
         let next = Version::new(0, 0, 2);
@@ -184,6 +184,10 @@ impl Fixture {
         self.add_release("com.example.dice", next, |new| {
             new.details.changelog = "Rolls the dice here and tells nobody.".into();
         });
+        let numbered = (12..self.catalog.listings.len()).map(|n| format!("com.example.number-{n}"));
+        for id in numbered.collect::<Vec<_>>() {
+            self.add_release(&id, Version::new(0, 0, 2), |_| {});
+        }
         let first = Version::new(0, 0, 1);
         self.revoke(
             "com.example.dice",
@@ -474,6 +478,8 @@ pub struct Server {
     at: SocketAddr,
     files: Arc<Mutex<HashMap<String, Serve>>>,
     stop: Arc<AtomicBool>,
+    /// How many it answers right now, and the most there have been.
+    busy: Arc<(AtomicUsize, AtomicUsize)>,
 }
 
 fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -487,16 +493,21 @@ impl Server {
             at: listener.local_addr()?,
             files: Arc::default(),
             stop: Arc::default(),
+            busy: Arc::default(),
         };
         let (files, stop) = (server.files.clone(), server.stop.clone());
+        let busy = server.busy.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 if stop.load(Ordering::Relaxed) {
                     return;
                 }
-                let (files, stop) = (files.clone(), stop.clone());
+                let (files, stop, busy) = (files.clone(), stop.clone(), busy.clone());
                 std::thread::spawn(move || {
+                    let now = busy.0.fetch_add(1, Ordering::SeqCst) + 1;
+                    busy.1.fetch_max(now, Ordering::SeqCst);
                     let _ = stream.and_then(|s| answer(s, &files, &stop));
+                    busy.0.fetch_sub(1, Ordering::SeqCst);
                 });
             }
         });
@@ -505,6 +516,12 @@ impl Server {
 
     pub fn address(&self) -> String {
         format!("http://{}", self.at)
+    }
+
+    /// The most downloads at the same time since this was last asked.
+    #[cfg_attr(not(all(test, unix)), allow(dead_code))]
+    pub fn most_at_once(&self) -> usize {
+        self.busy.1.swap(0, Ordering::SeqCst)
     }
 
     pub fn put(&self, path: &str, serve: Serve) {
@@ -557,8 +574,8 @@ fn answer(
     match serve {
         Serve::Slow(_, rate) => {
             for part in body.chunks((rate / 20).max(1)) {
-                stream.write_all(part)?;
                 std::thread::sleep(Duration::from_millis(50));
+                stream.write_all(part)?;
             }
             Ok(())
         }

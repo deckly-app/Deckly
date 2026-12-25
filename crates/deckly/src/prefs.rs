@@ -12,7 +12,7 @@ use crate::cropper::{Cropper, Purpose};
 use crate::fonts;
 use crate::image_editor::{self, Editor, ImageChoice, Mode, Selection};
 use crate::logo;
-use crate::marketplace::{clean, missing_plugins};
+use crate::marketplace::{Updates, clean, last_checked, missing_plugins};
 use crate::os::autostart;
 use crate::plugins;
 use crate::render::{self, Live, Renderer};
@@ -44,7 +44,10 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 
-const SIZE: Vec2 = vec2(740.0, 489.0);
+const SIZE: Vec2 = vec2(740.0, 541.0);
+/// The rows about plugin updates, which the official app does not have; what
+/// is below them has the measured places, moved down by this much.
+const PLUGIN_ROWS: f32 = 52.0;
 const ADVANCED_SIZE: Vec2 = vec2(400.0, 200.0);
 const STRIP_HEIGHT: f32 = 35.0;
 const APP_ICON_SIZE: f32 = 18.0;
@@ -84,6 +87,7 @@ pub struct Env<'a> {
     pub kind: DeviceKind,
     pub host: Option<&'a Host>,
     pub updater: &'a Updater,
+    pub plugin_updates: &'a Updates,
     pub video_setup: &'a mut crate::video_setup::VideoSetup,
 }
 
@@ -592,6 +596,8 @@ impl Preferences {
         label(ui, o, 61.0, 30.0, "Version:");
         value(ui, o, VALUE_X, 61.0, 30.0, env!("CARGO_PKG_VERSION"));
         self.updates(ui, o, env);
+        plugin_updates(ui, o, env.plugin_updates);
+        let o = o + vec2(0.0, PLUGIN_ROWS);
 
         label(ui, o, 91.0, 22.0, "Startup:");
         self.startup(ui, o, env);
@@ -3225,6 +3231,47 @@ fn at(o: Pos2, x: f32, y: f32, w: f32, h: f32) -> Rect {
 }
 
 /// A form label, right-aligned in the label column.
+/// Check now, the daily check, and when that was last done.
+pub(crate) fn plugin_updates(ui: &mut Ui, o: Pos2, updates: &Updates) {
+    label(ui, o, 91.0, 30.0, "Plugin Updates:");
+    if updates.source().is_none() {
+        let text = "This version of Deckly has no Marketplace to get them from.";
+        value_dim(ui, o, VALUE_X, 98.0, 470.0, text);
+        return;
+    }
+    let checking = updates.checking();
+    let text = if checking { "Checking…" } else { "Check Now" };
+    let rect = at(o, VALUE_X, 95.0, 100.0, 22.0);
+    if ui
+        .add_enabled_ui(!checking, |ui| button(ui, rect, text))
+        .inner
+        .on_hover_text("Read the Marketplace's catalog and count the newer versions")
+        .clicked()
+    {
+        updates.check_now();
+    }
+    let mut on = updates.enabled();
+    let r = at(o, VALUE_X + 116.0, 96.0, 250.0, 20.0);
+    if checkbox(ui, r, &mut on, "Look for plugin updates once a day")
+        .on_hover_text(
+            "Even when this is off, Deckly checks every few hours whether a plugin was revoked, \
+             to stop harmful ones",
+        )
+        .changed()
+    {
+        updates.set_enabled(on);
+    }
+    let last = last_checked(updates);
+    let (text, color) = match updates.failed() {
+        true => (
+            format!("The Marketplace could not be read. {last}."),
+            WARNING,
+        ),
+        false => (format!("{last}. Deckly installs none by itself."), TEXT_DIM),
+    };
+    wrapped(ui, o, VALUE_X, 121.0, 500.0, &text, color);
+}
+
 fn label(ui: &Ui, o: Pos2, y: f32, h: f32, text: &str) {
     let r = at(o, LABEL_X, y, LABEL_WIDTH, h);
     ui.painter().text(
@@ -3402,6 +3449,10 @@ fn combo(ui: &mut Ui, rect: Rect, id: &str, selected: &str, items: impl FnOnce(&
 mod tests {
     use super::*;
 
+    fn no_updates(state: &Shared) -> Updates {
+        Updates::new(None, state.clone(), std::sync::Arc::new(|| {}))
+    }
+
     #[test]
     fn typing_jumps_to_font_names() {
         let names: Vec<String> = ["Adwaita Sans", "Arial", "Cantarell", "Inter", "Iosevka"]
@@ -3562,6 +3613,7 @@ mod tests {
                                     kind: DeviceKind::Mk2,
                                     host: None,
                                     updater: &Updater::new(None, std::sync::Arc::new(|| {})),
+                                    plugin_updates: &no_updates(&state),
                                     video_setup: &mut Default::default(),
                                 },
                             );
@@ -3642,6 +3694,7 @@ mod tests {
                         kind: DeviceKind::Mk2,
                         host: None,
                         updater: &Updater::new(None, std::sync::Arc::new(|| {})),
+                        plugin_updates: &no_updates(state),
                         video_setup: &mut Default::default(),
                     };
                     match tab {

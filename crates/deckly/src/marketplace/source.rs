@@ -9,6 +9,7 @@
 
 use super::download::Route;
 use super::listing::{self, Index, Listed, this_host};
+use super::manage::MAX_AT_ONCE;
 use crate::prefs::shrink_to;
 use deckly_catalog::{Client, Details, Host, Image, Offer};
 use deckly_plugin_host::{Host as PluginHost, Revoked};
@@ -199,6 +200,34 @@ impl Source {
         loader.load(|client| client.details(&plugin.files()))
     }
 
+    /// The details of many releases, each with its place in `plugins`, a few
+    /// at a time. Ends early when nobody listens any more.
+    pub fn compare(
+        &self,
+        ctx: &Context,
+        plugins: Vec<Arc<Listed>>,
+    ) -> std::io::Result<Receiver<(usize, Result<Details, Problem>)>> {
+        let source = self.clone();
+        spawn("deckly-compare", ctx, move |send| {
+            let next = Mutex::new(plugins.iter().enumerate());
+            let take = || next.lock().unwrap_or_else(PoisonError::into_inner).next();
+            let work = || {
+                while let Some((at, plugin)) = take() {
+                    if !send((at, source.details(plugin))) {
+                        return;
+                    }
+                }
+            };
+            std::thread::scope(|threads| {
+                for _ in 1..MAX_AT_ONCE.min(plugins.len()) {
+                    // Without it the others do all of them.
+                    let _ = std::thread::Builder::new().spawn_scoped(threads, work);
+                }
+                work();
+            });
+        })
+    }
+
     fn refresh(&self) -> Result<Snapshot, Problem> {
         // The store refuses a second refresh meanwhile, and an install may
         // ask for one while the window loads.
@@ -247,7 +276,10 @@ impl Source {
         })?;
         self.by_newest(plugin, ask)
             .unwrap_or_else(|| Err("there is no current catalog".into()))
-            .map_err(|why| format!("The current catalog does not allow it: {why:.200}."))
+            .map_err(|why| {
+                let why = why.trim_end_matches('.');
+                format!("The current catalog does not allow it: {why:.200}.")
+            })
     }
 
     fn by_newest(&self, plugin: &Listed, ask: Ask) -> Option<Result<Authorization, String>> {
@@ -331,7 +363,7 @@ fn problem(offline: bool, error: String) -> Problem {
 fn spawn<T: Send + 'static>(
     name: &str,
     ctx: &Context,
-    work: impl FnOnce(&dyn Fn(T) -> bool) + Send + 'static,
+    work: impl FnOnce(&(dyn Fn(T) -> bool + Sync)) + Send + 'static,
 ) -> std::io::Result<Receiver<T>> {
     let (tx, rx) = channel();
     let ctx = ctx.clone();

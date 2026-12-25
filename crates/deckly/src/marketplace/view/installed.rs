@@ -24,6 +24,11 @@ pub(super) enum Pressed {
     /// Asks the Marketplace for its catalog.
     Check,
     CheckDaily(bool),
+    /// Asks before all updates.
+    UpdateAll,
+    CancelAll,
+    RetryFailed,
+    DismissAll,
     Cancel(String),
     Dismiss(String),
     Enable(Copy, bool),
@@ -41,11 +46,11 @@ impl Window {
     pub(super) fn pressed(&mut self, ctx: &egui::Context, pressed: Option<Pressed>) {
         match pressed {
             None => {}
-            Some(Pressed::Install(plugin)) => self.ask_to_install(ctx, &plugin),
-            Some(Pressed::Again(plugin)) => self.install(ctx, &plugin),
-            Some(Pressed::Update(plugin)) => self.ask_to_update(ctx, &plugin),
+            Some(Pressed::Install(plugin)) => self.ask_to_install(&plugin),
+            Some(Pressed::Again(plugin)) => self.install(&plugin),
+            Some(Pressed::Update(plugin)) => self.ask_to_update(&plugin),
             Some(Pressed::UpdateAgain(plugin, agreed)) => {
-                self.update_plugin(ctx, &plugin, agreed);
+                self.update_plugin(&plugin, agreed);
             }
             Some(Pressed::Open(plugin)) => self.select(Some(plugin)),
             Some(Pressed::GoBack(copy)) => {
@@ -55,9 +60,18 @@ impl Window {
             }
             Some(Pressed::Check) => self.reload(ctx),
             Some(Pressed::CheckDaily(on)) => self.manager.updates().set_enabled(on),
+            Some(Pressed::UpdateAll) => self.ask_to_update_all(ctx),
+            Some(Pressed::CancelAll) => self.manager.cancel_all(),
+            Some(Pressed::RetryFailed) => {
+                let ready = self.source.as_ref().filter(|_| self.blocked().is_none());
+                if let (Some(source), Some(index)) = (ready, &self.index) {
+                    self.manager.retry_failed(source, index);
+                }
+            }
+            Some(Pressed::DismissAll) => self.manager.dismiss_all(),
             Some(Pressed::Cancel(id)) => self.manager.cancel(&id),
             Some(Pressed::Dismiss(id)) => self.manager.dismiss(&id),
-            Some(Pressed::Enable(copy, on)) => self.manager.set_enabled(ctx, &copy, on),
+            Some(Pressed::Enable(copy, on)) => self.manager.set_enabled(&copy, on),
             Some(Pressed::Remove(copy)) => {
                 let keys = self.manager.keys_of(&copy.id);
                 self.removal = Some((copy, Also::default(), keys));
@@ -226,6 +240,7 @@ impl Window {
                 None => now.installable(),
             })?;
             Some(match (&task.agreed, now.same_offer(agreed)) {
+                (Some(_), _) if task.review => Pressed::Open(now.clone()),
                 (Some(yes), true) => Pressed::UpdateAgain(now.clone(), yes.clone()),
                 // What is new and what changes is on its page.
                 (Some(_), false) => Pressed::Open(now.clone()),
@@ -282,7 +297,14 @@ impl Window {
                     );
                     self.update_check(ui, &mut pressed);
                     ui.add_space(10.0);
+                    self.updates_panel(ui, &mut pressed);
+                    // Those are in the panel already.
+                    let all = self.manager.all();
+                    let told = |id: &str| all.as_ref().is_some_and(|all| all.get(id).is_some());
                     for (id, task) in &tasks {
+                        if task.agreed.is_some() && told(id) {
+                            continue;
+                        }
                         if !task.runs() {
                             self.failure(ui, id, task, &mut pressed);
                             ui.add_space(8.0);
@@ -349,11 +371,7 @@ impl Window {
             if button(ui, icon::ARROWS_CLOCKWISE, "Check now").clicked() {
                 *pressed = Some(Pressed::Check);
             }
-            let last = match updates.last() {
-                Some(at) => format!("Last checked {}", ago(SystemTime::now(), at)),
-                None => "Not checked yet".to_owned(),
-            };
-            ui.label(text(last, 12.0, TEXT_DIM));
+            ui.label(text(last_checked(updates), 12.0, TEXT_DIM));
         });
         match &self.problem {
             _ if self.updates.is_some() => {}
@@ -465,7 +483,9 @@ impl Window {
                 ui.allocate_ui_with_layout(room, layout, |ui| match task {
                     Some(task) => {
                         ui.label(text(step_text(task), 12.0, TEXT_DIM));
-                        ui.add(egui::Spinner::new().size(14.0).color(TEXT_DIM));
+                        if task.step != Step::Waiting {
+                            ui.add(egui::Spinner::new().size(14.0).color(TEXT_DIM));
+                        }
                     }
                     None => controls(ui, copy, pressed),
                 });
@@ -512,6 +532,7 @@ impl Window {
         self.removal_question(ui);
         self.review_question(ui);
         self.back_question(ui);
+        self.update_all_question(ui);
         self.missing_questions(ui);
     }
 
@@ -568,7 +589,7 @@ impl Window {
         });
         if update {
             self.reviewed = None;
-            self.update_plugin(ui.ctx(), &plugin, concerns);
+            self.update_plugin(&plugin, concerns);
         } else if cancel || modal {
             self.reviewed = None;
         }
@@ -655,7 +676,7 @@ impl Window {
         });
         if back {
             self.going_back = None;
-            self.manager.roll_back(ui.ctx(), &copy);
+            self.manager.roll_back(&copy);
         } else if cancel || modal {
             self.going_back = None;
         }
@@ -701,7 +722,7 @@ impl Window {
         });
         if install {
             self.consent = None;
-            self.install(ui.ctx(), &plugin);
+            self.install(&plugin);
         } else if cancel || modal {
             self.consent = None;
         }
@@ -771,7 +792,7 @@ impl Window {
             });
         });
         if remove {
-            self.manager.remove(ui.ctx(), &copy, also);
+            self.manager.remove(&copy, also);
         } else if !cancel && !modal {
             self.removal = Some((copy, also, keys));
         }
@@ -814,9 +835,13 @@ pub(super) fn dialog(ui: &Ui, id: &str, add: impl FnOnce(&mut Ui, ScrollArea)) -
         )
         .show(ui.ctx(), |ui| {
             ui.set_width((room.x - 100.0).clamp(240.0, 460.0));
+            // The least too: otherwise a dialog that gets more content keeps
+            // the height that it had with less.
+            let height = (room.y - 230.0).max(80.0);
             let scroll = ScrollArea::vertical()
                 .auto_shrink([false, true])
-                .max_height((room.y - 230.0).max(80.0));
+                .min_scrolled_height(height)
+                .max_height(height);
             add(ui, scroll);
         });
     modal.should_close()
@@ -930,22 +955,17 @@ fn show(ui: &mut Ui, concern: &Concern) {
     }
 }
 
-/// How long ago something was, in words.
-pub(in crate::marketplace) fn ago(now: SystemTime, at: SystemTime) -> String {
-    let hours = now.duration_since(at).map_or(0, |d| d.as_secs() / 3600);
-    match hours {
-        0 => "less than an hour ago".into(),
-        1 => "an hour ago".into(),
-        2..48 => format!("{hours} hours ago"),
-        _ => format!("on {}", date(at)),
-    }
-}
-
 pub(super) fn install_button(ui: &mut Ui, label: &str, spoken: &str, enabled: bool) -> Response {
     main_button(ui, icon::DOWNLOAD_SIMPLE, label, spoken, enabled)
 }
 
-fn main_button(ui: &mut Ui, glyph: &str, label: &str, spoken: &str, enabled: bool) -> Response {
+pub(super) fn main_button(
+    ui: &mut Ui,
+    glyph: &str,
+    label: &str,
+    spoken: &str,
+    enabled: bool,
+) -> Response {
     let content = format!("{glyph}  {label}");
     let r = ui.add_enabled(
         enabled,
@@ -974,6 +994,7 @@ fn step_text(task: &Task) -> String {
             let size = task.plugin.as_ref().and_then(|p| p.download).unwrap_or(0);
             format!("Downloading, {} of {}", size_text(*done), size_text(size))
         }
+        Step::Ready => "Downloaded, waiting for another plugin".into(),
         Step::Unpacking => "Unpacking".into(),
         Step::Activating => "Installing".into(),
         Step::Changing(what) => (*what).into(),
