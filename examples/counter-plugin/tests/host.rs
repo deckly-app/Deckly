@@ -68,6 +68,7 @@ fn start_with(root: &Path, dev: Option<DevConfig>) -> (Host, Receiver<HostEvent>
                 font: String::new(),
             },
             dev,
+            revoked: None,
         },
         events,
     )

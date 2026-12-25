@@ -18,6 +18,8 @@
 //! ones, Sample Translator needs a review, and Sample Captions does not
 //! start any more. Install the old versions, then swap the two folders and
 //! press "Check now". Serve only after both are written, as above.
+//! It also revokes version 0.0.1 of Sample Dice, pauses the plugin with the
+//! long name, no longer lists Sample Clock and advises against Sample Score.
 //!
 //! Rename `/tmp/market/host` to take the Marketplace offline. A second number
 //! says how many days ago the catalog was issued. Every run signs with new

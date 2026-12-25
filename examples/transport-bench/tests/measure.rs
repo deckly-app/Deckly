@@ -116,6 +116,7 @@ fn start(kind: Kind) -> Result<(Host, Receiver<HostEvent>, PathBuf), String> {
                 font: String::new(),
             },
             dev: None,
+            revoked: None,
         },
         events,
     )
