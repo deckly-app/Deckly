@@ -219,7 +219,7 @@ fn measure_a_queue_of_120_updates() {
         rig.screen.window.view = View::Discover;
         rig.screen.settle();
         let discover = still(&mut rig);
-        rig.installed_page();
+        rig.updates_page();
         rig.screen.size.y = 1400.0;
         let (compare, _) = timed(|| rig.ask());
         rig.click(&format!("  Update {COUNT} plugins"));

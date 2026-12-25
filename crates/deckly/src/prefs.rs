@@ -48,6 +48,8 @@ const SIZE: Vec2 = vec2(740.0, 541.0);
 /// The rows about plugin updates, which the official app does not have; what
 /// is below them has the measured places, moved down by this much.
 const PLUGIN_ROWS: f32 = 52.0;
+/// One more of them, and as much more height, where there is a Marketplace.
+const MARKETPLACE_ROW: f32 = 25.0;
 const ADVANCED_SIZE: Vec2 = vec2(400.0, 200.0);
 const STRIP_HEIGHT: f32 = 35.0;
 const APP_ICON_SIZE: f32 = 18.0;
@@ -384,11 +386,12 @@ impl Preferences {
             self.job_dialog(ctx, env);
             return;
         }
+        let size = SIZE + vec2(0.0, marketplace_row(env.plugin_updates));
         let builder = egui::ViewportBuilder::default()
             .with_title("Preferences - Deckly")
             .with_icon(logo::window_icon())
-            .with_inner_size(SIZE)
-            .with_min_inner_size(SIZE)
+            .with_inner_size(size)
+            .with_min_inner_size(size)
             .with_resizable(false)
             .with_maximize_button(false)
             .with_minimize_button(false);
@@ -597,7 +600,7 @@ impl Preferences {
         value(ui, o, VALUE_X, 61.0, 30.0, env!("CARGO_PKG_VERSION"));
         self.updates(ui, o, env);
         plugin_updates(ui, o, env.plugin_updates);
-        let o = o + vec2(0.0, PLUGIN_ROWS);
+        let o = o + vec2(0.0, PLUGIN_ROWS + marketplace_row(env.plugin_updates));
 
         label(ui, o, 91.0, 22.0, "Startup:");
         self.startup(ui, o, env);
@@ -944,9 +947,15 @@ impl Preferences {
         };
         let (state, host) = (env.state.clone(), env.host.cloned());
         let runtime = env.runtime.clone();
-        transfer::start(&self.job, ctx, "Restoring the backup", move |progress| {
-            let done = backup::restore(&path, &state, host.as_ref(), &runtime, progress);
-            finished("Restore failed", done)
+        transfer::start(&self.job, ctx, "Reading the backup", move |progress| {
+            match backup::open(&path) {
+                // Without plugins there is nothing to ask.
+                Ok(backup) if backup.plugins.is_empty() || host.is_none() => {
+                    restore(backup, true, &state, host.as_ref(), &runtime, progress)
+                }
+                Ok(backup) => Job::Restore(Box::new(backup)),
+                Err(e) => finished("Restore failed", Err(e)),
+            }
         });
     }
 
@@ -977,6 +986,7 @@ impl Preferences {
         let mut close = false;
         let mut import = false;
         let mut find = false;
+        let mut with_plugins = None;
         let job = self.job.clone();
         let mut job = match job.lock() {
             Ok(job) => job,
@@ -1026,6 +1036,11 @@ impl Preferences {
                     if ready > 0 {
                         let text = transfer::count(ready, "plugin");
                         ui.checkbox(&mut self.import_plugins, text);
+                        let ready = scan.plugins.iter().filter(|p| p.kind == PluginKind::Ready);
+                        let names: Vec<String> = ready.map(|p| clean(&p.name)).collect();
+                        egui::ScrollArea::vertical()
+                            .max_height(80.0)
+                            .show(ui, |ui| ui.small(names.join(", ")));
                     }
                     let installed = scan.count(PluginKind::Installed);
                     if installed > 0 {
@@ -1051,6 +1066,12 @@ impl Preferences {
                     });
                 });
             }
+            Job::Restore(backup) => match restore_question(ctx, &backup.plugins, env.host) {
+                Some(Restore::Cancel) => close = true,
+                Some(Restore::All) => with_plugins = Some(true),
+                Some(Restore::WithoutPlugins) => with_plugins = Some(false),
+                None => {}
+            },
             Job::Done(summary) => {
                 egui::Modal::new(egui::Id::new("job-done")).show(ctx, |ui| {
                     ui.set_width(520.0);
@@ -1084,6 +1105,16 @@ impl Preferences {
         self.find_missing |= find;
         if close || find {
             *job = Job::Idle;
+        } else if let Some(plugins) = with_plugins {
+            let taken = std::mem::take(&mut *job);
+            drop(job);
+            if let Job::Restore(backup) = taken {
+                let (state, host) = (env.state.clone(), env.host.cloned());
+                let runtime = env.runtime.clone();
+                transfer::start(&self.job, ctx, "Restoring the backup", move |progress| {
+                    restore(*backup, plugins, &state, host.as_ref(), &runtime, progress)
+                });
+            }
         } else if import {
             let taken = std::mem::take(&mut *job);
             drop(job);
@@ -2387,6 +2418,84 @@ fn set_global_wallpaper(env: &mut Env<'_>, wallpaper: Option<Wallpaper>, save: b
     let _ = env.runtime.send(Msg::Settings);
 }
 
+fn restore(
+    backup: backup::Backup,
+    plugins: bool,
+    state: &Shared,
+    host: Option<&Host>,
+    runtime: &Sender<Msg>,
+    progress: &transfer::Progress,
+) -> Job {
+    let done = backup::restore(backup, plugins, state, host, runtime, progress);
+    finished("Restore failed", done)
+}
+
+/// What the user wants of a backup that has plugins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Restore {
+    Cancel,
+    WithoutPlugins,
+    All,
+}
+
+/// Names the plugins in a backup before any of them is installed.
+fn restore_question(
+    ctx: &egui::Context,
+    plugins: &[backup::Packed],
+    host: Option<&Host>,
+) -> Option<Restore> {
+    let installed = host.map(Host::plugins).unwrap_or_default();
+    let mut answer = None;
+    egui::Modal::new(egui::Id::new("job-restore")).show(ctx, |ui| {
+        ui.set_width(460.0);
+        ui.heading(format!(
+            "Install {} from the backup?",
+            transfer::count(plugins.len(), "plugin")
+        ));
+        ui.add_space(8.0);
+        ui.label(
+            "Plugins are programs and run with all the rights of your user account. Install \
+             these only if you trust the file and where it comes from.",
+        );
+        ui.add_space(8.0);
+        egui::ScrollArea::vertical()
+            .max_height(220.0)
+            .show(ui, |ui| {
+                for plugin in plugins {
+                    ui.label(format!("{} {}", plugin.name, plugin.version).trim_end());
+                    let here = installed.iter().find(|p| p.id == plugin.id);
+                    ui.small(match here.map(|p| &p.manifest) {
+                        Some(Some(m)) => {
+                            format!("{}, replaces version {}", plugin.id, clean(&m.version))
+                        }
+                        Some(None) => format!("{}, replaces the installed copy", plugin.id),
+                        None => plugin.id.clone(),
+                    });
+                    ui.add_space(4.0);
+                }
+            });
+        ui.add_space(8.0);
+        ui.label(
+            "Profiles, key pictures and settings are restored either way. Keys of a plugin \
+             that is not installed stay as they are.",
+        );
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            let buttons = [
+                ("Cancel", Restore::Cancel),
+                ("Restore Without Plugins", Restore::WithoutPlugins),
+                ("Restore and Install Plugins", Restore::All),
+            ];
+            for (label, choice) in buttons {
+                if ui.button(label).clicked() {
+                    answer = Some(choice);
+                }
+            }
+        });
+    });
+    answer
+}
+
 fn finished(failed: &str, result: Result<Summary, String>) -> Job {
     Job::Done(result.unwrap_or_else(|e| Summary {
         title: failed.to_owned(),
@@ -3231,7 +3340,12 @@ fn at(o: Pos2, x: f32, y: f32, w: f32, h: f32) -> Rect {
 }
 
 /// A form label, right-aligned in the label column.
-/// Check now, the daily check, and when that was last done.
+fn marketplace_row(updates: &Updates) -> f32 {
+    updates.source().map_or(0.0, |_| MARKETPLACE_ROW)
+}
+
+/// Check now, what happens by itself, the cache of the Marketplace, and when
+/// updates were last looked for.
 pub(crate) fn plugin_updates(ui: &mut Ui, o: Pos2, updates: &Updates) {
     label(ui, o, 91.0, 30.0, "Plugin Updates:");
     if updates.source().is_none() {
@@ -3261,6 +3375,40 @@ pub(crate) fn plugin_updates(ui: &mut Ui, o: Pos2, updates: &Updates) {
     {
         updates.set_enabled(on);
     }
+    let rect = at(o, VALUE_X + 380.0, 95.0, 100.0, 22.0);
+    if button(ui, rect, "Clear Cache")
+        .on_hover_text(
+            "Delete the descriptions and pictures saved from the Marketplace. They are loaded \
+             again when they are shown. Your plugins, their settings and the list of revoked \
+             versions stay.",
+        )
+        .clicked()
+    {
+        updates.clear_cache();
+    }
+    let mut on = updates.notifies();
+    let r = at(o, VALUE_X, 121.0, 180.0, 20.0);
+    if checkbox(ui, r, &mut on, "Notify me about updates")
+        .on_hover_text(
+            "Shows a notice in Deckly's window once for each new version. The Plugins panel \
+             counts them in any case, and you always hear of a plugin that was revoked.",
+        )
+        .changed()
+    {
+        updates.set_notifies(on);
+    }
+    let mut on = updates.keeps_previous();
+    let r = at(o, VALUE_X + 200.0, 121.0, 250.0, 20.0);
+    if checkbox(ui, r, &mut on, "Keep the previous version")
+        .on_hover_text(
+            "After an update you can go back to the version before. When this is off, the next \
+             update of a plugin deletes that version once the new one works. If an update \
+             fails, the version before comes back in any case.",
+        )
+        .changed()
+    {
+        updates.set_keeps_previous(on);
+    }
     let last = last_checked(updates);
     let (text, color) = match updates.failed() {
         true => (
@@ -3269,7 +3417,7 @@ pub(crate) fn plugin_updates(ui: &mut Ui, o: Pos2, updates: &Updates) {
         ),
         false => (format!("{last}. Deckly installs none by itself."), TEXT_DIM),
     };
-    wrapped(ui, o, VALUE_X, 121.0, 500.0, &text, color);
+    wrapped(ui, o, VALUE_X, 121.0 + MARKETPLACE_ROW, 500.0, &text, color);
 }
 
 fn label(ui: &Ui, o: Pos2, y: f32, h: f32, text: &str) {
@@ -3712,6 +3860,61 @@ mod tests {
         shapes.iter().any(
             |shape| matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text().contains(text)),
         )
+    }
+
+    #[test]
+    fn a_backup_names_its_plugins_before_it_installs_them() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let plugins: Vec<backup::Packed> = (0..3)
+            .map(|n| backup::Packed {
+                id: format!("com.example.p{n}"),
+                name: format!("Plugin {n}"),
+                version: "1.0".into(),
+            })
+            .collect();
+        let pass = |events| {
+            let mut answer = None;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SIZE)),
+                    events,
+                    ..Default::default()
+                },
+                |ui| answer = restore_question(ui.ctx(), &plugins, None),
+            );
+            output.textures_delta.clear();
+            (output.shapes, answer)
+        };
+        for (label, wanted) in [
+            ("Cancel", Restore::Cancel),
+            ("Restore Without Plugins", Restore::WithoutPlugins),
+            ("Restore and Install Plugins", Restore::All),
+        ] {
+            for _ in 0..3 {
+                assert_eq!(pass(vec![]).1, None);
+            }
+            let (shapes, _) = pass(vec![]);
+            for text in [
+                "Install 3 plugins from the backup?",
+                "Plugin 0 1.0",
+                "com.example.p2",
+                "all the rights of your user account",
+                "stay as they are",
+            ] {
+                assert!(says(&shapes, text), "{text}");
+            }
+            let at = text_rect(&shapes, label).center();
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            pass(vec![egui::Event::PointerMoved(at)]);
+            pass(vec![button(true)]);
+            assert_eq!(pass(vec![button(false)]).1, Some(wanted));
+        }
     }
 
     #[test]

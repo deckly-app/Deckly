@@ -477,6 +477,8 @@ pub enum Serve {
     Redirect(String),
     Elsewhere(String),
     Missing,
+    /// This status, with a page that says so.
+    Error(&'static str),
     /// Promises more than it sends.
     Broken(Vec<u8>),
     /// Without a length and without an end.
@@ -492,6 +494,8 @@ pub struct Server {
     stop: Arc<AtomicBool>,
     /// How many it answers right now, and the most there have been.
     busy: Arc<(AtomicUsize, AtomicUsize)>,
+    /// The first requests, word for word.
+    asked: Arc<Mutex<Vec<String>>>,
 }
 
 fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -506,19 +510,21 @@ impl Server {
             files: Arc::default(),
             stop: Arc::default(),
             busy: Arc::default(),
+            asked: Arc::default(),
         };
         let (files, stop) = (server.files.clone(), server.stop.clone());
-        let busy = server.busy.clone();
+        let (busy, asked) = (server.busy.clone(), server.asked.clone());
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 if stop.load(Ordering::Relaxed) {
                     return;
                 }
                 let (files, stop, busy) = (files.clone(), stop.clone(), busy.clone());
+                let asked = asked.clone();
                 std::thread::spawn(move || {
                     let now = busy.0.fetch_add(1, Ordering::SeqCst) + 1;
                     busy.1.fetch_max(now, Ordering::SeqCst);
-                    let _ = stream.and_then(|s| answer(s, &files, &stop));
+                    let _ = stream.and_then(|s| answer(s, &files, &asked, &stop));
                     busy.0.fetch_sub(1, Ordering::SeqCst);
                 });
             }
@@ -536,6 +542,11 @@ impl Server {
         self.busy.1.swap(0, Ordering::SeqCst)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn asked(&self) -> Vec<String> {
+        lock(&self.asked).clone()
+    }
+
     pub fn put(&self, path: &str, serve: Serve) {
         lock(&self.files).insert(path.to_owned(), serve);
     }
@@ -551,6 +562,7 @@ impl Drop for Server {
 fn answer(
     mut stream: TcpStream,
     files: &Mutex<HashMap<String, Serve>>,
+    requests: &Mutex<Vec<String>>,
     stop: &AtomicBool,
 ) -> std::io::Result<()> {
     let mut asked = Vec::new();
@@ -562,6 +574,12 @@ fn answer(
         asked.extend(byte);
     }
     let asked = String::from_utf8_lossy(&asked).into_owned();
+    {
+        let mut requests = lock(requests);
+        if requests.len() < 1000 {
+            requests.push(asked.clone());
+        }
+    }
     let path = asked.split(' ').nth(1).unwrap_or_default();
     let here = stream.local_addr()?;
     let serve = lock(files).get(path).cloned().unwrap_or(Serve::Missing);
@@ -573,6 +591,11 @@ fn answer(
         Serve::Redirect(path) => (to(format!("http://{here}{path}")), &[][..]),
         Serve::Elsewhere(place) => (to(place.clone()), &[][..]),
         Serve::Missing => ("404 Not Found\r\nContent-Length: 0".into(), &[][..]),
+        Serve::Error(status) => {
+            let page = b"<h1>error</h1>";
+            let head = format!("{status}\r\nContent-Length: {}", page.len());
+            (head, &page[..])
+        }
         Serve::Broken(b) => (format!("200 OK\r\nContent-Length: {}", b.len() + 1), &b[..]),
         Serve::Endless => ("200 OK".into(), &[][..]),
         Serve::Silent => {

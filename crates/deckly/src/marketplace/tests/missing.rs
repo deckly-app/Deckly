@@ -388,7 +388,8 @@ fn a_restored_backup_offers_its_missing_plugins() {
     assert!(import.missing().is_empty());
     let (runtime, _inbox) = std::sync::mpsc::channel();
     let (state, host) = (&import.rig.state, Some(&import.rig.host));
-    let done = backup::restore(&file, state, host, &runtime, &progress).unwrap();
+    let backup = backup::open(&file).unwrap();
+    let done = backup::restore(backup, true, state, host, &runtime, &progress).unwrap();
     assert_eq!(done.profiles, [import.profile.id.clone()]);
     assert_eq!(missing_plugins(state, host, &done.profiles), 5);
     import.rig.untouched();

@@ -1,5 +1,5 @@
 //! "Update all": what is on offer, the question before it, and how far it
-//! got, at the top of the installed plugins.
+//! got, at the top of the updates.
 
 use super::installed::{Pressed, dialog, main_button, progress, strip};
 use super::*;

@@ -49,7 +49,7 @@ impl Rig {
         }
         self.publish();
         self.check_now();
-        self.installed_page();
+        self.updates_page();
     }
 
     /// Presses "Update all" and waits for what the question says.
@@ -245,7 +245,7 @@ fn what_is_not_part_of_it_is_named_and_stays_as_it_is() {
     rig.check_now();
     // High enough for the whole list.
     rig.screen.size.y = 2600.0;
-    let texts = rig.installed_page();
+    let texts = rig.updates_page();
     // With the two to review, and without the one the user went back from.
     assert_has(&texts, &["4 updates are available"]);
 
@@ -311,7 +311,7 @@ fn a_failure_does_not_stop_the_others_and_only_failures_are_tried_again() {
     rig.publish();
     rig.put(SCORE, "0.0.2", |_| Serve::Missing);
     rig.check_now();
-    rig.installed_page();
+    rig.updates_page();
     rig.update_all(5);
     let all = rig.all_done();
     assert_eq!(all.summary(), "3 updated, 2 failed");
@@ -492,7 +492,7 @@ fn it_goes_on_without_the_window_and_the_next_one_shows_the_result() {
     let reopen = |rig: &mut Rig| {
         rig.screen = Screen::with(source.clone(), manager.clone());
         rig.screen.size = vec2(1180.0, 1400.0);
-        rig.installed_page()
+        rig.updates_page()
     };
     rig.downloading(DICE);
     assert_has(&reopen(&mut rig), &["Updating, ", "of 3 done"]);
@@ -560,7 +560,7 @@ fn a_stop_of_deckly_leaves_whole_versions_and_the_updates_on_offer() {
         rig.is(id, "0.0.1", Status::Running);
     }
     assert!(rig.screen.window.manager.all().is_none());
-    assert_has(&rig.installed_page(), &["4 updates are available"]);
+    assert_has(&rig.updates_page(), &["4 updates are available"]);
     // Only for this test: a Deckly that ended has no threads.
     before.cancel_all();
     wait("the old line", || !before.all().unwrap().runs());
@@ -606,6 +606,28 @@ fn preferences_look_for_updates_now_and_once_a_day() {
         "Last checked less than an hour ago",
     ];
     assert_has(&draw(&updates, Vec::new()), &wanted);
+
+    // The other choices, and back.
+    let wanted = [
+        "Notify me about updates",
+        "Keep the previous version",
+        "Clear Cache",
+    ];
+    assert_has(&draw(&updates, Vec::new()), &wanted);
+    for on in [false, true] {
+        press(&updates, pos2(232.0, 131.0));
+        press(&updates, pos2(432.0, 131.0));
+        let settings = &runtime::lock(&rig.state).settings;
+        assert_eq!(settings.notify_plugin_updates, on);
+        assert_eq!(settings.keep_previous_plugins, on);
+        assert!(settings.check_plugin_updates);
+    }
+    let files = rig.market.dir.path().join("files");
+    let count = || std::fs::read_dir(&files).unwrap().count();
+    assert!(count() > 0);
+    press(&updates, pos2(650.0, 106.0));
+    wait("the end of it", || rig.told().contains("cache was cleared"));
+    assert_eq!(count(), 0);
 
     // The daily check can be turned off, and asking works all the same.
     press(&updates, pos2(350.0, 106.0));

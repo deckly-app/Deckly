@@ -421,7 +421,8 @@ Install records and saved settings by origin (T18):
   stay in the secret store, and its global settings on disk and in backups.
 - A backup holds the global settings of every origin, under the same names,
   and no secrets or record of origins. Restored plugins are manual copies
-  and get what a manual copy saved.
+  and get what a manual copy saved. They are installed only after the user
+  saw their names and said yes; without them everything else is restored.
 - Not built yet: removing the secrets and global settings kept for an
   origin that is gone.
 
@@ -429,7 +430,7 @@ Updates of one plugin and the way back (T21):
 
 - `marketplace/updates.rs` looks for updates once a day while
   Deckly runs, unless the user turned that off
-  (`check_plugin_updates` in the settings, a switch in the Installed view
+  (`check_plugin_updates` in the settings, a switch in the Updates view
   and in Preferences),
   and "Check now" or opening the window does it at any time. The time is
   kept in `updates.json` in the Marketplace's folder, so a restart does not
@@ -453,6 +454,10 @@ Updates of one plugin and the way back (T21):
   does a copy recorded before this was kept, because nothing can be compared.
   The comparison is made again after the download, right before the files
   change; anything the user did not agree to ends the update.
+- The production source reads `https://deckly-app.github.io/marketplace/`
+  (`marketplace/site.rs`) with the system's `curl`, as packages are: only
+  paths of the catalog's form, with a size and time limit, and no redirect
+  off the host. It exists only behind `TrustRoot::production()`.
 - The authorization, download and final check are those of an install. The
   copy replaced by the transaction (`.<folder>.previous`) is separate from
   the one kept for later (`.<folder>.kept`, recorded as `kept`). Only once
@@ -460,6 +465,10 @@ Updates of one plugin and the way back (T21):
   which is never started) does the previous copy become the kept one, in
   place of an older one. Until then a failure or a stop of Deckly
   leaves the installed version, its global settings and the older kept copy.
+  "Keep the previous version" in Preferences (`keep_previous_plugins`) only
+  decides what happens at that last moment (`Host::keep_previous`): when it
+  is off, the previous copy and an older kept one are deleted once the new
+  version has answered. Until then nothing is different.
 - `kept_settings.rs` saves the plugin's global settings for the kept copy in
   `plugin-previous/<plugin id>.d/` in the data folder. There are only
   references to secrets in them, never values.
@@ -477,7 +486,7 @@ Updates of one plugin and the way back (T21):
 Many updates after one question (T22; how it holds up with 1,000 plugins and
 when things go wrong is in [stress-results.md](marketplace/stress-results.md)):
 
-- "Update all" in the Installed view (`marketplace/update_all.rs`) first
+- "Update all" in the Updates view (`marketplace/update_all.rs`) first
   loads what each new release declares, three at a time, and compares it as
   above. One question then lists what is updated, what needs a review by
   itself, and what is left out with the reason: a version the user went back
@@ -503,7 +512,10 @@ when things go wrong is in [stress-results.md](marketplace/stress-results.md)):
   offer after the next start. There is no list of old results.
 - Preferences > General > Plugin Updates has the daily check, when updates
   were last looked for, and "Check Now" (`Updates::check_now`). It only
-  looks; there are no installs without a click.
+  looks; there are no installs without a click. A notice in the editor names
+  each new version once (`Updates::news`, remembered in `updates.json`),
+  unless that is turned off there. "Clear Cache" deletes the saved details
+  and pictures; the catalog, the trust record and the revocations stay.
 
 Revoked, paused and unlisted plugins (T19):
 

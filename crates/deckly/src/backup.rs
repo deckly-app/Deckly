@@ -5,15 +5,18 @@
 //! Paths in a backup are relative to it; pictures chosen from anywhere on
 //! this computer are copied in. A backup is restored as untrusted input: only
 //! names that stay inside their folder are unpacked, and sizes are bounded.
+//! The plugins in it are programs, so they are installed only when the user
+//! said so after seeing their names.
 
+use crate::marketplace::clean;
 use crate::plugins::{GLOBALS_FOLDER, is_global_settings_name};
 use crate::runtime::{self, Msg, Shared};
 use crate::store;
-use crate::transfer::{Progress, Summary, clean_file_name, list_files, safe_name};
+use crate::transfer::{Progress, Summary, clean_file_name, count, list_files, safe_name};
 use deckly_core::profile::MAX_FILE_BYTES;
 use deckly_core::{Profile, Settings};
-use deckly_plugin_host::Host;
-use deckly_plugin_host::manifest::valid_uuid;
+use deckly_plugin_host::manifest::{MAX_MANIFEST_BYTES, valid_uuid};
+use deckly_plugin_host::{Host, proto};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs::File;
@@ -35,6 +38,8 @@ const MAX_RESTORE_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const MAX_ENTRIES: usize = 1_000_000;
 /// Plugin folders nest deeper than a profile folder does (`node_modules`).
 const MAX_PLUGIN_DEPTH: usize = 32;
+/// Longer names of plugins are cut off in the question.
+const MAX_LABEL_CHARS: usize = 80;
 
 type Zip = zip::ZipWriter<BufWriter<File>>;
 
@@ -398,15 +403,25 @@ impl Reader {
     }
 }
 
-/// Restores a backup. Profiles with the same id are replaced, others stay;
-/// the settings are replaced.
-pub fn restore(
-    path: &Path,
-    state: &Shared,
-    host: Option<&Host>,
-    runtime: &Sender<Msg>,
-    progress: &Progress,
-) -> Result<Summary, String> {
+/// A backup that was opened. Nothing of it is restored yet.
+pub struct Backup {
+    /// The file stays open, so what is restored is what was listed.
+    reader: Reader,
+    /// The plugins it would install.
+    pub plugins: Vec<Packed>,
+}
+
+/// A plugin in a backup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Packed {
+    pub id: String,
+    /// What it calls itself, or its ID.
+    pub name: String,
+    pub version: String,
+}
+
+/// Opens a backup and lists the plugins in it.
+pub fn open(path: &Path) -> Result<Backup, String> {
     let mut backup = Reader::open(path)?;
     if !backup.has(INFO_FILE) {
         return Err("this is not a Deckly backup".into());
@@ -421,6 +436,61 @@ pub fn restore(
     {
         return Err("this backup was made by a newer Deckly".into());
     }
+    let mut ids: Vec<String> = backup
+        .matching("plugins/")
+        .iter()
+        .filter_map(|n| n.split('/').nth(1)?.strip_suffix(".sdPlugin"))
+        .filter(|id| valid_uuid(id))
+        .map(str::to_owned)
+        .collect();
+    ids.dedup();
+    let plugins = ids.into_iter().map(|id| packed(&mut backup, id)).collect();
+    Ok(Backup {
+        reader: backup,
+        plugins,
+    })
+}
+
+/// Reads what a plugin calls itself. This is only for people to read: the
+/// plugin host checks the manifest when it installs the plugin.
+fn packed(backup: &mut Reader, id: String) -> Packed {
+    let files = [
+        (proto::MANIFEST_FILE, "name", "version"),
+        ("manifest.json", "Name", "Version"),
+    ];
+    let found = files.into_iter().find_map(|(file, name, version)| {
+        let file = format!("plugins/{id}.sdPlugin/{file}");
+        let bytes = backup
+            .has(&file)
+            .then(|| backup.read(&file, MAX_MANIFEST_BYTES));
+        let manifest = serde_json::from_slice::<Value>(&bytes?.ok()?).ok()?;
+        let text = |key: &str| {
+            let text = manifest.get(key).and_then(Value::as_str).unwrap_or("");
+            let text: String = clean(text).chars().take(MAX_LABEL_CHARS).collect();
+            text.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        Some((text(name), text(version)))
+    });
+    let (name, version) = found.unwrap_or_default();
+    let name = if name.is_empty() { id.clone() } else { name };
+    Packed { id, name, version }
+}
+
+/// Restores a backup. Profiles with the same id are replaced, others stay;
+/// the settings are replaced. The plugins in it are installed only with
+/// `plugins`; without, the keys that use them stay as they are.
+pub fn restore(
+    backup: Backup,
+    plugins: bool,
+    state: &Shared,
+    host: Option<&Host>,
+    runtime: &Sender<Msg>,
+    progress: &Progress,
+) -> Result<Summary, String> {
+    let Backup {
+        reader: mut backup,
+        plugins: packed,
+    } = backup;
     let root = store::config_dir().ok_or("no configuration folder")?;
     let mut lines = Vec::new();
 
@@ -460,7 +530,15 @@ pub fn restore(
     let _ = runtime.send(Msg::Settings);
     let _ = runtime.send(Msg::Refresh);
 
-    restore_plugins(&mut backup, host, progress, &mut lines)?;
+    if plugins {
+        restore_plugins(&mut backup, &packed, host, progress, &mut lines)?;
+    } else if !packed.is_empty() {
+        lines.push(format!(
+            "The backup's plugins were not installed, as you chose: {}. Their keys are in place \
+             and start working once the plugin is installed.",
+            count(packed.len(), "plugin")
+        ));
+    }
     Ok(Summary {
         title: "Backup restored".to_owned(),
         lines,
@@ -499,18 +577,12 @@ fn restore_pictures(profile: &mut Profile, backup: &mut Reader, root: &Path) -> 
 
 fn restore_plugins(
     backup: &mut Reader,
+    plugins: &[Packed],
     host: Option<&Host>,
     progress: &Progress,
     lines: &mut Vec<String>,
 ) -> Result<(), String> {
-    let names = backup.matching("plugins/");
-    let mut folders: Vec<&str> = names
-        .iter()
-        .filter_map(|n| n.split('/').nth(1))
-        .filter(|f| f.strip_suffix(".sdPlugin").is_some_and(valid_uuid))
-        .collect();
-    folders.dedup();
-    if folders.is_empty() {
+    if plugins.is_empty() {
         return Ok(());
     }
     let Some(host) = host else {
@@ -521,12 +593,14 @@ fn restore_plugins(
     let staging = host
         .plugins_dir()
         .join(format!(".staging-{}", uuid::Uuid::new_v4().simple()));
+    let names = backup.matching("plugins/");
     let mut restored = 0;
-    for (i, folder) in folders.iter().enumerate() {
-        let at = format!("Restoring plugin {} of {}: {folder}", i + 1, folders.len());
-        progress.show(&at);
+    for (i, plugin) in plugins.iter().enumerate() {
+        let (n, of) = (i + 1, plugins.len());
+        progress.show(&format!("Restoring plugin {n} of {of}: {}", plugin.name));
+        let folder = format!("{}.sdPlugin", plugin.id);
         let prefix = format!("plugins/{folder}/");
-        let dir = staging.join(folder);
+        let dir = staging.join(&folder);
         for name in names.iter().filter(|n| n.starts_with(&prefix)) {
             backup.unpack(name, &dir.join(&name[prefix.len()..]))?;
         }
@@ -766,12 +840,128 @@ mod tests {
             std::fs::remove_file(root.join(name)).unwrap();
         }
         let (tx, _rx) = std::sync::mpsc::channel();
-        restore(&file, &state, None, &tx, &Progress::unseen()).unwrap();
+        let backup = open(&file).unwrap();
+        assert_eq!(backup.plugins, []);
+        restore(backup, true, &state, None, &tx, &Progress::unseen()).unwrap();
         for name in names {
             let text = std::fs::read_to_string(root.join(name)).unwrap();
             assert!(text.contains(name), "{text}");
             std::fs::remove_file(root.join(name)).unwrap();
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn start_host(root: &Path) -> Host {
+        let config = deckly_plugin_host::Config {
+            plugins_dir: root.join("plugins"),
+            logs_dir: root.join("logs"),
+            web_helper: None,
+            node: None,
+            wine: None,
+            runtimes_dir: root.join("runtimes"),
+            provenance_dir: root.join("installs"),
+            guard: None,
+            app: deckly_plugin_host::AppInfo {
+                language: "en".into(),
+                platform_version: String::new(),
+                font: String::new(),
+            },
+            dev: None,
+            revoked: None,
+        };
+        Host::start(config, std::sync::mpsc::channel().0).unwrap()
+    }
+
+    #[test]
+    fn plugins_in_a_backup_are_listed_and_installed_only_with_a_yes() {
+        let dir = temp("backup-plugins");
+        let file = dir.join("b.decklyBackup");
+        let id = "com.example.packed";
+        let manifest = json!({
+            "id": id, "name": "Pack\u{202E}ed\nPlugin", "version": "1.2.3", "protocol": 1,
+            "programs": {proto::current_target(): "run"},
+        });
+        let mut profile = Profile::new("Restored", DeviceKind::Mk2);
+        profile.id = "backup-plugins".into();
+        let key = KeyConfig::new(format!("{id}.press"), json!({"kept": true}));
+        profile.pages[0].keys.insert(2, key.clone());
+        let mut zip = writer(&file);
+        let entries = [
+            (INFO_FILE.to_owned(), json!({"format": 1}).to_string()),
+            (
+                format!("profiles/{}.json", profile.id),
+                profile.to_json().unwrap(),
+            ),
+            (SETTINGS_FILE.to_owned(), r#"{"brightness":33}"#.to_owned()),
+            (
+                format!("plugins/{id}.sdPlugin/deckly-plugin.json"),
+                manifest.to_string(),
+            ),
+            (
+                format!("plugins/{id}.sdPlugin/run"),
+                "not a program".to_owned(),
+            ),
+            // Its manifest does not say what it is called.
+            (
+                "plugins/com.example.dark.sdPlugin/manifest.json".into(),
+                "?".into(),
+            ),
+            ("plugins/not a plugin/manifest.json".into(), "{}".into()),
+        ];
+        for (name, text) in &entries {
+            add_bytes(&mut zip, name, text.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap().flush().unwrap();
+
+        let backup = open(&file).unwrap();
+        let label = |id: &str, name: &str, version: &str| Packed {
+            id: id.into(),
+            name: name.into(),
+            version: version.into(),
+        };
+        let wanted = [
+            label("com.example.dark", "com.example.dark", ""),
+            label(id, "Packed Plugin", "1.2.3"),
+        ];
+        assert_eq!(backup.plugins, wanted);
+
+        let host = start_host(&dir);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let restored = |yes: bool| {
+            let state = runtime::State::new(vec![], Settings::default());
+            let state: Shared = std::sync::Arc::new(std::sync::Mutex::new(state));
+            let backup = open(&file).unwrap();
+            let unseen = Progress::unseen();
+            let done = restore(backup, yes, &state, Some(&host), &tx, &unseen).unwrap();
+            let s = runtime::lock(&state);
+            // Everything else is there either way.
+            assert_eq!(s.settings.brightness, 33);
+            let page = &s.profile(&profile.id).unwrap().pages[0];
+            assert_eq!(page.keys.get(&2), Some(&key));
+            assert_eq!(done.profiles, [profile.id.clone()]);
+            done.lines.join("\n")
+        };
+        let lines = restored(false);
+        assert!(
+            lines.contains("not installed, as you chose: 2 plugins"),
+            "{lines}"
+        );
+        assert!(host.plugins().is_empty());
+        assert_eq!(std::fs::read_dir(host.plugins_dir()).unwrap().count(), 0);
+
+        let lines = restored(true);
+        assert!(lines.contains("1 plugins restored"), "{lines}");
+        assert!(
+            lines.contains("com.example.dark.sdPlugin not restored"),
+            "{lines}"
+        );
+        assert!(host.plugins().iter().any(|p| p.id == id));
+        host.shutdown();
+        let _ = std::fs::remove_file(
+            store::config_dir()
+                .unwrap()
+                .join("profiles/backup-plugins.json"),
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

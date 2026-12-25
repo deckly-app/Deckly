@@ -85,6 +85,33 @@ fn a_notice_stops_a_copy_although_updates_are_not_looked_for() {
 }
 
 #[test]
+fn plugins_revoked_together_are_all_named() {
+    let mut rig = Rig::new();
+    for id in [TIMER, DECKLY, COMMUNITY] {
+        rig.install(id);
+    }
+    rig.market.fixture.revoke(TIMER, &v("0.0.1"), WHY);
+    rig.revoke(COMMUNITY, "0.0.1");
+    rig.check_now();
+    rig.is(TIMER, "0.0.1", blocked());
+    rig.is(COMMUNITY, "0.0.1", blocked());
+    wait("the message", || {
+        let notice = runtime::lock(&rig.state).notice.clone();
+        notice.is_some_and(|(text, _)| {
+            [
+                "2 plugins",
+                "Sample Focus Timer (",
+                "Sample Translator (",
+                REASON,
+            ]
+            .iter()
+            .all(|wanted| text.contains(wanted))
+        })
+    });
+    rig.is(DECKLY, "0.0.1", Status::Running);
+}
+
+#[test]
 fn a_start_asks_for_notices_at_once() {
     let mut rig = Rig::new();
     rig.install(TIMER);

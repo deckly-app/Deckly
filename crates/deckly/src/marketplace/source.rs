@@ -10,6 +10,7 @@
 use super::download::Route;
 use super::listing::{self, Index, Listed, this_host};
 use super::manage::MAX_AT_ONCE;
+use super::site::Site;
 use crate::prefs::shrink_to;
 use deckly_catalog::{Client, Details, Host, Image, Offer};
 use deckly_plugin_host::{Host as PluginHost, Revoked};
@@ -31,18 +32,18 @@ const PICTURE_PIXELS: u32 = 1600;
 /// The largest image the format allows, at 16 bits per channel.
 const MAX_DECODE_BYTES: u64 = 160 * 1024 * 1024;
 
-type Body = Box<dyn Read>;
+pub(super) type Body = Box<dyn Read>;
 /// Opens a file of the Marketplace by its relative path. `Ok(None)` means
 /// that the host says it does not exist. An error means that the host could
 /// not be reached. It needs a time limit of its own.
-type Open = dyn Fn(&str) -> Result<Option<Body>, String> + Send + Sync;
+pub(super) type Open = dyn Fn(&str) -> Result<Option<Body>, String> + Send + Sync;
 
 /// A Marketplace to browse.
 #[derive(Clone)]
 pub struct Source {
     store: Store,
     files: PathBuf,
-    open: Arc<Open>,
+    pub(super) open: Arc<Open>,
     /// The last catalog that was checked with the host in this run. Only
     /// this allows an install; the saved one never does.
     newest: Arc<Mutex<Option<Fresh>>>,
@@ -88,13 +89,21 @@ impl Source {
                 .ok();
         }
         let root = TrustRoot::production().ok()?;
-        // The host's address comes with the root.
-        let open = |_: &str| Err("this Deckly has no address for the Marketplace".into());
+        // Only here, behind the production root, is anything asked for on
+        // the web.
         Some(Self::new(
             &crate::store::data_dir()?.join("marketplace"),
             root,
-            Arc::new(open),
+            Self::web(Site::production()),
         ))
+    }
+
+    /// Reads the files of the Marketplace from the web.
+    pub(super) fn web(site: Site) -> Arc<Open> {
+        Arc::new(move |path: &str| {
+            let file = site.read(path)?;
+            Ok(file.map(|bytes| Box::new(std::io::Cursor::new(bytes)) as Body))
+        })
     }
 
     fn new(dir: &Path, root: TrustRoot, open: Arc<Open>) -> Self {
@@ -162,6 +171,13 @@ impl Source {
     /// The folder with everything Deckly keeps for this Marketplace.
     pub fn folder(&self) -> &Path {
         self.files.parent().unwrap_or(&self.files)
+    }
+
+    /// Deletes the details and pictures that were loaded before, and says how
+    /// many bytes they had. The catalog itself stays, and with it what is
+    /// known about revoked releases.
+    pub fn clear_cache(&self) -> std::io::Result<u64> {
+        clear(&self.files)
     }
 
     /// The catalog saved on this computer, without asking the host.
@@ -520,6 +536,29 @@ fn read_limited(body: impl Read, max: u64) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+/// Deletes the files in `dir`, and nothing in folders or behind links.
+fn clear(dir: &Path) -> std::io::Result<u64> {
+    let entries = match std::fs::read_dir(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        entries => entries?,
+    };
+    let (mut bytes, mut failed) = (0, None);
+    for entry in entries {
+        let entry = entry?;
+        let about = entry.metadata()?;
+        if !about.is_file() {
+            continue;
+        }
+        match std::fs::remove_file(entry.path()) {
+            Ok(()) => bytes += about.len(),
+            // Trimmed by a loader at the same time.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => failed = Some(e),
+        }
+    }
+    failed.map_or(Ok(bytes), Err)
+}
+
 /// Files that were loaded before, by the name their content gives them.
 /// Nothing in here is trusted when it is read.
 struct Cache {
@@ -813,6 +852,27 @@ pub mod tests {
         std::fs::write(&file, b"damaged").unwrap();
         host.details(&plugin).unwrap();
         assert_ne!(std::fs::read(&file).unwrap(), b"damaged");
+    }
+
+    #[test]
+    fn clearing_the_cache_leaves_the_catalog() {
+        let host = TestHost::new(3);
+        assert_eq!(host.source().clear_cache().unwrap(), 0);
+        let index = host.load().1.unwrap().unwrap().index;
+        let plugin = sky(&index);
+        host.details(&plugin).unwrap();
+        host.picture(&plugin.icon).unwrap();
+        let files = host.dir.path().join("files");
+        assert_eq!(std::fs::read_dir(&files).unwrap().count(), 2);
+        std::fs::create_dir(files.join("folder")).unwrap();
+        assert!(host.source().clear_cache().unwrap() > plugin.icon.bytes);
+        let left = std::fs::read_dir(&files).unwrap();
+        assert_eq!(left.count(), 1);
+        // What is known about revoked releases is not in there.
+        host.set_offline();
+        let (saved, _) = host.load();
+        assert!(saved.is_some());
+        assert!(matches!(host.details(&plugin), Err(Problem::Offline(_))));
     }
 
     #[test]

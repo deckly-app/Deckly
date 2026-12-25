@@ -209,6 +209,9 @@ struct Shared {
     gate: Option<SettingsGate>,
     /// The key whose property inspector could not be opened, and why.
     inspector_error: Option<(String, String)>,
+    /// Whether the version before an update is deleted once the new one has
+    /// started.
+    drop_previous: bool,
 }
 
 impl Shared {
@@ -753,6 +756,14 @@ impl Host {
         let mut copy = provenance::record(&staged.dir, &staged.manifest, &origin, Some(hash))?;
         copy.declared.clone_from(&release.declared);
         self.install_staged(staged, copy, Some(terms))
+    }
+
+    /// Whether the updates that finish from now on keep the release before
+    /// them for [`Host::roll_back`]. They do by default. Until the new release
+    /// has started, the one before stays in any case and is put back when
+    /// something fails.
+    pub fn keep_previous(&self, keep: bool) {
+        lock(&self.shared).drop_previous = !keep;
     }
 
     /// Goes back to the release before the installed one ([`Plugin::kept`]),
@@ -1403,7 +1414,8 @@ impl Supervisor {
             return Ok(());
         };
         let fail = |e: &dyn std::fmt::Display| format!("cannot finish replacing it: {e}");
-        match self.worth_keeping(id, r) {
+        let keep = !lock(&self.shared).drop_previous;
+        match self.worth_keeping(id, r).filter(|_| keep) {
             // Nobody may go back to it. One kept earlier is still good.
             Some(previous) if self.why_blocked(id, &previous).is_some() => {
                 r.replacement.confirm().map_err(|e| fail(&e))?;
