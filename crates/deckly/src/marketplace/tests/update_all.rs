@@ -153,7 +153,9 @@ fn more_than_a_hundred_are_updated_with_three_downloads_and_one_start_at_a_time(
     let dice = rig.screen.window.index.as_ref().unwrap().get(DICE).cloned();
     let (mut most_threads, mut asked, mut dice_at) = (0, false, None);
     let mut slowest = Duration::ZERO;
-    wait("all updates", || {
+    // The first start of a new program takes long on macOS, and there are
+    // more than a hundred, one after another.
+    wait_up_to(Duration::from_secs(180), "all updates", || {
         most_threads = most_threads.max(threads());
         let start = Instant::now();
         rig.screen.frame(Vec::new());
