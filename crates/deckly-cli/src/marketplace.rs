@@ -526,6 +526,29 @@ impl Listing {
     }
 }
 
+/// The same rule as the registry's `license` check, so that an author hears
+/// of it before the release and not after it.
+fn open_license(license: &str) -> Result<(), String> {
+    let help = "correct `license` in Cargo.toml, for example to \"MIT\"";
+    let parsed = spdx::Expression::parse(license).map_err(|e| {
+        format!(
+            "{license:?} is not an SPDX license expression: {}; {help}",
+            e.reason
+        )
+    })?;
+    let open = parsed.evaluate(|part| {
+        let id = part.license.id();
+        id.is_some_and(|id| id.is_osi_approved() || id.is_fsf_free_libre())
+    });
+    if open {
+        Ok(())
+    } else {
+        Err(format!(
+            "{license:?} is not an open license of the OSI or FSF lists; {help}"
+        ))
+    }
+}
+
 #[derive(Default)]
 struct Report {
     errors: usize,
@@ -698,6 +721,9 @@ impl Report {
         self.line("manifest name", &m.name, 200);
         self.line("manifest author", &m.author, 200);
         self.line("manifest license", &m.license, 200);
+        if let Err(e) = open_license(&m.license) {
+            self.error(&format!("manifest license: {e}"));
+        }
         if m.id.ends_with('.') || m.actions.iter().any(|a| a.id.ends_with('.')) {
             self.error("manifest: plugin and action IDs cannot end with a dot");
         }
@@ -841,6 +867,29 @@ fn check_stream(bytes: &[u8], expected: u64) -> Option<()> {
         }
         if stream.total_out() > expected || before == (stream.total_in(), stream.total_out()) {
             return None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod license_tests {
+    use super::open_license;
+
+    #[test]
+    fn only_open_licenses_pass_as_in_the_registry() {
+        for good in ["MIT", "MIT OR Apache-2.0", "GPL-3.0-or-later", "MPL-2.0"] {
+            assert_eq!(open_license(good), Ok(()), "{good}");
+        }
+        for (bad, why) in [
+            ("Proprietary-Foo", "not an SPDX"),
+            ("MIT/Apache", "not an SPDX"),
+            ("", "not an SPDX"),
+            ("LicenseRef-Mine", "not an open license"),
+            ("CC-BY-NC-4.0", "not an open license"),
+            ("MIT AND CC-BY-NC-4.0", "not an open license"),
+        ] {
+            let e = open_license(bad).unwrap_err();
+            assert!(e.contains(why) && e.contains("Cargo.toml"), "{bad}: {e}");
         }
     }
 }

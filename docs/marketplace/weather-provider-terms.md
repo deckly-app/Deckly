@@ -2,6 +2,8 @@
 
 Public documentation checked 2026-12-23 for [T05 / #22][task]. No provider contact, live weather requests or approval. This is a release recommendation, not legal clearance.
 
+**Decided by the owner on 2026-12-24:** Weather covers the whole world and stays on Open-Meteo, so the US alternative below is not pursued. The questions to Open-Meteo about credit on keys, limits across installations and commercial streams are still open and have to be answered before Weather is listed.
+
 **Hold public distribution on Open-Meteo, including paid access.** We have neither a confirmed link treatment for a physical key nor a fleet budget for free access. If worldwide coverage can wait, I recommend a US launch using National Weather Service (NWS) data and local city search, subject to the checks below. Otherwise keep [Weather #14][weather] blocked, not just its Marketplace listing: [#7][market] requires an approved Weather release for launch. Offline design and synthetic tests need not wait.
 
 ## Open-Meteo: permission to call is not permission to display

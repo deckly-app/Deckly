@@ -11,6 +11,23 @@
 //! Deckly is an independent app and is not made, approved or supported by
 //! Elgato or Corsair.
 
+/// `println!` of the standard library panics when the reader is gone, as in
+/// `deckly-cli help | head -1`. This one goes on without the output.
+macro_rules! println {
+    ($($part:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), $($part)*);
+    }};
+}
+/// Like [`println!`], without the end of the line.
+#[allow(unused_macros)]
+macro_rules! print {
+    ($($part:tt)*) => {{
+        use std::io::Write as _;
+        let _ = write!(std::io::stdout(), $($part)*);
+    }};
+}
+
 mod args;
 mod build;
 mod bump;

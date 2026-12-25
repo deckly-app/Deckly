@@ -25,8 +25,11 @@ their own; you cannot make it in your pull request. They need, in public:
 | GitHub account that owns the repository, with its number | `ada`, 200 |
 | First plugin | `com.ada.clock`, `https://github.com/ada/clock` |
 
-`gh api user --jq .id` prints your number. `deckly-cli publish --dry-run`
-prints all of it, ready to send, and the address to send it to.
+`gh api user --jq .id` prints your number. Send it with the form
+[Confirm a publisher](https://github.com/deckly-app/marketplace/issues/new?template=confirm-publisher.yml).
+
+Once the Marketplace takes submissions, `deckly-cli publish --dry-run` prints
+all of it, ready for that form. Until then it stops earlier and says so.
 
 ## With deckly-cli publish
 
