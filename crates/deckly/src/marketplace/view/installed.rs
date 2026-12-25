@@ -6,7 +6,7 @@
 use super::*;
 use crate::app::status_text;
 use crate::kept_settings;
-use crate::marketplace::manage::{Also, Copy, Step, Task};
+use crate::marketplace::manage::{self, Also, Copy, Step, Task};
 use crate::marketplace::review::{self, Concern};
 use deckly_plugin_host::{Origin, Status};
 
@@ -37,7 +37,24 @@ pub(super) enum Pressed {
 
 impl Window {
     pub(super) fn refresh_copies(&mut self) {
+        let before = std::mem::take(&mut self.copies);
         self.copies = self.manager.copies();
+        // An update counts once it has started. Until then its row stays
+        // where it is and says what it said.
+        let mut moved = false;
+        for copy in self.copies.iter_mut().filter(|c| c.is_new()) {
+            if let Some(old) = before.iter().find(|c| c.id == copy.id && !c.is_new()) {
+                *copy = Copy {
+                    status: Status::Starting,
+                    kept: None,
+                    ..old.clone()
+                };
+                moved = true;
+            }
+        }
+        if moved {
+            manage::sort(&mut self.copies);
+        }
         let copies = &self.copies;
         self.copy_icons
             .retain(|id, _| copies.iter().flat_map(|c| &c.icon).any(|i| i.id == *id));

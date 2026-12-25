@@ -65,6 +65,7 @@ impl Fixture {
             repository: listing.repository.clone(),
             run: RUN.into(),
             settings: serde_json::json!({}),
+            padding: 0,
         };
         next.release.version = version.clone();
         next.details.version = version.clone();
@@ -78,8 +79,11 @@ impl Fixture {
         let settings = PluginMessage::SetGlobalSettings {
             settings: next.settings,
         };
-        let extra = ("settings", encode_message(&settings).unwrap_or_default());
-        let bytes = package(id, release, &icon, &next.run, vec![extra]);
+        let mut extra = vec![("settings", encode_message(&settings).unwrap_or_default())];
+        if next.padding > 0 {
+            extra.push(("more", noise(next.padding)));
+        }
+        let bytes = package(id, release, &icon, &next.run, extra);
         let path = list_package(&next.repository, id, release, &bytes);
         self.packages.insert(path.clone(), bytes);
         listing.publisher = next.publisher;
@@ -221,6 +225,8 @@ pub struct Next {
     pub run: String,
     /// The plugin-wide settings in the message `settings`.
     pub settings: serde_json::Value,
+    /// Bytes of one more file, so that unpacking takes a while.
+    pub padding: u32,
 }
 
 /// Says that it is ready and stays, and with it the pipe that says so.
@@ -438,8 +444,7 @@ fn package(
     ];
     files.extend(extra);
     if LARGE.contains(&id) {
-        let noise = |n: u32| (n.wrapping_mul(2_654_435_761) >> 13) as u8;
-        files.push(("padding", (0..PADDING).map(noise).collect()));
+        files.push(("padding", noise(PADDING)));
     }
     let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     let options = zip::write::SimpleFileOptions::default()
@@ -453,6 +458,11 @@ fn package(
     zip.finish().map(|out| out.into_inner()).unwrap_or_default()
 }
 
+fn noise(bytes: u32) -> Vec<u8> {
+    let byte = |n: u32| (n.wrapping_mul(2_654_435_761) >> 13) as u8;
+    (0..bytes).map(byte).collect()
+}
+
 /// What a [`Server`] answers for a path. The example that serves a catalog
 /// uses only the first ones, and so do the tests on Windows.
 #[derive(Clone)]
@@ -461,6 +471,8 @@ pub enum Serve {
     File(Vec<u8>),
     /// Slowly: this many bytes a second.
     Slow(Vec<u8>, usize),
+    /// The first byte, and the rest once this is true.
+    Held(Vec<u8>, Arc<AtomicBool>),
     /// To another path of the server.
     Redirect(String),
     Elsewhere(String),
@@ -555,7 +567,7 @@ fn answer(
     let serve = lock(files).get(path).cloned().unwrap_or(Serve::Missing);
     let to = |place: String| format!("302 Found\r\nLocation: {place}\r\nContent-Length: 0");
     let (head, body) = match &serve {
-        Serve::File(b) | Serve::Slow(b, _) => {
+        Serve::File(b) | Serve::Slow(b, _) | Serve::Held(b, _) => {
             (format!("200 OK\r\nContent-Length: {}", b.len()), &b[..])
         }
         Serve::Redirect(path) => (to(format!("http://{here}{path}")), &[][..]),
@@ -571,13 +583,21 @@ fn answer(
         }
     };
     write!(stream, "HTTP/1.1 {head}\r\nConnection: close\r\n\r\n")?;
-    match serve {
+    match &serve {
         Serve::Slow(_, rate) => {
             for part in body.chunks((rate / 20).max(1)) {
                 std::thread::sleep(Duration::from_millis(50));
                 stream.write_all(part)?;
             }
             Ok(())
+        }
+        Serve::Held(_, open) => {
+            let (first, rest) = body.split_at(body.len().min(1));
+            stream.write_all(first)?;
+            while !open.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            stream.write_all(rest)
         }
         // Ends when the other side has had enough.
         Serve::Endless => loop {
@@ -588,10 +608,19 @@ fn answer(
 }
 
 /// The samples above and as many numbered ones as `count` needs.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn catalog(count: usize) -> Fixture {
+    catalog_with(count, 24)
+}
+
+/// The same with this many different icons.
+pub fn catalog_with(count: usize, icons: u32) -> Fixture {
     let mut files = Files::new();
     let mut packages = Files::new();
-    let mut art = Art::default();
+    let mut art = Art {
+        icons: icons.max(1),
+        drawn: BTreeMap::new(),
+    };
     let mut listings: Vec<Listing> = SAMPLES
         .iter()
         .take(count)
@@ -730,7 +759,7 @@ fn listing(
                 })
                 .collect(),
         }],
-        icon: art.image(128, 128, n as u32 % 24, files),
+        icon: art.image(128, 128, n as u32 % art.icons, files),
         details: store(&document, files),
         version,
     };
@@ -795,12 +824,14 @@ fn store(details: &Details, files: &mut Files) -> Asset {
 }
 
 /// Drawn pictures, each made once.
-#[derive(Default)]
-struct Art(BTreeMap<(u32, u32, u32), Image>);
+struct Art {
+    icons: u32,
+    drawn: BTreeMap<(u32, u32, u32), Image>,
+}
 
 impl Art {
     fn image(&mut self, width: u32, height: u32, n: u32, files: &mut Files) -> Image {
-        let drawn = self.0.entry((width, height, n)).or_insert_with(|| {
+        let drawn = self.drawn.entry((width, height, n)).or_insert_with(|| {
             let bytes = draw(width, height, n);
             let image = Image {
                 sha256: sha256(&bytes),
@@ -823,6 +854,10 @@ fn draw(width: u32, height: u32, n: u32) -> Vec<u8> {
     let columns = if width == height { 2 } else { 5 };
     let pitch = width / columns;
     let picture = RgbImage::from_fn(width, height, |x, y| {
+        // The colours repeat; these dots do not.
+        if y == 0 && x < 32 && (n / 24) >> x & 1 == 1 {
+            return Rgb([255; 3]);
+        }
         let inside = |v: u32| (pitch / 8..pitch - pitch / 8).contains(&(v % pitch));
         let lit = inside(x) && inside(y) && !(x / pitch + y / pitch + n).is_multiple_of(3);
         let shade = |c: u8| c - (u32::from(c) * y / height / 3) as u8;

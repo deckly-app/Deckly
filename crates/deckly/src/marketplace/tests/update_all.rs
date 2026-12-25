@@ -3,6 +3,13 @@
 use super::super::super::update_all::{State, UpdateAll};
 use super::*;
 
+#[path = "killed.rs"]
+mod killed;
+#[path = "queue.rs"]
+mod queue;
+#[path = "scale.rs"]
+mod scale;
+
 const DICE: &str = "com.example.dice";
 const SCORE: &str = "com.example.score";
 const CAPTIONS: &str = "com.example.captions";

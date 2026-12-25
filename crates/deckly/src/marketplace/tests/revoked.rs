@@ -19,7 +19,7 @@ impl Rig {
     }
 
     /// The regular check, without a window.
-    fn look(&self) {
+    pub(super) fn look(&self) {
         self.screen.window.manager.updates().look();
     }
 

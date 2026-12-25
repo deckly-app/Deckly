@@ -52,7 +52,8 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     // Never into a folder that already has something else in it.
     std::fs::create_dir(&folder)?;
     let authority = Authority::new()?;
-    let mut fixture = fixtures::catalog(count as usize);
+    // In a large catalog no two icons are the same.
+    let mut fixture = fixtures::catalog_with(count as usize, count.max(24));
     let publish = |fixture: &fixtures::Fixture, place: &str, generation: u64| {
         let files = fixture.publish(&authority, |edition| {
             edition.generation = generation;
