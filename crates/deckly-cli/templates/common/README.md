@@ -47,6 +47,10 @@ the checks to run. `CLAUDE.md` points to it. Edit it to add your own rules.
 ## Release
 
 `.github/workflows/check.yml` lints and tests the plugin on Linux, Windows
-and macOS on every push. Push a tag such as `v0.0.1`. The workflow in `.github/workflows/release.yml`
-packs the plugin on Linux, Windows and macOS, joins the files into one with
-`deckly-cli pack --merge`, and attaches it to a GitHub release.
+and macOS on every push. When you push a tag such as `v0.0.1`, the workflow in
+`.github/workflows/release.yml` packs the plugin on Linux, Windows and macOS
+and attaches one file for all of them to a GitHub release. **That is public.**
+
+Read [Publish a plugin](https://deckly-app.github.io/Deckly/publish/overview.html)
+first: what becomes public, versions, and the Deckly Marketplace. A plugin
+that you keep for yourself needs none of it.

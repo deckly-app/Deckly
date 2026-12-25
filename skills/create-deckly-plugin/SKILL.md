@@ -46,7 +46,9 @@ installing.
 3. **The plugin tool**: `cargo install deckly-cli --locked`. Run it even when
    the tool is installed: it updates an old one and does nothing otherwise.
 4. **Check**: `deckly-cli doctor` lists what is ready and what to do about the
-   rest. If your version has no `doctor` command, go on without it.
+   rest. Version 0.0.2, which step 3 installs, does not have it
+   ([what else is missing](https://deckly-app.github.io/Deckly/reference/cli-unreleased.html));
+   then check `cargo --version` and `git --version` and go on.
 5. **Deckly itself** is needed to press the key, not to build or test. If it
    is not installed, build the plugin first and point the user to
    <https://github.com/deckly-app/Deckly#install> at the end; its device rules
@@ -103,43 +105,11 @@ exits; run it again after each change. **Do not run `deckly-cli dev` or
 `deckly-cli log -f`** in a shell that waits for the command: they run until
 stopped. `deckly-cli log` prints the plugin's log once.
 
-Only if the user requests a Marketplace listing, check
-`deckly-cli help validate` for `--marketplace` (development builds). If available, run
-`deckly-cli marketplace init` in the project. Preserve existing edits in
-`marketplace/listing.json`. If init reports a damaged draft, help the user
-repair it in place. Confirm declared access, costs, tested release targets
-and image redistribution rights with the user. List only intended targets;
-the development machine need not be one. Run
-`deckly-cli validate --marketplace` and report errors, warnings and deferred
-checks (including package coverage and final record size) separately.
-Creating a plugin or preparing a listing does not authorize
-creating a public repository, releasing or submitting it.
-
-Only if the user asks to release the plugin on GitHub, check
-`deckly-cli help release` (development builds; without it, the project's
-README says how to release with a tag). Everything must be committed and `gh`
-logged in by the user; never ask for a token. Run
-`deckly-cli release patch --dry-run` and show the user the version, the
-repository, and the files, history and e-mail addresses that become public.
-A public repository and a release cannot be taken back. Ask about creating the
-repository and about releasing separately, and pass `--approve-repository`
-and `--approve-release` only for what the user approved after seeing that
-preview. If it reports likely secrets, stop and tell the user which files;
-do not work around it. Afterwards `deckly-cli release current` says whether
-GitHub has finished. A release does not submit the plugin to the Marketplace.
-
-Only if the user asks to submit the plugin to the Marketplace, check
-`deckly-cli help publish` (development builds; the Marketplace may not be open
-yet, and the command then says so). Making a plugin, preparing a listing or
-approving a release never authorizes submitting it. The release must be
-finished and its commit must contain the listing. Run
-`deckly-cli publish --dry-run` and show the user the record, the images, the
-GitHub account and where it goes: a public pull request that stays readable.
-Pass `--approve-submission <version>` only after the user approved that
-preview. If it says that the publisher is not confirmed, give the user the text
-to send; do not open the issue yourself unless they ask. After an
-interruption run the same command again; never push to the registry or open a
-pull request there by hand.
+**This skill ends with a plugin on the user's own computer.** Making it is no
+permission to create a public repository, push a tag, release or submit
+anything. Only if the user asks to publish it, follow
+[publish-deckly-plugin](https://raw.githubusercontent.com/deckly-app/Deckly/main/skills/publish-deckly-plugin/SKILL.md),
+which stops for their approval before each public step.
 
 ## 6. Hand it over
 

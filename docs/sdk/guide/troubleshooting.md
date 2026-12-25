@@ -44,6 +44,9 @@ first, with a plain explanation: a `println!`, slow work before the plugin
 answers, a plugin that does not stop when its input closes, a missing icon,
 an action id outside the plugin id.
 
+For problems with a release or a submission, see
+[When something fails](../publish/problems.md).
+
 ## Common problems
 
 **The plugin restarts again and again, and the log says "text was written

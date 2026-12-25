@@ -64,9 +64,17 @@ fn listing(summary: &str, targets: &[&str]) -> String {
 
 /// A package as the shared build makes it.
 fn package(version: &str) -> Vec<u8> {
+    package_for(version, &[LINUX, MAC])
+}
+
+fn package_for(version: &str, targets: &[&str]) -> Vec<u8> {
+    let programs: serde_json::Map<String, Value> = targets
+        .iter()
+        .map(|t| ((*t).to_owned(), json!("bin/clock")))
+        .collect();
     let manifest = json!({
         "id": ID, "name": "Clock", "version": version, "author": "Ada", "license": "MIT",
-        "protocol": 1, "programs": {LINUX: "bin/clock", MAC: "bin/clock"},
+        "protocol": 1, "programs": programs,
         "actions": [{"id": format!("{ID}.time"), "name": "Time"}]
     });
     let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
@@ -694,6 +702,84 @@ fn only_the_released_commit_counts_and_its_listing_must_fit() {
     w.release_version("0.0.4");
     let args = ["--approve-submission", "0.0.4"];
     w.stays(&args, 1, &["marketplace init", "release patch"]);
+}
+
+/// The code block after a comment in a page of the SDK book. Nothing when the
+/// Deckly repository is not around this crate.
+fn from_the_book(page: &str, comment: &str) -> Option<Value> {
+    let crate_dir = std::env::var_os("CARGO_MANIFEST_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into());
+    let book = crate_dir.ancestors().nth(2)?.join("docs/sdk");
+    if !book.join("SUMMARY.md").is_file() {
+        return None;
+    }
+    let text = fs::read_to_string(book.join(page)).unwrap();
+    let block = text.split(comment).nth(1).unwrap();
+    let block = block.split("```json").nth(1).unwrap();
+    Some(serde_json::from_str(block.split("```").next().unwrap()).unwrap())
+}
+
+/// Every field name in a JSON value, with the fields it is in.
+fn fields(value: &Value, at: &str, found: &mut std::collections::BTreeSet<String>) {
+    match value {
+        Value::Object(map) => {
+            for (key, value) in map {
+                let at = format!("{at}/{key}");
+                fields(value, &at, found);
+                found.insert(at);
+            }
+        }
+        Value::Array(list) => list.iter().for_each(|v| fields(v, at, found)),
+        _ => {}
+    }
+}
+
+/// The listing that the book shows passes, and the record that it tells
+/// people to write by hand is the one this tool makes from it.
+#[test]
+fn the_examples_in_the_book_are_what_is_submitted() {
+    let Some(shown) = from_the_book("publish/listing.md", "<!-- listing:") else {
+        return;
+    };
+    let w = World::ready("book");
+    w.write("marketplace/listing.json", &shown.to_string());
+    fs::write(w.project.join("marketplace/media/keys.png"), png(3)).unwrap();
+    w.release_version("0.0.2");
+    let targets = [LINUX, MAC, "x86_64-pc-windows-msvc"];
+    let bytes = package_for("0.0.2", &targets);
+    fs::write(w.root.join("github/assets/2"), &bytes).unwrap();
+    w.answer(
+        &RELEASED.replace("0.0.1", "0.0.2"),
+        &finished("0.0.2", &bytes).to_string(),
+    );
+    w.publish(&["--approve-submission", "0.0.2"])
+        .says(0, &["Submitted com.example.clock 0.0.2"]);
+
+    let made = w.record("0.0.2");
+    let by_hand = from_the_book("publish/submit.md", "<!-- record:").unwrap();
+    let all = |value: &Value| {
+        let mut found = std::collections::BTreeSet::new();
+        fields(value, "", &mut found);
+        found
+    };
+    assert_eq!(all(&by_hand), all(&made));
+    for (key, value) in by_hand.as_object().unwrap() {
+        // These hold the facts of one release.
+        if !["version", "source", "packages", "media"].contains(&key.as_str()) {
+            assert_eq!(value, &made[key], "{key}");
+        }
+    }
+    assert_eq!(
+        by_hand["packages"][0]["targets"],
+        shown["packages"][0]["targets"]
+    );
+
+    let file = format!("{BRANCH}:plugins/{ID}/plugin.json");
+    let made: Value = serde_json::from_str(&w.at("ada/marketplace", &["show", &file])).unwrap();
+    let by_hand = from_the_book("publish/submit.md", "`plugins/<plugin id>/plugin.json`").unwrap();
+    assert_eq!(all(&by_hand), all(&made));
+    assert_eq!(by_hand["badge"], made["badge"]);
 }
 
 #[test]
