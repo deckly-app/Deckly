@@ -117,14 +117,6 @@ fn endless(bytes: Vec<u8>) -> Serve {
     Serve::Slow(bytes, rate)
 }
 
-/// How many threads of the line there are; nothing where that is not known.
-fn threads() -> usize {
-    let tasks = std::fs::read_dir("/proc/self/task").into_iter().flatten();
-    let names = tasks.flatten().map(|t| t.path().join("comm"));
-    let names = names.filter_map(|name| std::fs::read_to_string(name).ok());
-    names.filter(|n| n.starts_with("deckly-plugin-i")).count()
-}
-
 #[test]
 fn more_than_a_hundred_are_updated_with_three_downloads_and_one_start_at_a_time() {
     const COUNT: usize = 104;
@@ -158,12 +150,13 @@ fn more_than_a_hundred_are_updated_with_three_downloads_and_one_start_at_a_time(
     assert!(rig.screen.window.manager.all().is_none());
     rig.click("  Update 104 plugins");
     let dice = rig.screen.window.index.as_ref().unwrap().get(DICE).cloned();
+    let line = rig.screen.window.manager.clone();
     let (mut most_threads, mut asked, mut dice_at) = (0, false, None);
     let mut slowest = Duration::ZERO;
     // The first start of a new program takes long on macOS, and there are
     // more than a hundred, one after another.
     wait_up_to(Duration::from_secs(180), "all updates", || {
-        most_threads = most_threads.max(threads());
+        most_threads = most_threads.max(line.workers());
         let start = Instant::now();
         rig.screen.frame(Vec::new());
         slowest = slowest.max(start.elapsed());
@@ -194,7 +187,7 @@ fn more_than_a_hundred_are_updated_with_three_downloads_and_one_start_at_a_time(
     assert_eq!(rig.started(DECKLY, "0.0.1"), 1);
     assert_eq!(rig.status(DECKLY), Some(Status::Running));
     assert_eq!(rig.count(), 0);
-    wait("the end of the threads", || threads() == 0);
+    wait("the end of the threads", || line.workers() == 0);
     rig.no_downloads_left();
 }
 

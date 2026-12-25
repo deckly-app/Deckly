@@ -236,7 +236,7 @@ fn measure_a_queue_of_120_updates() {
                     -60.0
                 }),
             ));
-            most = most.max(threads());
+            most = most.max(rig.screen.window.manager.workers());
             std::thread::sleep(Duration::from_millis(8));
         }
         let total = start.elapsed();
