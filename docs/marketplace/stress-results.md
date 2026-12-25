@@ -11,7 +11,8 @@ scripts), a test signing key, and a file server on the same computer.
 - Computer: AMD Ryzen 7 7700X (8 cores), 32 GB, Linux 7.4 (CachyOS), rustc 1.99.1.
 - Speed: release build. "Memory" below means folders on tmpfs, "disk" means
   btrfs on a SATA SSD (Kingston SKC400).
-- Windows and macOS: nothing was run. See [Unknown](#unknown).
+- Windows and macOS: nothing was measured. The tests of the CI run there; see
+  [Unknown](#unknown).
 
 ## Speed
 
@@ -118,10 +119,25 @@ seconds.
 
 ## Unknown
 
-- **Windows and macOS.** The code and the tests compile for both. The tests
-  with plugins are shell scripts and run on Unix only, so on Windows nothing
-  of this is tested; there a running program's files cannot be replaced, which
-  is where a difference is most likely.
+- **Windows and macOS, beyond the CI.** Since 2026-12-25 the tests with
+  plugins run on the CI's Windows and macOS as well: installing, updating a
+  running plugin, an update that fails, going back, revoking, removing, the
+  queue, and Deckly killed in the middle (7 kills of an update, 5 of an
+  import). On Windows a small program of the tests stands in for the shell
+  scripts. They found one thing that only Windows does and one that every
+  system does, both fixed; see `rollback/left_running.rs`:
+  - A program that a plugin had left running kept the plugin's folder in
+    use, so the plugin could be neither updated nor removed, and after a
+    failed update no version could be put back.
+  - A plugin that stopped was shown as running for as long as a program that
+    it had started ran.
+
+  Not known: the program itself on a real Windows or macOS computer, a virus
+  scanner that holds files for more than two seconds, plugins that leave a
+  web view behind, and the speed. A Windows plugin that hangs while Deckly is
+  killed keeps its folder until it ends; Deckly then says so and puts
+  nothing in its place. The ignored tests (60 and 170 kills, a full disk)
+  were run on Linux only.
 - **Wayland.** The program was started and looked at, but not operated: the
   separate compositor had no mouse. The tests do not depend on either.
 - **A power cut.** Killing a process does not lose what the system has yet to

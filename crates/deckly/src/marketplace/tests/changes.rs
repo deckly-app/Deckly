@@ -527,11 +527,8 @@ fn a_copy_from_elsewhere_is_never_replaced() {
 
     // Neither is a development link.
     let project = rig.root.path().join("project");
-    let status = std::process::Command::new("cp")
-        .args(["-r".into(), rig.root.path().join("plugins").join(DECKLY)])
-        .arg(&project)
-        .status();
-    assert!(status.unwrap().success());
+    let installed = rig.root.path().join("plugins").join(DECKLY);
+    crate::marketplace::fixtures::plugin::copy_dir(&installed, &project);
     rig.host.remove(DECKLY).unwrap();
     let links = serde_json::json!({"plugins": {DECKLY: project}});
     let file = rig.root.path().join("dev-plugins.json");

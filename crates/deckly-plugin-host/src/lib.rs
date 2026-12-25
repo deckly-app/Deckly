@@ -15,6 +15,7 @@ pub mod install;
 pub mod manifest;
 mod node;
 mod pipe;
+mod process;
 pub mod protocol;
 mod provenance;
 mod server;
@@ -365,6 +366,7 @@ impl Host {
             shared,
             events,
             slots: HashMap::new(),
+            families: HashMap::new(),
             replacing: HashMap::new(),
             stuck: Vec::new(),
             inspector_child: None,
@@ -916,6 +918,8 @@ struct Supervisor {
     shared: Arc<Mutex<Shared>>,
     events: Sender<HostEvent>,
     slots: HashMap<String, Slot>,
+    /// What runs, or was left running, of each plugin.
+    families: HashMap<String, process::Family>,
     /// By plugin id.
     replacing: HashMap<String, Replacing>,
     /// Interrupted replacements that cannot be undone, and why. Their
@@ -983,6 +987,7 @@ impl Supervisor {
                     }
                     self.stop(&id);
                     self.slots.remove(&id);
+                    self.release(&id);
                     let result =
                         install::remove(&self.config.plugins_dir, &id).map_err(|e| e.to_string());
                     if result.is_ok() {
@@ -1149,6 +1154,7 @@ impl Supervisor {
         if !self.is_linked(&id) {
             self.stop(&id);
             self.slots.remove(&id);
+            self.release(&id);
         }
         match install::place(staged, &self.config.plugins_dir) {
             Ok(Some(replacement)) => {
@@ -1519,6 +1525,7 @@ impl Supervisor {
         if !self.is_linked(id) {
             self.stop(id);
             self.slots.remove(id);
+            self.release(id);
         }
         let copies = self.provenance.read(id).unwrap_or_default();
         let back = copies
@@ -1805,6 +1812,7 @@ impl Supervisor {
                 self.stop(id);
                 self.slots.remove(id);
             }
+            self.release(id);
             if let Err(e) = refresh_copy(source, &run) {
                 plugin.status = Status::Failed(e);
                 return plugin;
@@ -2054,6 +2062,11 @@ impl Supervisor {
         self.server.allow(&token, REGISTER_PLUGIN);
         match command.spawn() {
             Ok(child) => {
+                // Web views share processes of the system with those of other
+                // plugins, and deckly-web ends its own.
+                if !web {
+                    self.started(id, &child);
+                }
                 let slot = self.slots.entry(id.to_owned()).or_default();
                 slot.child = Some(child);
                 slot.token = Some(token);
@@ -2100,7 +2113,12 @@ impl Supervisor {
         };
         hide_console(&mut command);
         let token = uuid::Uuid::new_v4().simple().to_string();
-        let started = command.spawn().and_then(|mut child| {
+        let spawned = command.spawn();
+        if let Ok(child) = &spawned {
+            // At once: what it starts before this is not seen.
+            self.started(id, child);
+        }
+        let started = spawned.and_then(|mut child| {
             let pipes = child.stdin.take().zip(child.stdout.take());
             let Some((stdin, stdout)) = pipes else {
                 end_child(child, false);
@@ -2134,6 +2152,19 @@ impl Supervisor {
                 return;
             }
         };
+        let ctl = self.ctl.clone();
+        let (pid, ptoken) = (id.to_owned(), token.clone());
+        let exited = process::watch(&child, move || {
+            // Nothing happens when the end of its output has said so.
+            let _ = ctl.send(Ctl::Pipe {
+                id: pid,
+                token: ptoken,
+                event: pipe::Incoming::Closed,
+            });
+        });
+        if let Err(e) = exited {
+            self.note(id, &format!("cannot watch for its exit: {e}"));
+        }
         let hello = pipe::hello(&self.config.app.language, &lock(&self.shared).devices);
         if debug() {
             self.note(id, &format!("-> {hello:?}"));
@@ -2330,6 +2361,26 @@ impl Supervisor {
             .clone()
             .filter(|p| p.is_file())
             .ok_or_else(|| "needs the deckly-web helper, which is not installed".to_owned())
+    }
+
+    /// Remembers a plugin process that was just started, for
+    /// [`Supervisor::release`].
+    fn started(&mut self, id: &str, child: &Child) {
+        let family = self.families.entry(id.to_owned()).or_default();
+        if let Err(e) = family.add(child) {
+            self.note(
+                id,
+                &format!("programs it leaves running are not ended: {e}"),
+            );
+        }
+    }
+
+    /// Ends what a stopped plugin left running, where that would keep its
+    /// files from being moved or deleted (Windows).
+    fn release(&mut self, id: &str) {
+        if let Some(family) = self.families.remove(id) {
+            family.end();
+        }
     }
 
     /// Stops a plugin's process without restarting it.
@@ -2874,6 +2925,7 @@ fn late_node_install_only_starts_current_waiters() {
         events: channel().0,
         ctl: channel().0,
         slots: HashMap::new(),
+        families: HashMap::new(),
         replacing: HashMap::new(),
         stuck: vec![],
         inspector_child: None,

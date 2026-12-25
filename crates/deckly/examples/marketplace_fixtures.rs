@@ -10,8 +10,8 @@
 //! ```
 //!
 //! The number after `serve` is how many bytes a second it sends, to see a
-//! download at work. The plugins are shell scripts that do nothing, so they
-//! install but do not start on Windows.
+//! download at work. The plugins do nothing. On Windows, which runs no shell
+//! scripts, `rustc` compiles the program that they share.
 //!
 //! `/tmp/market/host-later` is what the same Marketplace offers later on, with
 //! updates of a few plugins: Sample Focus Timer and Sample Clock are plain

@@ -1,7 +1,6 @@
 //! Keeping the release before the installed one, and going back to it, with
 //! Deckly stopped at each step. Everything runs in throwaway folders with
-//! shell scripts as plugins; nothing of the user's Deckly is touched.
-#![cfg(unix)]
+//! small programs as plugins; nothing of the user's Deckly is touched.
 #![allow(clippy::unwrap_used)] // Helpers of the tests fail the test.
 
 use deckly_plugin_host::proto::{PluginMessage, current_target, encode_message};
@@ -15,6 +14,9 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+#[path = "rollback/left_running.rs"]
+mod left_running;
+mod plugin;
 #[path = "rollback/revoked.rs"]
 mod revoked;
 
@@ -63,6 +65,17 @@ impl Fixture {
 
     /// A release whose program notes its version before `script` runs.
     fn package(&self, publisher: &str, version: &str, script: &str) -> (PathBuf, Release) {
+        self.package_with(publisher, version, script, &[])
+    }
+
+    /// The same with more files, by name.
+    fn package_with(
+        &self,
+        publisher: &str,
+        version: &str,
+        script: &str,
+        more: &[(&str, Vec<u8>)],
+    ) -> (PathBuf, Release) {
         let manifest = serde_json::json!({
             "id": ID, "name": ID, "version": version, "protocol": 1,
             "programs": {current_target(): "run"},
@@ -72,7 +85,7 @@ impl Fixture {
             sdk: String::new(),
         };
         let run = format!(
-            "#!/bin/sh\necho {version} >> '{}'\n{script}\n",
+            "echo {version} >> '{}'\n{script}",
             self.0.join("starts").display()
         );
         let file = self.0.join(format!("{publisher}-{version}.decklyPlugin"));
@@ -80,8 +93,11 @@ impl Fixture {
         for (name, bytes) in [
             ("deckly-plugin.json", manifest.to_string().into_bytes()),
             ("ready", encode_message(&ready).unwrap()),
-            ("run", run.into_bytes()),
-        ] {
+            ("run", plugin::program(&run).unwrap()),
+        ]
+        .into_iter()
+        .chain(more.iter().cloned())
+        {
             let options = zip::write::SimpleFileOptions::default().unix_permissions(0o755);
             zip.start_file(format!("{ID}/{name}"), options).unwrap();
             zip.write_all(&bytes).unwrap();
@@ -459,11 +475,7 @@ fn a_stop_between_any_two_steps_leaves_one_working_copy() {
 
     // In the middle of a way back: version 1 is in place and did not answer.
     rename(ID, PREVIOUS);
-    let copied = std::process::Command::new("cp")
-        .arg("-r")
-        .args([f.folder(KEPT), f.folder(ID)])
-        .status();
-    assert!(copied.unwrap().success());
+    plugin::copy_dir(&f.folder(KEPT), &f.folder(ID));
     let deckly = f.start();
     deckly.runs("2");
     assert_eq!(deckly.kept().as_deref(), Some("1"));

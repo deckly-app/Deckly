@@ -393,17 +393,18 @@ fn sync_tree(dir: &Path) -> io::Result<()> {
         if kind.is_dir() {
             sync_tree(&entry.path())?;
         } else if kind.is_file() {
-            // Windows flushes only files opened for writing.
-            let file = File::options()
-                .read(true)
-                .write(cfg!(windows))
-                .open(entry.path());
-            match file {
-                Ok(file) => file.sync_all()?,
+            // Windows flushes only files opened for writing. A virus scanner
+            // may hold a new one for a moment.
+            let mut options = File::options();
+            options.read(true).write(cfg!(windows));
+            let file = retry(|| match options.open(entry.path()) {
                 // A read-only file on Windows, an unreadable one elsewhere:
                 // left to the system to write out.
-                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {}
-                Err(e) => return Err(e),
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Ok(None),
+                file => file.map(Some),
+            })?;
+            if let Some(file) = file {
+                file.sync_all()?;
             }
         }
     }
@@ -788,25 +789,40 @@ fn rename(from: &Path, to: &Path) -> io::Result<()> {
     if DENY_MOVE.with(|path| path.borrow().as_path() == from) {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    retry(|| std::fs::rename(from, to))?;
+    retry(|| std::fs::rename(from, to)).map_err(|e| in_use(e, from))?;
     if let Some(dir) = to.parent() {
         sync_dir(dir);
     }
     Ok(())
 }
 
-/// A just-stopped plugin can keep its files locked for a moment on Windows.
-/// Elsewhere a second try would only hold up the other plugins.
-fn retry(mut op: impl FnMut() -> io::Result<()>) -> io::Result<()> {
-    let mut last = Ok(());
-    for _ in 0..20 {
-        last = op();
-        if last.is_ok() || !cfg!(windows) {
+/// A just-stopped plugin or a virus scanner can keep files locked for a
+/// moment on Windows. Elsewhere a second try would only hold up the other
+/// plugins.
+pub(crate) fn retry<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let mut result = op();
+    for _ in 1..20 {
+        if result.is_ok() || !cfg!(windows) {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
+        result = op();
     }
-    last
+    result
+}
+
+/// Says in plain words what Windows calls "Access is denied".
+fn in_use(e: io::Error, dir: &Path) -> io::Error {
+    // ERROR_SHARING_VIOLATION has no kind of its own.
+    let locked = e.kind() == io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(32);
+    if !cfg!(windows) || !locked {
+        return e;
+    }
+    let why = format!(
+        "a program still uses the folder {}; close it, or restart the computer ({e})",
+        dir.display()
+    );
+    io::Error::new(e.kind(), why)
 }
 
 #[cfg(test)]

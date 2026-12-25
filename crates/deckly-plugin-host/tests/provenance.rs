@@ -1,19 +1,19 @@
 //! Where installed plugins came from, and the check before each start that
 //! an installed copy is still the one Deckly installed. Everything runs in
-//! throwaway folders with shell scripts as plugins; nothing of the user's
+//! throwaway folders with small programs as plugins; nothing of the user's
 //! Deckly is touched.
-#![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::panic)] // Helpers of the tests fail the test.
 
 use deckly_plugin_host::proto::{PluginMessage, current_target, encode_message};
 use deckly_plugin_host::{
     AppInfo, Config, DevConfig, Host, HostEvent, Origin, Release, SettingsGate, Status,
 };
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+
+mod plugin;
 
 const ID: &str = "com.example.provenance";
 
@@ -60,11 +60,10 @@ impl Fixture {
         std::fs::write(dir.join("ready"), encode_message(&ready).unwrap()).unwrap();
         let starts = self.0.join("starts");
         let script = format!(
-            "#!/bin/sh\necho \"{id} {version}\" >> '{}'\n{script}\n",
+            "echo \"{id} {version}\" >> '{}'\n{script}",
             starts.display()
         );
-        std::fs::write(dir.join("run"), script).unwrap();
-        std::fs::set_permissions(dir.join("run"), PermissionsExt::from_mode(0o755)).unwrap();
+        plugin::write_program(&dir.join("run"), &script);
         dir
     }
 
@@ -180,12 +179,7 @@ fn a_replaced_program_never_starts() {
     f.install_first();
     let starts = f.starts();
     let program = f.installed(ID).join("run");
-    let text = std::fs::read_to_string(&program).unwrap();
-    std::fs::write(
-        &program,
-        text.replace(WORKS, &format!("touch replaced; {WORKS}")),
-    )
-    .unwrap();
+    plugin::write_program(&program, &format!("touch replaced; {WORKS}"));
     let deckly = f.start();
     let why = deckly.refused(ID);
     assert!(why.contains("changed"), "{why}");
@@ -501,8 +495,8 @@ fn a_copy_recorded_after_it_ran_goes_on_when_its_log_grows() {
 
     // A changed copy the user kept, and a folder with logs installed.
     let program = f.installed(ID).join("run");
-    let text = std::fs::read_to_string(&program).unwrap();
-    std::fs::write(&program, format!("{text}# changed\n")).unwrap();
+    let good = std::fs::read(&program).unwrap();
+    std::fs::write(&program, [&good[..], b"# changed\n"].concat()).unwrap();
     let deckly = f.start();
     deckly.refused(ID);
     deckly.host.keep_copy(ID).unwrap();
@@ -657,18 +651,17 @@ fn sdk_plugin(f: &Fixture) -> PathBuf {
     let action = format!("{ID}.a");
     let manifest = serde_json::json!({
         "UUID": ID, "Name": "P", "Version": "1",
-        "CodePathLin": "run", "CodePathMac": "run",
+        "CodePathLin": "run", "CodePathMac": "run", "CodePathWin": "run",
         "Actions": [{"UUID": action, "Name": "A", "PropertyInspectorPath": "ui/page.html"}],
     });
     std::fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
     std::fs::write(dir.join("ui/page.html"), "<p>settings</p>").unwrap();
     let args = f.0.join("plugin-args");
     let script = format!(
-        "#!/bin/sh\necho \"$2 $4\" > '{0}.new'\nmv '{0}.new' '{0}'\nexec sleep 1000\n",
+        "echo \"$2 $4\" > '{0}.new'\nmv '{0}.new' '{0}'\nexec sleep 1000",
         args.display()
     );
-    std::fs::write(dir.join("run"), script).unwrap();
-    std::fs::set_permissions(dir.join("run"), PermissionsExt::from_mode(0o755)).unwrap();
+    plugin::write_program(&dir.join("run"), &script);
     dir
 }
 
@@ -693,11 +686,10 @@ impl Fixture {
         let helper = self.0.join("web");
         let opened = self.0.join("opened");
         let script = format!(
-            "#!/bin/sh\necho \"$@\" > '{0}.new'\nmv '{0}.new' '{0}'\nexec sleep 1000\n",
+            "echo \"$@\" > '{0}.new'\nmv '{0}.new' '{0}'\nexec sleep 1000",
             opened.display()
         );
-        std::fs::write(&helper, script).unwrap();
-        std::fs::set_permissions(&helper, PermissionsExt::from_mode(0o755)).unwrap();
+        plugin::write_program(&helper, &script);
         let mut config = self.config();
         config.web_helper = Some(helper);
         let (tx, events) = channel();
@@ -928,8 +920,11 @@ fn a_release_never_takes_the_place_of_a_copy_from_elsewhere() {
 
     // A copy that changed and was kept is nobody's.
     let log = f.installed(ID).join("run");
-    let text = std::fs::read_to_string(&log).unwrap() + "\n";
-    std::fs::write(&log, text).unwrap();
+    let program = std::fs::read(&log).unwrap();
+    // A program that runs can be moved, but not written to.
+    std::fs::rename(&log, f.0.join("moved")).unwrap();
+    std::fs::write(&log, [&program[..], b"\n"].concat()).unwrap();
+    plugin::make_executable(&log);
     deckly.host.restart(ID);
     deckly.refused(ID);
     refused("publisher other");
