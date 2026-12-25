@@ -33,8 +33,8 @@ deckly-sdk = { path = "crates/deckly-sdk", version = "0.0.2" }
 # not on crates.io, so a full commit of their repository is pinned; move both
 # together. `deckly-trust` brings `tough` and `aws-lc-rs`, which needs a C
 # compiler.
-deckly-catalog = { git = "https://github.com/deckly-app/marketplace", rev = "f3851839428e1bd99db175403b29499079d274e4" }
-deckly-trust = { git = "https://github.com/deckly-app/marketplace", rev = "f3851839428e1bd99db175403b29499079d274e4" }
+deckly-catalog = { git = "https://github.com/deckly-app/marketplace", rev = "37f7a58f0997643f910f514f2d86cea453134035" }
+deckly-trust = { git = "https://github.com/deckly-app/marketplace", rev = "37f7a58f0997643f910f514f2d86cea453134035" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 

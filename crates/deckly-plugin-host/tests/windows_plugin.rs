@@ -68,6 +68,7 @@ fn a_windows_program_starts_through_wine_and_is_told_it_runs_on_windows() {
                 font: String::new(),
             },
             dev: None,
+            revoked: None,
         },
         events,
     )

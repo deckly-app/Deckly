@@ -27,7 +27,7 @@ pub use guard::{GUARD_ARG, run_guard};
 pub use manifest::{Entry, Manifest};
 pub use pipe::session;
 pub use protocol::{AppInfo, Command, DeviceInfo, Instance, TitleParameters};
-pub use provenance::{Declared, Origin, Provenance, Release};
+pub use provenance::{Declared, Origin, Provenance, Release, Revoked};
 
 use protocol::{REGISTER_INSPECTOR, REGISTER_PLUGIN};
 use server::{Server, ServerEvent};
@@ -79,6 +79,10 @@ pub struct Config {
     /// Development plugins: folders linked by the plugin tool. `None` runs
     /// none.
     pub dev: Option<DevConfig>,
+    /// Finds out what is known to be revoked without asking anybody. Runs on
+    /// the host's own thread before the first plugin starts. It only adds to
+    /// what is blocked already; [`Host::set_revoked`] decides anew.
+    pub revoked: Option<Box<dyn FnOnce() -> Vec<Revoked> + Send>>,
 }
 
 /// Where the plugin tool's links are, and where linked plugins run from.
@@ -101,6 +105,9 @@ pub enum Status {
     Installing(String),
     /// Turned off by the user ([`Host::set_enabled`]).
     Disabled,
+    /// Its package was revoked, for this reason ([`Host::set_revoked`]). It
+    /// does not start until that ends or another version is installed.
+    Blocked(String),
     /// Not running, with the reason.
     Failed(String),
 }
@@ -161,6 +168,9 @@ pub enum HostEvent {
         instance: Instance,
         command: Command,
     },
+    /// An installed copy was found to be revoked just now, and stopped if it
+    /// ran.
+    Blocked { plugin: String, reason: String },
     /// The plugin list or a plugin's status changed.
     Changed,
 }
@@ -261,6 +271,7 @@ enum Ctl {
         Sender<Result<String, String>>,
     ),
     SetEnabled(String, bool, Sender<Result<(), String>>),
+    SetRevoked(Vec<Revoked>),
     KeepCopy(String, Sender<Result<(), String>>),
     Remove(String, Sender<Result<(), String>>),
     OpenInspector(Instance),
@@ -355,10 +366,16 @@ impl Host {
             stuck: Vec::new(),
             inspector_child: None,
             inspector_waiting: None,
+            revoked: provenance::Reasons::new(),
         };
         std::thread::Builder::new()
             .name("deckly-plugins".into())
-            .spawn(move || supervisor.run(rx))?;
+            .spawn(move || {
+                if let Some(known) = supervisor.config.revoked.take() {
+                    supervisor.learn(known(), false);
+                }
+                supervisor.run(rx);
+            })?;
         let _ = host.ctl.send(Ctl::Rescan);
         Ok(host)
     }
@@ -824,6 +841,17 @@ impl Host {
             .unwrap_or_else(|_| Err("the plugin host stopped".into()))
     }
 
+    /// Every package that is revoked now, from a list that was just checked.
+    /// An installed copy of one is stopped and not started again, also after
+    /// a restart without a network, and none is installed or gone back to.
+    /// Copies blocked for a package that is not in the list may run again.
+    /// What a plugin saved stays, and other copies go on. A copy linked for
+    /// development is the user's own and not affected. Does not block; every
+    /// later call sees the new list.
+    pub fn set_revoked(&self, all: Vec<Revoked>) {
+        let _ = self.ctl.send(Ctl::SetRevoked(all));
+    }
+
     /// Stops and deletes an installed plugin. Blocks until done.
     pub fn remove(&self, plugin: &str) -> Result<(), String> {
         let (tx, rx) = channel();
@@ -893,6 +921,9 @@ struct Supervisor {
     /// A Node.js of another major used when a major could not be installed.
     node_fallback: HashMap<String, PathBuf>,
     ctl: Sender<Ctl>,
+    /// What must not run, from the last list this host was given. The
+    /// install records remember it for the copies that were there.
+    revoked: provenance::Reasons,
 }
 
 impl Supervisor {
@@ -927,6 +958,7 @@ impl Supervisor {
                 Some(Ctl::SetEnabled(id, enabled, reply)) => {
                     let _ = reply.send(self.set_enabled(&id, enabled));
                 }
+                Some(Ctl::SetRevoked(all)) => self.learn(all, true),
                 Some(Ctl::KeepCopy(id, reply)) => {
                     let _ = reply.send(self.keep_copy(&id));
                 }
@@ -992,18 +1024,89 @@ impl Supervisor {
             .any(|p| p.id == id && p.source.is_some())
     }
 
+    /// Takes a new list of revoked packages: remembers those this computer
+    /// has, stops their copies, and lets the others run again if the list is
+    /// `complete`.
+    fn learn(&mut self, all: Vec<Revoked>, complete: bool) {
+        let all = all.into_iter();
+        self.revoked = all
+            .map(|r| (r.sha256.to_ascii_lowercase(), r.reason))
+            .collect();
+        for id in self.provenance.ids() {
+            // Stopped all the same; only a later start would not know.
+            if let Err(e) = self.provenance.mark(&id, &self.revoked, complete) {
+                self.note(&id, &format!("cannot remember what is revoked: {e}"));
+            }
+        }
+        let plugins = lock(&self.shared).plugins.clone();
+        let mut changed = false;
+        for p in plugins.iter().filter(|p| p.source.is_none()) {
+            let copies = self.provenance.read(&p.id).unwrap_or_default();
+            let installed = p.recorded.as_ref();
+            let installed = installed.and_then(|r| copies.iter().find(|c| c.id == r.copy));
+            let why = installed.and_then(|copy| self.why_blocked(&p.id, copy));
+            let was = match &p.status {
+                Status::Blocked(why) => Some(why),
+                _ => None,
+            };
+            if was != why.as_ref() {
+                changed = true;
+                if let (None, Some(reason)) = (was, why) {
+                    self.note(&p.id, &format!("blocked, because it was revoked: {reason}"));
+                    self.stop(&p.id);
+                    // The next look at the folder finds it blocked.
+                    self.slots.remove(&p.id);
+                    self.emit(HostEvent::Blocked {
+                        plugin: p.id.clone(),
+                        reason,
+                    });
+                }
+            }
+            let kept = p.kept.as_ref().and_then(|_| {
+                let kept = self.provenance.kept(&p.id).ok()??;
+                self.why_blocked(&p.id, &kept)
+            });
+            let mut s = lock(&self.shared);
+            let p = s.plugins.iter_mut().find(|q| q.id == p.id);
+            if let Some(now) = p.and_then(|p| p.kept.as_mut()) {
+                now.blocked = kept;
+            }
+        }
+        if changed {
+            self.rescan();
+        }
+    }
+
+    /// Why a copy must not run: its package is on the last list, or an
+    /// earlier one said so and no complete one has ended that.
+    fn why_blocked(&self, id: &str, copy: &provenance::Copy) -> Option<String> {
+        let package = copy.package_sha256().map(str::to_ascii_lowercase);
+        let listed = package.and_then(|p| self.revoked.get(&p).cloned());
+        listed.or_else(|| self.provenance.why_blocked(id, copy))
+    }
+
     fn install(
         &mut self,
         staged: install::Staged,
-        copy: provenance::Copy,
+        mut copy: provenance::Copy,
         terms: Option<Terms>,
         reply: Sender<Result<String, String>>,
     ) {
         let id = staged.manifest.uuid.clone();
+        copy.recognize(&self.provenance.read(&id).unwrap_or_default());
         // Both protocols share one process slot and one settings namespace.
         let ready = staged
             .check_destination(&self.config.plugins_dir)
             .map_err(|e| e.to_string())
+            // Wherever it comes from: a file, a backup, the catalog or the
+            // version kept to go back to.
+            .and_then(|()| match self.why_blocked(&id, &copy) {
+                Some(why) => Err(format!(
+                    "version {} was revoked and is blocked: {why}",
+                    copy.version()
+                )),
+                None => Ok(()),
+            })
             .and_then(|()| match terms {
                 Some(terms) => self
                     .check_replaceable(&id, &terms.origin)
@@ -1132,7 +1235,8 @@ impl Supervisor {
             let dir = install::kept_dir(&self.config.plugins_dir, id);
             let manifest = pipe::load(&dir).ok().filter(|m| m.uuid == id)?;
             provenance::compare(&dir, &manifest, &kept).ok()?;
-            Some(found)
+            let blocked = self.why_blocked(id, &kept);
+            Some(Provenance { blocked, ..found })
         };
         let kept = installed.and_then(find);
         if let Some(p) = lock(&self.shared).plugins.iter_mut().find(|p| p.id == id) {
@@ -1179,6 +1283,11 @@ impl Supervisor {
             .find(|p| p.id == id)
             .map(|p| p.dir.clone())
             .ok_or_else(|| format!("Deckly has no plugin {id}"))?;
+        // A change does not make a revoked copy a good one.
+        let copies = self.provenance.read(id).unwrap_or_default();
+        if let Some(why) = copies.iter().find_map(|c| self.why_blocked(id, c)) {
+            return Err(format!("it was revoked and is blocked: {why}"));
+        }
         let manifest = if pipe::is_plugin_dir(&dir) {
             pipe::load(&dir)?
         } else {
@@ -1210,6 +1319,7 @@ impl Supervisor {
                 package_sha256: None,
                 declared: None,
                 came_back: None,
+                blocked: None,
             });
         }
         let set_recorded = |recorded: Option<Provenance>| {
@@ -1218,9 +1328,11 @@ impl Supervisor {
             }
             self.look_for_kept(id);
         };
+        let mut blocked = None;
         let refused = match self.provenance.check(id, dir, manifest) {
             provenance::Verdict::Same(copy, count) => match copy.provenance() {
-                Some(found) => {
+                Some(mut found) => {
+                    found.blocked = self.why_blocked(id, &copy);
                     if count > 1 && !self.replacing.contains_key(id) {
                         let _ = self.provenance.keep_only(id, &copy.id);
                     }
@@ -1231,18 +1343,24 @@ impl Supervisor {
                 None => "its install record is damaged; install it again".to_owned(),
             },
             provenance::Verdict::Unrecorded => {
-                let found = Provenance {
+                let mut found = Provenance {
                     copy: String::new(),
                     origin: Origin::Manual,
                     version: manifest.version.clone(),
                     package_sha256: None,
                     declared: None,
                     came_back: None,
+                    blocked: None,
                 };
                 // Without a record it cannot be checked, as before Deckly
                 // kept records; it still runs.
                 let recorded = provenance::record(dir, manifest, &Origin::Manual, None)
-                    .and_then(|copy| self.provenance.push(id, copy));
+                    .and_then(|copy| {
+                        // Its files, put back by hand after it was removed.
+                        found.blocked = self.why_blocked(id, &copy);
+                        let recorded = copy.id.clone();
+                        self.provenance.push(id, copy).map(|()| found.copy = recorded)
+                    });
                 lock(&self.shared).changed.remove(id);
                 match recorded {
                     Ok(()) => self.note(id, "recorded its files as a copy installed by hand"),
@@ -1253,7 +1371,12 @@ impl Supervisor {
             }
             provenance::Verdict::Changed(why) => {
                 let copies = self.provenance.read(id).unwrap_or_default();
-                set_recorded(copies.last().and_then(provenance::Copy::provenance));
+                blocked = copies.last().and_then(|c| self.why_blocked(id, c));
+                let recorded = copies.last().and_then(provenance::Copy::provenance);
+                set_recorded(recorded.map(|found| Provenance {
+                    blocked: blocked.clone(),
+                    ..found
+                }));
                 why
             }
         };
@@ -1268,7 +1391,7 @@ impl Supervisor {
         }
         // Checked again at the next look at the plugins folder.
         self.slots.remove(id);
-        self.set_status(id, Status::Failed(refused));
+        self.set_status(id, blocked.map_or(Status::Failed(refused), Status::Blocked));
         None
     }
 
@@ -1279,6 +1402,10 @@ impl Supervisor {
         };
         let fail = |e: &dyn std::fmt::Display| format!("cannot finish replacing it: {e}");
         match self.worth_keeping(id, r) {
+            // Nobody may go back to it. One kept earlier is still good.
+            Some(previous) if self.why_blocked(id, &previous).is_some() => {
+                r.replacement.confirm().map_err(|e| fail(&e))?;
+            }
             Some(previous) => {
                 let earlier = self.provenance.kept(id).unwrap_or_default();
                 // Recorded first: a stop in between undoes the replacement,
@@ -1348,6 +1475,7 @@ impl Supervisor {
                 let s = lock(&self.shared);
                 match s.plugins.iter().find(|p| p.id == id).map(|p| &p.status) {
                     Some(Status::Failed(why)) => Some(why.clone()),
+                    Some(Status::Blocked(why)) => Some(format!("it was revoked: {why}")),
                     // Never started only to see whether it would.
                     Some(Status::Disabled) => {
                         drop(s);
@@ -1734,7 +1862,7 @@ impl Supervisor {
                 "Deckly has no plugin {id}; link or install it first"
             ));
         };
-        let started = if existed && !matches!(before, Status::Failed(_)) {
+        let started = if existed && !matches!(before, Status::Failed(_) | Status::Blocked(_)) {
             self.restart(id);
             "restarted"
         } else {
@@ -1742,6 +1870,7 @@ impl Supervisor {
         };
         match status(self) {
             Some(Status::Failed(e)) => Err(e),
+            Some(Status::Blocked(why)) => Err(format!("it was revoked and is blocked: {why}")),
             _ => Ok(started.to_owned()),
         }
     }
@@ -1776,8 +1905,16 @@ impl Supervisor {
             return;
         };
         let origin = provenance.origin.clone();
+        let blocked = provenance.blocked.clone();
         if let Some(p) = lock(&self.shared).plugins.iter_mut().find(|p| p.id == id) {
             p.provenance = Some(provenance);
+        }
+        if let Some(why) = blocked {
+            // Without a slot nothing starts it again, and the next look at
+            // the folder checks it anew.
+            self.slots.remove(id);
+            self.set_status(id, Status::Blocked(why));
+            return;
         }
         if !self.is_linked(id) && !self.provenance.enabled(id) {
             // Without a slot, the next look at the folder checks it again.
@@ -2429,6 +2566,9 @@ impl Supervisor {
             return Ok(());
         }
         match self.provenance.check(id, dir, manifest) {
+            provenance::Verdict::Same(copy, _) if self.why_blocked(id, &copy).is_some() => {
+                Err("this version of the plugin was revoked and is blocked".into())
+            }
             provenance::Verdict::Same(copy, _) if copy.holds(dir, page) => Ok(()),
             provenance::Verdict::Same(..) => {
                 Err("the page was not there when Deckly installed the plugin".into())
@@ -2707,6 +2847,7 @@ fn late_node_install_only_starts_current_waiters() {
             provenance_dir: scratch.join("installs"),
             guard: None,
             dev: None,
+            revoked: None,
             app: AppInfo {
                 language: "en".into(),
                 platform_version: String::new(),
@@ -2729,6 +2870,7 @@ fn late_node_install_only_starts_current_waiters() {
             vec!["com.example.old".into(), "com.example.other".into()],
         )]),
         node_fallback: HashMap::new(),
+        revoked: Default::default(),
     };
     supervisor.stop("com.example.old");
     // A launch attempt would fail (no program). The new same-ID copy

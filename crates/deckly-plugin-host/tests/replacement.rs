@@ -118,6 +118,7 @@ impl Fixture {
                 font: String::new(),
             },
             dev,
+            revoked: None,
         };
         Deckly {
             host: Host::start(config, tx).unwrap(),

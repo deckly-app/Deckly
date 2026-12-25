@@ -28,6 +28,11 @@
 //! started and nothing of it reaches the app; the user can install it again
 //! or keep it as it is, which records it as a changed copy the user kept.
 //!
+//! A record also keeps which packages of the plugin must not run
+//! ([`Blocked`]), of those this computer has had. That outlives a restart
+//! without a network, a damaged catalog and the copy itself; only a complete
+//! new list of revoked packages ends it ([`Store::mark`]).
+//!
 //! What the check does not catch, and why:
 //! - Files added to the folder after it was recorded are not looked at:
 //!   plugins write logs and caches there. A program that loads extra files
@@ -51,7 +56,7 @@
 use crate::manifest::{Entry, Manifest, find_file, valid_uuid};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -65,6 +70,8 @@ const MAX_RECORD_BYTES: u64 = 32 * 1024 * 1024;
 /// Copies one record keeps: the installed one, a replacement waiting to
 /// start, and one spare for a replacement that was interrupted.
 const MAX_COPIES: usize = 3;
+/// Blocked packages one record remembers; the oldest go first.
+const MAX_BLOCKED: usize = 32;
 /// Longest version text kept.
 const MAX_VERSION_BYTES: usize = 128;
 
@@ -206,6 +213,41 @@ pub struct Provenance {
     pub declared: Option<Arc<Declared>>,
     /// The kept copy ([`Provenance::copy`]) this one was put back from.
     pub came_back: Option<String>,
+    /// Why it must not run, for the user: its package was revoked.
+    pub blocked: Option<String>,
+}
+
+/// A package that must not run, whoever installed it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Revoked {
+    /// SHA-256 of the package file, in hex.
+    pub sha256: String,
+    /// For the user.
+    pub reason: String,
+}
+
+/// Why each revoked package was revoked, by its SHA-256 in lower case.
+pub(crate) type Reasons = HashMap<String, String>;
+
+/// A revoked package that this computer has had.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Blocked {
+    package_sha256: String,
+    reason: String,
+    /// SHA-256 of its manifest and program, to know it again when it comes
+    /// back as a folder, which has no package.
+    manifest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    program: Option<String>,
+}
+
+impl Blocked {
+    fn is(&self, copy: &Copy) -> bool {
+        match &copy.package_sha256 {
+            Some(package) => package.eq_ignore_ascii_case(&self.package_sha256),
+            None => copy.contents() == Some((self.manifest.as_str(), self.program.as_deref())),
+        }
+    }
 }
 
 /// One file of a copy: path inside the plugin folder (`/` between parts),
@@ -243,8 +285,40 @@ impl Copy {
         Origin::from_key(&self.origin)
     }
 
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
+    pub fn package_sha256(&self) -> Option<&str> {
+        self.package_sha256.as_deref()
+    }
+
+    /// SHA-256 of the manifest and of the program.
+    fn contents(&self) -> Option<(&str, Option<&str>)> {
+        let hash = |rel: &String| {
+            let file = self.files.iter().find(|f| f.0 == *rel);
+            file.map(|f| f.3.as_str())
+        };
+        let program = match &self.program {
+            Some(program) => Some(hash(program)?),
+            None => None,
+        };
+        Some((hash(&self.manifest)?, program))
+    }
+
+    /// Notes the package of a copy that came as a folder, if one of `known`
+    /// has the same manifest and program and still names its package.
+    pub fn recognize(&mut self, known: &[Copy]) {
+        if self.package_sha256.is_some() {
+            return;
+        }
+        let same = |c: &&Copy| c.package_sha256.is_some() && c.contents() == self.contents();
+        self.package_sha256 = known.iter().find(same).and_then(|c| c.package_sha256.clone());
+    }
+
     pub fn provenance(&self) -> Option<Provenance> {
         Some(Provenance {
+            blocked: None,
             copy: self.id.clone(),
             origin: self.origin()?,
             version: self.version.clone(),
@@ -282,6 +356,8 @@ struct Record {
     /// the installed folder is compared with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     kept: Option<Copy>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    blocked: Vec<Blocked>,
 }
 
 fn new_id() -> String {
@@ -654,7 +730,65 @@ impl Store {
         if record.kept == kept {
             return Ok(());
         }
-        self.save(id, record.copies, kept)
+        self.save(id, record.copies, kept, record.blocked)
+    }
+
+    /// The plugins that have a record.
+    pub fn ids(&self) -> Vec<String> {
+        let entries = std::fs::read_dir(&self.dir).into_iter().flatten().flatten();
+        entries
+            .filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                let id = name.strip_suffix(".json")?;
+                valid_uuid(id).then(|| id.to_owned())
+            })
+            .collect()
+    }
+
+    /// Remembers which of the plugin's packages are among `revoked`.
+    /// `complete`: that is everything revoked now, so a package that is not
+    /// among them may run again.
+    pub fn mark(&self, id: &str, revoked: &Reasons, complete: bool) -> Result<(), String> {
+        let Some(record) = self.load(id)? else {
+            return Ok(());
+        };
+        let mut blocked = record.blocked.clone();
+        if complete {
+            blocked.retain(|b| revoked.contains_key(&b.package_sha256));
+        }
+        for old in &mut blocked {
+            if let Some(reason) = revoked.get(&old.package_sha256) {
+                old.reason.clone_from(reason);
+            }
+        }
+        for copy in record.copies.iter().chain(&record.kept) {
+            let package = copy.package_sha256.as_ref().map(|p| p.to_ascii_lowercase());
+            let Some((package, reason)) = package.and_then(|p| revoked.get_key_value(&p)) else {
+                continue;
+            };
+            let known = blocked.iter().any(|b| b.package_sha256 == *package);
+            if let Some((manifest, program)) = copy.contents().filter(|_| !known) {
+                blocked.push(Blocked {
+                    package_sha256: package.clone(),
+                    reason: reason.clone(),
+                    manifest: manifest.to_owned(),
+                    program: program.map(str::to_owned),
+                });
+            }
+        }
+        let extra = blocked.len().saturating_sub(MAX_BLOCKED);
+        blocked.drain(..extra);
+        if blocked == record.blocked {
+            return Ok(());
+        }
+        self.save(id, record.copies, record.kept, blocked)
+    }
+
+    /// Why this copy must not run, as far as the record knows.
+    pub fn why_blocked(&self, id: &str, copy: &Copy) -> Option<String> {
+        let record = self.load(id).ok()??;
+        let found = record.blocked.into_iter().find(|b| b.is(copy))?;
+        Some(found.reason)
     }
 
     fn load(&self, id: &str) -> Result<Option<Record>, String> {
@@ -682,23 +816,38 @@ impl Store {
     /// Replaces the recorded copies of a plugin; the kept one stays.
     pub fn write(&self, id: &str, copies: &[Copy]) -> Result<(), String> {
         // A damaged record names no copy that could be used.
-        let kept = self.kept(id).unwrap_or_default();
-        self.save(id, copies.to_vec(), kept)
+        let (kept, blocked) = match self.load(id) {
+            Ok(Some(record)) => (record.kept, record.blocked),
+            _ => Default::default(),
+        };
+        self.save(id, copies.to_vec(), kept, blocked)
     }
 
     /// Writes a record through a temporary file, so a reader never sees half
     /// of it.
-    fn save(&self, id: &str, copies: Vec<Copy>, kept: Option<Copy>) -> Result<(), String> {
+    fn save(
+        &self,
+        id: &str,
+        copies: Vec<Copy>,
+        kept: Option<Copy>,
+        blocked: Vec<Blocked>,
+    ) -> Result<(), String> {
         let path = self.path(id).ok_or("not a plugin id")?;
         let fail = |e: &dyn fmt::Display| format!("cannot write its install record: {e}");
-        if copies.is_empty() {
-            return self.remove(id).map_err(|e| fail(&e));
+        if copies.is_empty() && blocked.is_empty() {
+            return match std::fs::remove_file(&path) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(fail(&e)),
+                _ => Ok(()),
+            };
         }
+        // Without an installed copy there is nothing to go back from.
+        let kept = kept.filter(|_| !copies.is_empty());
         let record = Record {
             format: FORMAT,
             plugin: id.to_owned(),
             copies,
             kept,
+            blocked,
         };
         let text = serde_json::to_vec(&record).map_err(|e| fail(&e))?;
         if text.len() as u64 > MAX_RECORD_BYTES {
@@ -754,14 +903,10 @@ impl Store {
         self.write(id, &kept)
     }
 
-    pub fn remove(&self, id: &str) -> io::Result<()> {
-        let Some(path) = self.path(id) else {
-            return Ok(());
-        };
-        match std::fs::remove_file(path) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
-        }
+    /// Forgets the copies of a removed plugin, but not which of its packages
+    /// must not run: they can come back from a file or a backup.
+    pub fn remove(&self, id: &str) -> Result<(), String> {
+        self.write(id, &[])
     }
 
     /// Compares the copy in `dir` with the recorded ones, newest first. A
@@ -925,6 +1070,7 @@ mod tests {
                 package_sha256: Some("ab".repeat(32)),
                 declared: None,
                 came_back: None,
+                blocked: None,
             }
         );
 

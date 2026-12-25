@@ -1527,6 +1527,7 @@ mod tests {
                     font: String::new(),
                 },
                 dev: None,
+                revoked: None,
             },
             tx,
         )

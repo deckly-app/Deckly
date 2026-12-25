@@ -91,6 +91,7 @@ impl Fixture {
                 font: String::new(),
             },
             dev: None,
+            revoked: None,
         }
     }
 
