@@ -298,7 +298,12 @@ fn keys_hear_of_new_global_settings() {
     deck.appear("k1", Lamp::ID, json!({}));
     let before = GLOBALS_SEEN.load(Ordering::Relaxed);
     deck.set_globals(json!({"address": "bridge.local"}));
-    assert_eq!(deck.title("k1", WAIT).as_deref(), Some("bridge.local"));
+    // The answer to the plugin's first question, still empty, may come
+    // after the key did.
+    let first = deck.title("k1", WAIT);
+    let title = first.filter(|t| !t.is_empty());
+    let title = title.or_else(|| deck.title("k1", WAIT));
+    assert_eq!(title.as_deref(), Some("bridge.local"));
     assert!(GLOBALS_SEEN.load(Ordering::Relaxed) > before);
     deck.finish().unwrap();
 }
