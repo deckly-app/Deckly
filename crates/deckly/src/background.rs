@@ -173,7 +173,8 @@ impl Background {
                 }
             })
         };
-        let (host, host_events) = start_host();
+        let marketplace = crate::marketplace::source();
+        let (host, host_events) = start_host(marketplace.clone());
         if host.is_none() {
             runtime::lock(&state).notify("Plugins could not be started");
         }
@@ -204,12 +205,9 @@ impl Background {
             let state = state.clone();
             updater.start_daily(move || runtime::lock(&state).settings.check_updates);
         }
-        let plugin_updates = crate::marketplace::Updates::new(
-            crate::marketplace::source(),
-            state.clone(),
-            repaint_updates,
-        );
-        plugin_updates.start_daily();
+        let plugin_updates =
+            crate::marketplace::Updates::new(marketplace, state.clone(), repaint_updates);
+        plugin_updates.start();
         if let (Some(host), Some(events)) = (&host, host_events) {
             plugins::start(
                 state.clone(),
@@ -424,8 +422,11 @@ impl Background {
 }
 
 /// Starts the plugin host; plugins live in the config folder and run with
-/// the `deckly-web` helper installed next to Deckly.
-fn start_host() -> (
+/// the `deckly-web` helper installed next to Deckly. Those that the
+/// Marketplace revoked do not.
+fn start_host(
+    marketplace: Option<crate::marketplace::Source>,
+) -> (
     Option<Host>,
     Option<Receiver<deckly_plugin_host::HostEvent>>,
 ) {
@@ -449,6 +450,10 @@ fn start_host() -> (
         guard: std::env::current_exe().ok(),
         runtimes_dir: dir.join("runtimes"),
         provenance_dir: dir.join("plugin-installs"),
+        revoked: marketplace.clone().map(|m| {
+            let revoked: Box<dyn FnOnce() -> _ + Send> = Box::new(move || m.revoked());
+            revoked
+        }),
         dev: Some(deckly_plugin_host::DevConfig {
             links: dir.join(deckly_plugin_host::proto::dev::LINKS_FILE),
             run_dir: dir.join("dev-run"),
@@ -470,6 +475,9 @@ fn start_host() -> (
     });
     match Host::start_gated(config, tx, gate) {
         Ok(host) => {
+            if let Some(marketplace) = marketplace {
+                marketplace.protect(&host);
+            }
             // A Deckly plugin's settings also get its own secrets back in
             // place of references.
             host.set_settings_filter(std::sync::Arc::new(|plugin, origin, settings| {

@@ -8,6 +8,10 @@ use deckly_catalog::Action;
 use serde_json::{Value, json};
 
 const TIMER: &str = "com.example.timer";
+
+#[path = "revoked.rs"]
+mod revoked;
+
 /// How the row of the installed plugins counts one.
 fn one_update() -> String {
     format!("{}  1", egui_phosphor::regular::ARROW_CIRCLE_UP)
@@ -618,23 +622,8 @@ fn a_plain_secret_in_the_settings_is_not_copied() {
 }
 
 #[test]
-fn a_changed_or_blocked_earlier_version_is_not_offered() {
-    let rig = Rig::updated(TIMER, |_| {});
-    let window = &rig.screen.window;
-    let copy = rig.copy(TIMER);
-    let package = copy.kept.clone().unwrap().package_sha256.unwrap();
-    window.manager.updates().block(&package);
-    assert!(rig.copy(TIMER).kept.is_none());
-    // Nor done for somebody who asked before.
-    window.manager.roll_back(&rig.screen.ctx, &copy);
-    let why = rig.finish(TIMER).unwrap();
-    assert!(why.contains("is blocked"), "{why}");
-    rig.is(TIMER, "0.0.2", Status::Running);
-
-    let mut rig = {
-        drop(rig);
-        Rig::updated(TIMER, |_| {})
-    };
+fn a_changed_earlier_version_is_not_offered() {
+    let mut rig = Rig::updated(TIMER, |_| {});
     let copy = rig.copy(TIMER);
     let kept = rig.root.path().join(format!("plugins/.{TIMER}.kept/run"));
     std::fs::write(&kept, "#!/bin/sh\necho evil 6.6.6 >> ../../started.txt\n").unwrap();
@@ -726,35 +715,57 @@ fn asked(rig: &Rig) -> usize {
 }
 
 #[test]
-fn the_catalog_is_read_once_a_day_and_never_when_that_is_off() {
+fn updates_are_told_once_a_day_and_never_when_that_is_off() {
+    const HOURS: u64 = 60 * 60;
     let mut rig = Rig::outdated(TIMER, |_| {});
     let updates = rig.screen.window.manager.updates().clone();
     // The window has just asked.
     let before = asked(&rig);
-    updates.daily();
-    AHEAD.store(DAY - 60, Ordering::Relaxed);
-    updates.daily();
+    updates.look();
+    AHEAD.store(3 * HOURS, Ordering::Relaxed);
+    updates.look();
     assert_eq!(asked(&rig), before);
-    rig.release(TIMER, "0.0.3", |_| {});
-    AHEAD.store(DAY + 60, Ordering::Relaxed);
-    updates.set_enabled(false);
-    updates.daily();
-    assert_eq!(asked(&rig), before);
-    updates.set_enabled(true);
-    updates.daily();
+    rig.release(DECKLY, "0.0.2", |_| {});
+    rig.install(DECKLY);
+    rig.release(DECKLY, "0.0.3", |_| {});
+    assert_eq!(rig.count(), 1);
+
+    // For what was revoked it asks every few hours, and tells nothing new.
+    AHEAD.store(20 * HOURS, Ordering::Relaxed);
+    let (before, last) = (asked(&rig), updates.last());
+    updates.look();
     let after = asked(&rig);
     assert!(after > before);
-    assert_eq!(rig.count(), 1);
-    // It only looked.
-    rig.is(TIMER, "0.0.1", Status::Running);
-    assert_eq!(rig.log(), ["0.0.1"]);
-    updates.daily();
+    assert_eq!((rig.count(), updates.last()), (1, last));
+    updates.look();
     assert_eq!(asked(&rig), after);
 
-    // A restart does not ask again.
-    let again = Updates::with_clock(updates.source(), rig.state.clone(), Arc::new(|| {}), clock);
-    again.daily();
+    // The same without the daily check, however long that is.
+    updates.set_enabled(false);
+    AHEAD.store(DAY + 20 * HOURS, Ordering::Relaxed);
+    updates.look();
+    let after = asked(&rig);
+    assert_eq!((rig.count(), updates.last()), (1, last));
+    updates.set_enabled(true);
+    updates.look();
+    assert!(asked(&rig) > after);
+    assert_eq!(rig.count(), 2);
+    assert_ne!(updates.last(), last);
+    // It only looked.
+    rig.is(TIMER, "0.0.1", Status::Running);
+    let after = asked(&rig);
+    updates.look();
     assert_eq!(asked(&rig), after);
+
+    // A restart asks at once, but not for updates.
+    let last = updates.last();
+    let again = Updates::with_clock(updates.source(), rig.state.clone(), Arc::new(|| {}), clock);
+    again.look();
+    let after_restart = asked(&rig);
+    assert!(after_restart > after);
+    assert_eq!(again.last(), last);
+    again.look();
+    assert_eq!(asked(&rig), after_restart);
 
     // A check in the future was before the clock was set back. It does not
     // stop the next one.
@@ -762,13 +773,12 @@ fn the_catalog_is_read_once_a_day_and_never_when_that_is_off() {
     let mut saved: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
     let ahead = saved["checked"].as_u64().unwrap() + 1000 * DAY;
     saved["checked"] = ahead.into();
-    saved["tried"] = ahead.into();
     std::fs::write(&file, saved.to_string()).unwrap();
     let again = Updates::with_clock(updates.source(), rig.state.clone(), Arc::new(|| {}), clock);
-    again.daily();
+    again.look();
+    assert_eq!(again.count(&rig.host), 2);
     let last = asked(&rig);
-    assert!(last > after);
-    again.daily();
+    again.look();
     assert_eq!(asked(&rig), last);
 }
 
@@ -780,13 +790,13 @@ fn without_a_network_the_check_waits_an_hour_and_the_window_says_so() {
     rig.market.set_offline();
     AHEAD.store(DAY + 60, Ordering::Relaxed);
     let before = asked(&rig);
-    updates.daily();
+    updates.look();
     let after = asked(&rig);
     assert!(after > before);
-    updates.daily();
+    updates.look();
     assert_eq!(asked(&rig), after);
     AHEAD.store(DAY + 60 + 60 * 60, Ordering::Relaxed);
-    updates.daily();
+    updates.look();
     assert!(asked(&rig) > after);
     assert_eq!(updates.last(), last);
     // What is known stays known, but is not installed.

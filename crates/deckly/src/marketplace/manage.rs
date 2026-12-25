@@ -12,6 +12,7 @@ use crate::{kept_settings, plugins, secrets};
 use deckly_catalog::Details;
 use deckly_core::KeyConfig;
 use deckly_plugin_host::{Declared, Host, Origin, Provenance, Release, Status};
+use deckly_trust::Authorization;
 use eframe::egui::Context;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -274,9 +275,7 @@ impl Manager {
                     linked: p.source,
                     origin,
                     recorded: p.recorded,
-                    kept: p
-                        .kept
-                        .filter(|k| self.0.updates.may_go_back(&p.id, k).is_ok()),
+                    kept: p.kept.filter(|k| self.0.updates.may_go_back(k).is_ok()),
                     id: p.id,
                 }
             })
@@ -329,6 +328,12 @@ impl Manager {
         let plugins = self.0.host.as_ref()?.plugins();
         let plugin = plugins.into_iter().find(|p| p.id == id)?;
         plugin.recorded.map(|r| (r.copy, r.version))
+    }
+
+    /// The version that can be gone back to, as the host knows it now.
+    fn kept(&self, id: &str) -> Option<Provenance> {
+        let plugins = self.0.host.as_ref()?.plugins();
+        plugins.into_iter().find(|p| p.id == id)?.kept
     }
 
     /// Runs `work` for a plugin unless something runs for it already.
@@ -565,7 +570,8 @@ impl Running {
                 copy.in_the_way().into()
             });
         }
-        self.place(source, plugin, |_| Ok(()), || Ok(()))
+        let authorize = || source.authorize(plugin);
+        self.place(source, plugin, authorize, |_| Ok(()), || Ok(()))
             .map_err(|e| e.about("It was not installed"))?;
         self.manager.0.updates.forget_left(&plugin.id);
         Ok(format!("{} was installed", plugin.name))
@@ -613,7 +619,8 @@ impl Running {
             kept_settings::save(&copy.id, &installed, &origin, form.as_deref(), false)
                 .map_err(|e| format!("its settings cannot be kept: {e}"))
         };
-        let placed = self.place(source, plugin, review, keep_settings);
+        let authorize = || source.authorize_update(plugin);
+        let placed = self.place(source, plugin, authorize, review, keep_settings);
         if let Err(e) = placed {
             kept_settings::drop_copy(&copy.id, &installed);
             return Err(e.about("It was not updated"));
@@ -649,7 +656,10 @@ impl Running {
                 if now.as_ref().map(|n| &n.0) != installed.as_ref() {
                     return Err("another version has been installed since".into());
                 }
-                manager.0.updates.may_go_back(&id, &kept)
+                match manager.kept(&id).filter(|now| now.copy == kept.copy) {
+                    Some(now) => manager.0.updates.may_go_back(&now),
+                    None => Err("it is not there any more".into()),
+                }
             }
         };
         host.roll_back(&copy.id, Box::new(approve))
@@ -663,19 +673,21 @@ impl Running {
     }
 
     /// Downloads the release that `plugin` shows and puts it in place.
-    /// `review` is asked before the download and right before the change,
+    /// `authorize` asks the current catalog whether that may be. `review` is
+    /// asked before the download and right before the change,
     /// `prepare` before the host does anything.
     fn place(
         &self,
         source: &Source,
         plugin: &Listed,
+        authorize: impl Fn() -> Result<Authorization, String>,
         review: impl Fn(&Declared) -> Result<(), String> + Send + 'static,
         prepare: impl FnOnce() -> Result<(), String>,
     ) -> Result<(), Trouble> {
         let host = self.host()?;
         let _turn = self.turn()?;
         let before = self.manager.installed(&plugin.id);
-        let mut allowed = source.authorize(plugin)?;
+        let mut allowed = authorize()?;
         let details = source.details(plugin).map_err(|problem| match problem {
             Problem::Offline(_) => "The Marketplace can't be reached.".to_owned(),
             Problem::Refused(why) => {
@@ -710,7 +722,7 @@ impl Running {
         // The download may have outlasted the catalog. A newer one can still
         // list the very same package.
         if allowed.check().is_err() {
-            allowed = source.authorize(plugin)?;
+            allowed = authorize()?;
         }
         let release = Release {
             plugin: allowed.plugin().to_owned(),

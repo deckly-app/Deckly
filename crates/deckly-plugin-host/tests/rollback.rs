@@ -6,7 +6,7 @@
 
 use deckly_plugin_host::proto::{PluginMessage, current_target, encode_message};
 use deckly_plugin_host::{
-    AppInfo, Config, Declared, Host, HostEvent, Origin, Plugin, Release, Status,
+    AppInfo, Config, Declared, Host, HostEvent, Origin, Plugin, Release, Revoked, Status,
 };
 use sha2::Digest;
 use std::io::Write;
@@ -14,6 +14,9 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+
+#[path = "rollback/revoked.rs"]
+mod revoked;
 
 const ID: &str = "com.example.back";
 const KEPT: &str = ".com.example.back.kept";
@@ -101,6 +104,11 @@ impl Fixture {
     }
 
     fn start(&self) -> Deckly {
+        self.start_knowing(Vec::new())
+    }
+
+    /// With what a saved catalog says is revoked.
+    fn start_knowing(&self, revoked: Vec<Revoked>) -> Deckly {
         let (tx, events) = channel();
         let config = Config {
             plugins_dir: self.0.join("plugins"),
@@ -117,10 +125,11 @@ impl Fixture {
                 font: String::new(),
             },
             dev: None,
+            revoked: Some(Box::new(move || revoked)),
         };
         Deckly {
             host: Host::start(config, tx).unwrap(),
-            _events: events,
+            events,
         }
     }
 
@@ -144,7 +153,7 @@ impl Drop for Fixture {
 /// A started plugin host; stopped at the end.
 struct Deckly {
     host: Host,
-    _events: Receiver<HostEvent>,
+    events: Receiver<HostEvent>,
 }
 
 impl Deckly {

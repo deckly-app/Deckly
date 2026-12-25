@@ -67,6 +67,7 @@ pub struct Settings {
     pub check_updates: bool,
     /// Look for newer versions of plugins from the Marketplace once a day.
     /// Only reads its catalog; nothing is installed until the user asks.
+    /// Revoked releases are looked for in any case.
     pub check_plugin_updates: bool,
     /// A release version the user chose to skip; no offer for it again.
     pub skipped_update: String,

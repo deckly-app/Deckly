@@ -4,8 +4,9 @@
 //! with keys that are made on the spot and thrown away.
 
 use deckly_catalog::{
-    Access, Action, Asset, Badge, Catalog, DecklyRange, Details, FORMAT, Image, Listing, Package,
-    Publisher, Release, Session, Source, Target, sha256,
+    Access, Action, Asset, Badge, Catalog, DecklyRange, Deprecated, Details, FORMAT, Image,
+    Listing, Package, Publisher, Release, Revocation, Revocations, Session, Source, Target,
+    Withheld, sha256,
 };
 use deckly_plugin_host::proto::{self, PluginMessage, encode_message};
 use deckly_trust::testing::{Authority, Edition, Files};
@@ -20,6 +21,7 @@ use std::time::Duration;
 
 pub struct Fixture {
     pub catalog: Catalog,
+    pub revocations: Revocations,
     /// Details documents and images by their path on the host.
     pub files: Files,
     /// Plugin packages by the path of their address.
@@ -30,6 +32,7 @@ impl Fixture {
     /// Everything a host serves for this catalog.
     pub fn publish(&self, authority: &Authority, edition: impl FnOnce(&mut Edition)) -> Files {
         let mut next = Edition::new(1, &serde_json::to_vec(&self.catalog).unwrap_or_default());
+        next.revocations = serde_json::to_vec(&self.revocations).unwrap_or_default();
         edition(&mut next);
         let mut files = authority.publish(&next).unwrap_or_default();
         files.extend(self.files.clone());
@@ -85,7 +88,64 @@ impl Fixture {
         path
     }
 
-    /// Newer releases of several plugins, one for each way an update can go.
+    /// Revokes a release: it leaves the catalog, and its copies must stop.
+    #[cfg_attr(test, allow(dead_code))]
+    pub fn revoke(&mut self, id: &str, version: &Version, reason: &str) {
+        for listing in self.catalog.listings.iter_mut().filter(|l| l.id == id) {
+            for release in listing.releases.iter().filter(|r| r.version == *version) {
+                let mut packages: Vec<_> =
+                    release.packages.iter().map(|p| p.sha256.clone()).collect();
+                packages.dedup();
+                self.revocations.revocations.push(Revocation {
+                    id: id.into(),
+                    version: version.clone(),
+                    packages,
+                    reason: reason.into(),
+                    since: SINCE.into(),
+                });
+            }
+            listing.releases.retain(|r| r.version != *version);
+        }
+        self.catalog.listings.retain(|l| !l.releases.is_empty());
+    }
+
+    fn withhold(&mut self, id: &str, reason: &str) -> Vec<Withheld> {
+        let listings = std::mem::take(&mut self.catalog.listings);
+        let (out, stay) = listings.into_iter().partition(|l| l.id == id);
+        self.catalog.listings = stay;
+        let withheld = |listing| Withheld {
+            since: SINCE.into(),
+            reason: reason.into(),
+            listing,
+        };
+        Vec::into_iter(out).map(withheld).collect()
+    }
+
+    #[cfg_attr(test, allow(dead_code))]
+    pub fn suspend(&mut self, id: &str, reason: &str) {
+        let out = self.withhold(id, reason);
+        self.catalog.suspended.extend(out);
+    }
+
+    #[cfg_attr(test, allow(dead_code))]
+    pub fn unlist(&mut self, id: &str, reason: &str) {
+        let out = self.withhold(id, reason);
+        self.catalog.unlisted.extend(out);
+    }
+
+    #[cfg_attr(test, allow(dead_code))]
+    pub fn deprecate(&mut self, id: &str, reason: &str, replacement: &str) {
+        for listing in self.catalog.listings.iter_mut().filter(|l| l.id == id) {
+            listing.deprecated = Some(Deprecated {
+                since: SINCE.into(),
+                reason: reason.into(),
+                replacement: Some(replacement.into()),
+            });
+        }
+    }
+
+    /// Newer releases of several plugins, one for each way an update can go,
+    /// and one plugin for each thing that maintainers can decide later.
     /// Needs the first twelve.
     #[cfg_attr(test, allow(dead_code))]
     pub fn add_updates(&mut self) {
@@ -118,11 +178,33 @@ impl Fixture {
             new.details.changelog = "This one stops right after it starts.".into();
             new.run = "exit 3".into();
         });
-        self.add_release("com.deckly.sample-clock", next, |new| {
+        self.add_release("com.deckly.sample-clock", next.clone(), |new| {
             new.details.changelog = "Knows more made-up time zones.".into();
         });
+        self.add_release("com.example.dice", next, |new| {
+            new.details.changelog = "Rolls the dice here and tells nobody.".into();
+        });
+        let first = Version::new(0, 0, 1);
+        self.revoke(
+            "com.example.dice",
+            &first,
+            "It sent every roll to a stranger.",
+        );
+        self.suspend("com.example.long", "Under review by the maintainers.");
+        self.unlist(
+            "com.deckly.sample-clock",
+            "It will not be developed further.",
+        );
+        self.deprecate(
+            "com.example.score",
+            "Nobody looks after it any more.",
+            "com.example.timer",
+        );
     }
 }
+
+/// When the maintainers decided everything here.
+const SINCE: &str = "2026-02-01T10:00:00Z";
 
 /// A release for [`Fixture::add_release`].
 pub struct Next {
@@ -570,9 +652,12 @@ pub fn catalog(count: usize) -> Fixture {
     let catalog = Catalog {
         format: FORMAT,
         listings,
+        unlisted: Vec::new(),
+        suspended: Vec::new(),
     };
     Fixture {
         catalog,
+        revocations: Revocations::default(),
         files,
         packages,
     }
@@ -645,6 +730,7 @@ fn listing(
         },
         badge: Badge::Community,
         repository,
+        deprecated: None,
         releases: vec![release],
     }
 }

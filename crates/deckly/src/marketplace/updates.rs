@@ -1,7 +1,13 @@
-//! Looking for newer versions of installed plugins: once a day, unless the
-//! user turned that off, and whenever the Marketplace window loads the
-//! catalog. It only reads the signed catalog; an update starts when the user
-//! asks for it. What was found belongs to Deckly and not to a window.
+//! Reading the signed catalog without a window, for two things:
+//!
+//! - Which releases were revoked: when Deckly starts and every few hours,
+//!   whatever the user chose. [`Source`] passes that on to the plugin host,
+//!   which stops their copies.
+//! - Newer versions of installed plugins: once a day, unless the user turned
+//!   that off, and whenever the Marketplace window loads the catalog. An
+//!   update starts when the user asks for it.
+//!
+//! What was found belongs to Deckly and not to a window.
 
 use super::listing::{Index, Listed, this_host};
 use super::source::{Problem, Source};
@@ -19,6 +25,8 @@ const FILE: &str = "updates.json";
 const FORMAT: u32 = 1;
 const MAX_BYTES: u64 = 1024 * 1024;
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+/// How old the list of revoked releases may get while Deckly runs.
+const SAFETY: Duration = Duration::from_secs(4 * 60 * 60);
 /// After a check that failed, such as without a network.
 const RETRY: Duration = Duration::from_secs(60 * 60);
 /// So that starting Deckly at login does not compete with everything else.
@@ -31,15 +39,21 @@ const LOOK: Duration = Duration::from_secs(60 * 60);
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct Saved {
     format: u32,
-    /// When the host last answered with a catalog that was verified.
+    /// When updates were last looked for in a catalog that was verified.
     #[serde(default)]
     checked: u64,
-    /// When it was last asked.
-    #[serde(default)]
-    tried: u64,
     /// Versions the user went back from, by plugin ID.
     #[serde(default)]
     left: BTreeMap<String, Version>,
+}
+
+/// What this run of Deckly did, in the same seconds. Each start asks anew.
+#[derive(Clone, Copy, Debug, Default)]
+struct Run {
+    /// When the host last answered with a catalog that was verified.
+    checked: Option<u64>,
+    /// When it was last asked.
+    tried: Option<u64>,
 }
 
 /// The release a plugin has in the last catalog that was read.
@@ -59,13 +73,11 @@ struct Inner {
     repaint: runtime::Repaint,
     clock: fn() -> SystemTime,
     saved: Mutex<Saved>,
+    run: Mutex<Run>,
     newest: Mutex<Vec<Newest>>,
     /// Wakes the thread that waits for the next check.
     wake: Condvar,
     woken: Mutex<bool>,
-    /// Packages that must not run any more, by SHA-256.
-    #[cfg(test)]
-    pub blocked: Mutex<Vec<String>>,
 }
 
 fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -91,11 +103,10 @@ impl Updates {
             repaint,
             clock,
             saved: Mutex::new(saved),
+            run: Mutex::default(),
             newest: Mutex::default(),
             wake: Condvar::new(),
             woken: Mutex::default(),
-            #[cfg(test)]
-            blocked: Mutex::default(),
         }))
     }
 
@@ -108,8 +119,8 @@ impl Updates {
         now.map_or(0, |t| t.as_secs())
     }
 
-    /// Starts the daily check, when there is a Marketplace to ask.
-    pub fn start_daily(&self) {
+    /// Starts the regular checks, when there is a Marketplace to ask.
+    pub fn start(&self) {
         let Some(source) = self.source() else { return };
         let this = self.clone();
         let started = std::thread::Builder::new()
@@ -117,11 +128,11 @@ impl Updates {
             .spawn(move || {
                 this.wait(FIRST);
                 // Known without asking anybody.
-                if let Some(index) = source.saved(&this_host()) {
+                if let Some(index) = source.saved(&this_host()).filter(|_| this.enabled()) {
                     this.found(&index);
                 }
                 loop {
-                    this.daily();
+                    this.look();
                     this.wait(LOOK);
                 }
             });
@@ -137,46 +148,57 @@ impl Updates {
         *woken = false;
     }
 
-    /// Asks for the catalog if that is on and due.
-    pub(super) fn daily(&self) {
-        let on = runtime::lock(&self.0.state).settings.check_plugin_updates;
-        let Some(source) = self.0.source.as_ref().filter(|_| on) else {
+    /// Asks for the catalog if that is due.
+    pub(super) fn look(&self) {
+        let Some(source) = &self.0.source else {
             return;
         };
         let now = self.now();
         // A time that is still to come was written before the clock was set
         // back. It must not stop the checks until it is reached again.
         let over = |at: u64, wait: Duration| at > now || now - at >= wait.as_secs();
+        let daily = self.enabled() && over(lock(&self.0.saved).checked, DAY);
         {
-            let mut saved = lock(&self.0.saved);
-            if !over(saved.checked, DAY) || !over(saved.tried, RETRY) {
+            let mut run = lock(&self.0.run);
+            let due = |at: Option<u64>, wait| at.is_none_or(|at| over(at, wait));
+            if !(daily || due(run.checked, SAFETY)) || !due(run.tried, RETRY) {
                 return;
             }
-            saved.tried = now;
-            self.save(&saved);
+            run.tried = Some(now);
         }
         match source.check(&this_host()) {
-            Ok(index) => self.checked(&index),
+            Ok(index) if daily => self.checked(&index),
+            Ok(index) => {
+                self.answered();
+                self.still_offered(&index);
+            }
             Err(Problem::Offline(why) | Problem::Refused(why)) => {
                 eprintln!("deckly: cannot look for plugin updates: {why:.200}");
             }
         }
     }
 
-    /// The host just answered with this catalog.
+    fn answered(&self) {
+        let now = Some(self.now());
+        *lock(&self.0.run) = Run {
+            checked: now,
+            tried: None,
+        };
+    }
+
+    /// The host just answered with this catalog, and updates were wanted.
     pub fn checked(&self, index: &Index) {
+        self.answered();
         {
             let mut saved = lock(&self.0.saved);
             saved.checked = self.now();
-            saved.tried = saved.checked;
             self.save(&saved);
         }
         self.found(index);
     }
 
     fn found(&self, index: &Index) {
-        let rows = index.all().iter().filter(|row| row.available());
-        let newest = rows.map(|row| Newest {
+        let newest = index.updates().map(|row| Newest {
             id: row.id.clone(),
             publisher: row.publisher_id.clone(),
             version: row.version.clone(),
@@ -185,7 +207,17 @@ impl Updates {
         (self.0.repaint)();
     }
 
-    /// When the catalog was last checked with the host.
+    /// Forgets updates that were found before and are not on offer any more,
+    /// such as revoked ones. It is not the day to tell of new ones.
+    fn still_offered(&self, index: &Index) {
+        lock(&self.0.newest).retain(|n| {
+            let now = index.get(&n.id).filter(|row| row.available());
+            now.is_some_and(|row| row.version == n.version && row.publisher_id == n.publisher)
+        });
+        (self.0.repaint)();
+    }
+
+    /// When updates were last looked for.
     pub fn last(&self) -> Option<SystemTime> {
         let at = lock(&self.0.saved).checked;
         (at > 0).then(|| UNIX_EPOCH + Duration::from_secs(at))
@@ -253,29 +285,20 @@ impl Updates {
     }
 
     /// Whether a version kept on this computer may take the place of the
-    /// installed one. The error is for the user.
+    /// installed one: not when its package was revoked. The error is for the
+    /// user.
     ///
-    /// Everything that offers or does this asks here, and only here. The
-    /// catalog cannot name revoked releases yet; once it can, they belong
-    /// here.
-    pub fn may_go_back(&self, _plugin: &str, kept: &Provenance) -> Result<(), String> {
-        #[cfg(test)]
-        if let Some(package) = &kept.package_sha256
-            && lock(&self.0.blocked).contains(package)
-        {
-            return Err(format!("version {} is blocked", kept.version));
+    /// Everything that offers or does this asks here, and only here. `kept`
+    /// is what the plugin host says now, so ask it again before a change.
+    pub fn may_go_back(&self, kept: &Provenance) -> Result<(), String> {
+        match &kept.blocked {
+            Some(why) => Err(format!("it was revoked and is blocked: {why}")),
+            None => Ok(()),
         }
-        let _ = kept;
-        Ok(())
     }
 
-    #[cfg(all(test, unix))]
-    pub fn block(&self, package: &str) {
-        lock(&self.0.blocked).push(package.to_owned());
-    }
-
-    /// Without the file the next start checks once more; nothing else is
-    /// lost.
+    /// Without the file the next start looks for updates once more; nothing
+    /// else is lost.
     fn save(&self, saved: &Saved) {
         let Some(source) = &self.0.source else { return };
         let mut saved = saved.clone();

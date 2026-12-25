@@ -508,3 +508,69 @@ fn a_long_selection_is_installed_a_few_at_a_time() {
     assert_eq!(rig.host.plugins().len(), 4);
     rig.running(&waiting[1]);
 }
+
+fn check_now(import: &mut Import) -> String {
+    let ctx = import.rig.screen.ctx.clone();
+    import.rig.screen.window.reload(&ctx);
+    import.rig.screen.settle()
+}
+
+#[test]
+fn a_revoked_plugin_is_not_offered_for_the_keys_that_miss_it() {
+    let mut import = Import::new();
+    import.rig.click("Sample Dice");
+    import.rig.click("  Install selected (1)");
+    let agreed = import.rig.screen.window.index.clone().unwrap();
+    let agreed = agreed.get(DICE).unwrap().clone();
+    let fixture = &mut import.rig.market.fixture;
+    fixture.revoke(DICE, &semver::Version::new(0, 0, 2), "It spies.");
+    import.rig.publish();
+    // The older version is what is left, and nobody has agreed to that.
+    check_now(&mut import);
+    assert!(!import.rig.screen.window.restore.asks());
+    let index = import.rig.screen.window.index.clone().unwrap();
+    assert_eq!(index.get(DICE).unwrap().version, "0.0.1");
+
+    let fixture = &mut import.rig.market.fixture;
+    fixture.revoke(DICE, &semver::Version::new(0, 0, 1), "It spies.");
+    import.rig.publish();
+    let texts = check_now(&mut import);
+    assert_has(&texts, &["Missing (5)", "It was revoked: It spies."]);
+    assert!(!texts.contains("  Install selected (1)"), "{texts}");
+    // Nor for a window that still shows it.
+    let window = &import.rig.screen.window;
+    window.install(&import.rig.screen.ctx, &agreed);
+    assert!(import.rig.finish(DICE).is_some());
+    import.rig.untouched();
+    import.keys_are_intact();
+}
+
+#[test]
+fn a_paused_or_unlisted_plugin_says_why_and_is_not_offered() {
+    let mut import = Import::new();
+    import.rig.click("Sample Dice");
+    import.rig.click("  Install selected (1)");
+    let fixture = &mut import.rig.market.fixture;
+    fixture.suspend(DICE, "Under review.");
+    fixture.unlist(TIMER, "It moved elsewhere.");
+    import.rig.publish();
+    let texts = check_now(&mut import);
+    assert!(!import.rig.screen.window.restore.asks());
+    let wanted = [
+        "paused it: Under review. For now",
+        "does not list it any more: It moved elsewhere. It cannot",
+        "Sample Dice",
+        "Roll Dice, on 4 keys",
+    ];
+    assert_has(&texts, &wanted);
+    assert!(!texts.contains("In the Marketplace\n"), "{texts}");
+    assert!(!texts.contains("It was revoked"), "{texts}");
+    let window = &import.rig.screen.window;
+    let index = window.index.clone().unwrap();
+    for id in [DICE, TIMER] {
+        window.install(&import.rig.screen.ctx, index.get(id).unwrap());
+    }
+    assert_eq!(import.tasks(), 0);
+    import.rig.untouched();
+    import.keys_are_intact();
+}

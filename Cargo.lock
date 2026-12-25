@@ -1156,7 +1156,7 @@ dependencies = [
 [[package]]
 name = "deckly-catalog"
 version = "0.0.1"
-source = "git+https://github.com/deckly-app/marketplace?rev=f3851839428e1bd99db175403b29499079d274e4#f3851839428e1bd99db175403b29499079d274e4"
+source = "git+https://github.com/deckly-app/marketplace?rev=37f7a58f0997643f910f514f2d86cea453134035#37f7a58f0997643f910f514f2d86cea453134035"
 dependencies = [
  "semver",
  "serde",
@@ -1235,7 +1235,7 @@ dependencies = [
 [[package]]
 name = "deckly-trust"
 version = "0.0.1"
-source = "git+https://github.com/deckly-app/marketplace?rev=f3851839428e1bd99db175403b29499079d274e4#f3851839428e1bd99db175403b29499079d274e4"
+source = "git+https://github.com/deckly-app/marketplace?rev=37f7a58f0997643f910f514f2d86cea453134035#37f7a58f0997643f910f514f2d86cea453134035"
 dependencies = [
  "aws-lc-rs",
  "deckly-catalog",

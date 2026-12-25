@@ -56,6 +56,10 @@ pub struct Action {
 pub enum Standing {
     /// This release works here and has at least one of the actions.
     Ready(Arc<Listed>),
+    /// The maintainers paused it or do not list it any more.
+    Withheld(Arc<Listed>),
+    /// Every release of it was revoked, the last one for this reason.
+    Revoked(String),
     /// No release works on this computer.
     Incompatible(Arc<Listed>),
     /// The release for this computer has none of the actions.
@@ -191,8 +195,8 @@ pub fn count(state: &State, installed: &[String], profiles: &[String]) -> usize 
 }
 
 fn known<'a>(copies: &'a [Copy], index: Option<&'a Index>) -> HashSet<&'a str> {
-    let listed = index.map(Index::all).unwrap_or_default();
-    let listed = listed.iter().map(|l| l.id.as_str());
+    let listed = index.into_iter().flat_map(Index::all);
+    let listed = listed.map(|l| l.id.as_str());
     copies.iter().map(|c| c.id.as_str()).chain(listed).collect()
 }
 
@@ -241,7 +245,11 @@ fn standing(id: &str, uses: &Uses<'_>, copies: &[Copy], index: Option<&Index>) -
     }
     match listed {
         None if index.is_none() => Standing::NoCatalog,
-        None => Standing::NotListed,
+        None => match index.and_then(|i| i.revoked(id)) {
+            Some(why) => Standing::Revoked(why.to_owned()),
+            None => Standing::NotListed,
+        },
+        Some(l) if l.suspended.is_some() || l.unlisted.is_some() => Standing::Withheld(l.clone()),
         Some(l) if !l.available() => Standing::Incompatible(l.clone()),
         Some(l) if !has(l) => Standing::Lacks(l.clone()),
         Some(l) => Standing::Ready(l.clone()),
@@ -250,7 +258,10 @@ fn standing(id: &str, uses: &Uses<'_>, copies: &[Copy], index: Option<&Index>) -
 
 fn plugin(id: &str, uses: &Uses<'_>, standing: Standing, copies: &[Copy]) -> Plugin {
     let listed = match &standing {
-        Standing::Ready(l) | Standing::Incompatible(l) | Standing::Lacks(l) => Some(l),
+        Standing::Ready(l)
+        | Standing::Withheld(l)
+        | Standing::Incompatible(l)
+        | Standing::Lacks(l) => Some(l),
         Standing::Installed { update, .. } => update.as_ref(),
         _ => None,
     };

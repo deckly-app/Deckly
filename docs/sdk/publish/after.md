@@ -59,11 +59,21 @@ with your plugin to name it.
 | Unlisted | No | Yes | Keep working |
 | Deprecated | Yes, with a notice | Yes | Keep working |
 | Suspended | No | No | Keep working |
-| Revoked, one exact version | No | To another version | Will be blocked |
+| Revoked, one exact version | No | To another version | Stopped and blocked |
 
-Each has a public reason. A suspended plugin takes no submission until it is
-lifted. A revoked version never comes back: repair the problem and submit a
-new one. The rules are in the registry's
+Each has a public reason, and Deckly shows it to users. A suspended plugin
+takes no submission until it is lifted.
+
+Deckly looks for revoked versions when it starts and every few hours, also
+when the user turned off looking for updates. It stops a copy of a revoked
+version, however it was installed, and does not start it again, with or
+without a network. Nobody can install it from a file, restore it or go back
+to it. Keys, their settings and what your plugin saved stay, and work again
+after an update to a good version. The user is told why, and what they can
+change to. A plugin that you linked for development is not stopped.
+
+A revoked version never comes back: repair the problem and submit a new
+one. The rules are in the registry's
 [reports page](https://github.com/deckly-app/marketplace/blob/HEAD/docs/reporting.md).
 
 To have your own plugin unlisted, or marked as replaced by another, ask the

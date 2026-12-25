@@ -39,7 +39,10 @@ impl Restore {
 
     /// Nobody agrees to a release that the catalog does not offer any more.
     pub fn still_offered(&mut self, index: &Index) {
-        let now = |asked: &Arc<Listed>| index.get(&asked.id).is_some_and(|l| l.same_offer(asked));
+        let now = |asked: &Arc<Listed>| {
+            let now = index.get(&asked.id);
+            now.is_some_and(|now| now.installable() && now.same_offer(asked))
+        };
         if !self.review.iter().all(now) {
             self.review.clear();
         }
@@ -234,8 +237,10 @@ impl Window {
                     line(ui, strong(&plugin.name, 14.0));
                 }
             });
-            if let Standing::Ready(l) | Standing::Incompatible(l) | Standing::Lacks(l) =
-                &plugin.standing
+            if let Standing::Ready(l)
+            | Standing::Withheld(l)
+            | Standing::Incompatible(l)
+            | Standing::Lacks(l) = &plugin.standing
             {
                 let by = format!(
                     "by {} ({}), version {}",
@@ -268,9 +273,10 @@ impl Window {
             }
             ui.horizontal(|ui| {
                 let listed = match &plugin.standing {
-                    Standing::Ready(l) | Standing::Incompatible(l) | Standing::Lacks(l) => {
-                        Some((l, "Show details"))
-                    }
+                    Standing::Ready(l)
+                    | Standing::Withheld(l)
+                    | Standing::Incompatible(l)
+                    | Standing::Lacks(l) => Some((l, "Show details")),
                     Standing::Installed {
                         update: Some(l), ..
                     } => Some((l, "See the update")),
@@ -452,6 +458,21 @@ fn places(action: &Action) -> String {
 fn why_not(standing: &Standing) -> Option<String> {
     Some(match standing {
         Standing::Ready(_) => return None,
+        Standing::Withheld(listed) => match (&listed.suspended, &listed.unlisted) {
+            (Some(why), _) => format!(
+                "The maintainers of the Marketplace paused it: {}. For now nobody can install \
+                 it.",
+                sentence(why)
+            ),
+            (None, why) => format!(
+                "The Marketplace does not list it any more: {}. It cannot be installed anew.",
+                sentence(why.as_deref().unwrap_or_default())
+            ),
+        },
+        Standing::Revoked(why) => format!(
+            "It was revoked: {}. Deckly does not run it, and there is no other version.",
+            sentence(why)
+        ),
         Standing::Incompatible(listed) => format!(
             "The Marketplace has no version that works on this computer. {}",
             explain(&listed.reasons)
