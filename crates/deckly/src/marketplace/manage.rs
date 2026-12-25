@@ -277,6 +277,13 @@ impl Manager {
         &self.0.state
     }
 
+    /// The window shows which updates there are, so no notice has to.
+    pub fn updates_seen(&self) {
+        if let Some(host) = &self.0.host {
+            self.0.updates.news(host);
+        }
+    }
+
     pub fn updates(&self) -> &Updates {
         &self.0.updates
     }
@@ -970,6 +977,7 @@ impl Running {
                 .go_on(&id, Step::Activating)
                 .map_err(|_| "it was cancelled".to_owned())
         };
+        host.keep_previous(self.manager.0.updates.keeps_previous());
         match host.install_release(file, &release, Box::new(approve)) {
             Ok(_) => {
                 self.started(host);

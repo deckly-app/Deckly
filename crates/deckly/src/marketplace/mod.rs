@@ -346,6 +346,7 @@ impl Window {
         self.take(update);
         if let Some(index) = self.index.as_ref().filter(|_| asked) {
             self.manager.updates().checked(index);
+            self.manager.updates_seen();
         }
     }
 

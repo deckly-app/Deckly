@@ -9,15 +9,17 @@
 //!
 //! What was found belongs to Deckly and not to a window.
 
-use super::listing::{Index, Listed, this_host};
+use super::listing::{Index, Listed, clean, this_host};
 use super::source::{Problem, Source};
 use crate::runtime::{self, Shared};
+use deckly_core::Settings;
 use deckly_plugin_host::{Host, Origin, Provenance};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -45,6 +47,9 @@ struct Saved {
     /// Versions the user went back from, by plugin ID.
     #[serde(default)]
     left: BTreeMap<String, Version>,
+    /// Versions the user was told of, by plugin ID.
+    #[serde(default)]
+    told: BTreeMap<String, Version>,
 }
 
 /// What this run of Deckly did, in the same seconds. Each start asks anew.
@@ -79,6 +84,8 @@ struct Inner {
     saved: Mutex<Saved>,
     run: Mutex<Run>,
     newest: Mutex<Vec<Newest>>,
+    /// A catalog was read since the user was last told of updates.
+    news: AtomicBool,
     /// Wakes the thread that waits for the next check.
     wake: Condvar,
     woken: Mutex<bool>,
@@ -109,6 +116,7 @@ impl Updates {
             saved: Mutex::new(saved),
             run: Mutex::default(),
             newest: Mutex::default(),
+            news: AtomicBool::new(false),
             wake: Condvar::new(),
             woken: Mutex::default(),
         }))
@@ -214,6 +222,7 @@ impl Updates {
             version: row.version.clone(),
         });
         *lock(&self.0.newest) = newest.collect();
+        self.0.news.store(true, Ordering::Relaxed);
         (self.0.repaint)();
     }
 
@@ -255,39 +264,121 @@ impl Updates {
     }
 
     pub fn enabled(&self) -> bool {
-        runtime::lock(&self.0.state).settings.check_plugin_updates
+        self.settings(|s| s.check_plugin_updates)
     }
 
     pub fn set_enabled(&self, on: bool) {
-        {
-            let mut state = runtime::lock(&self.0.state);
-            state.settings.check_plugin_updates = on;
-            state.save_settings();
-        }
+        self.change(|s| s.check_plugin_updates = on);
         if on {
             self.wake();
         }
     }
 
+    /// Whether a notice tells of newer versions.
+    pub fn notifies(&self) -> bool {
+        self.settings(|s| s.notify_plugin_updates)
+    }
+
+    pub fn set_notifies(&self, on: bool) {
+        self.change(|s| s.notify_plugin_updates = on);
+    }
+
+    /// Whether the version before an update is kept to go back to.
+    pub fn keeps_previous(&self) -> bool {
+        self.settings(|s| s.keep_previous_plugins)
+    }
+
+    pub fn set_keeps_previous(&self, on: bool) {
+        self.change(|s| s.keep_previous_plugins = on);
+    }
+
+    fn settings<T>(&self, read: impl FnOnce(&Settings) -> T) -> T {
+        read(&runtime::lock(&self.0.state).settings)
+    }
+
+    fn change(&self, change: impl FnOnce(&mut Settings)) {
+        let mut state = runtime::lock(&self.0.state);
+        change(&mut state.settings);
+        state.save_settings();
+    }
+
+    /// Deletes the saved details and pictures, and says so when that is done.
+    pub fn clear_cache(&self) {
+        let Some(source) = self.source() else { return };
+        let this = self.clone();
+        let started = std::thread::Builder::new()
+            .name("deckly-clear-cache".into())
+            .spawn(move || {
+                let text = match source.clear_cache() {
+                    Ok(0) => "The Marketplace's cache is empty".to_owned(),
+                    Ok(bytes) => format!(
+                        "The Marketplace's cache was cleared ({:.1} MB)",
+                        bytes as f64 / 1e6
+                    ),
+                    Err(e) => format!("The Marketplace's cache could not be cleared: {e}"),
+                };
+                runtime::lock(&this.0.state).notify(text);
+                (this.0.repaint)();
+            });
+        if let Err(e) = started {
+            let text = format!("The Marketplace's cache could not be cleared: {e}");
+            runtime::lock(&self.0.state).notify(text);
+        }
+    }
+
     /// How many installed plugins have an update to tell about.
     pub fn count(&self, host: &Host) -> usize {
+        self.waiting(host).len()
+    }
+
+    /// The installed plugins with an update to tell about: ID, name and the
+    /// new version.
+    fn waiting(&self, host: &Host) -> Vec<(String, String, String)> {
         let newest = lock(&self.0.newest);
         if newest.is_empty() {
-            return 0;
+            return Vec::new();
         }
-        let plugins = host.plugins();
-        let waiting = plugins.iter().filter(|p| p.source.is_none()).filter(|p| {
-            let Some(copy) = &p.recorded else {
-                return false;
-            };
-            newest.iter().any(|n| {
+        let plugins = host.plugins().into_iter().filter(|p| p.source.is_none());
+        let waiting = plugins.filter_map(|p| {
+            let copy = p.recorded?;
+            let new = newest.iter().find(|n| {
                 n.id == p.id
                     && from(&copy.origin, &n.publisher)
                     && is_newer(&n.version, &copy.version)
                     && !self.was_left(&n.id, &n.version)
-            })
+            })?;
+            let name = p.manifest.map_or_else(|| p.id.clone(), |m| clean(&m.name));
+            Some((p.id, name, new.version.clone()))
         });
-        waiting.count()
+        waiting.collect()
+    }
+
+    /// What to tell the user about updates that were found since this was
+    /// last asked. Each version is told once, also over restarts.
+    pub fn news(&self, host: &Host) -> Option<String> {
+        if !self.0.news.load(Ordering::Relaxed) || !self.notifies() {
+            return None;
+        }
+        self.0.news.store(false, Ordering::Relaxed);
+        let waiting = self.waiting(host);
+        let versions = waiting.iter();
+        let versions =
+            versions.filter_map(|(id, _, v)| Some((id.clone(), Version::parse(v).ok()?)));
+        let versions: BTreeMap<String, Version> = versions.collect();
+        {
+            let mut saved = lock(&self.0.saved);
+            let known = |(id, new): (&String, &Version)| saved.told.get(id) == Some(new);
+            if versions.iter().all(known) {
+                return None;
+            }
+            saved.told = versions;
+            self.save(&saved);
+        }
+        let what = match waiting.as_slice() {
+            [(_, name, version)] => format!("Version {version} of {name} is available"),
+            all => format!("{} plugin updates are available", all.len()),
+        };
+        Some(format!("{what}. See Updates in the Marketplace window"))
     }
 
     /// Whether the user went back from this version, or from a later one.

@@ -48,6 +48,8 @@ const SIZE: Vec2 = vec2(740.0, 541.0);
 /// The rows about plugin updates, which the official app does not have; what
 /// is below them has the measured places, moved down by this much.
 const PLUGIN_ROWS: f32 = 52.0;
+/// One more of them, and as much more height, where there is a Marketplace.
+const MARKETPLACE_ROW: f32 = 25.0;
 const ADVANCED_SIZE: Vec2 = vec2(400.0, 200.0);
 const STRIP_HEIGHT: f32 = 35.0;
 const APP_ICON_SIZE: f32 = 18.0;
@@ -384,11 +386,12 @@ impl Preferences {
             self.job_dialog(ctx, env);
             return;
         }
+        let size = SIZE + vec2(0.0, marketplace_row(env.plugin_updates));
         let builder = egui::ViewportBuilder::default()
             .with_title("Preferences - Deckly")
             .with_icon(logo::window_icon())
-            .with_inner_size(SIZE)
-            .with_min_inner_size(SIZE)
+            .with_inner_size(size)
+            .with_min_inner_size(size)
             .with_resizable(false)
             .with_maximize_button(false)
             .with_minimize_button(false);
@@ -597,7 +600,7 @@ impl Preferences {
         value(ui, o, VALUE_X, 61.0, 30.0, env!("CARGO_PKG_VERSION"));
         self.updates(ui, o, env);
         plugin_updates(ui, o, env.plugin_updates);
-        let o = o + vec2(0.0, PLUGIN_ROWS);
+        let o = o + vec2(0.0, PLUGIN_ROWS + marketplace_row(env.plugin_updates));
 
         label(ui, o, 91.0, 22.0, "Startup:");
         self.startup(ui, o, env);
@@ -3231,7 +3234,12 @@ fn at(o: Pos2, x: f32, y: f32, w: f32, h: f32) -> Rect {
 }
 
 /// A form label, right-aligned in the label column.
-/// Check now, the daily check, and when that was last done.
+fn marketplace_row(updates: &Updates) -> f32 {
+    updates.source().map_or(0.0, |_| MARKETPLACE_ROW)
+}
+
+/// Check now, what happens by itself, the cache of the Marketplace, and when
+/// updates were last looked for.
 pub(crate) fn plugin_updates(ui: &mut Ui, o: Pos2, updates: &Updates) {
     label(ui, o, 91.0, 30.0, "Plugin Updates:");
     if updates.source().is_none() {
@@ -3261,6 +3269,40 @@ pub(crate) fn plugin_updates(ui: &mut Ui, o: Pos2, updates: &Updates) {
     {
         updates.set_enabled(on);
     }
+    let rect = at(o, VALUE_X + 380.0, 95.0, 100.0, 22.0);
+    if button(ui, rect, "Clear Cache")
+        .on_hover_text(
+            "Delete the descriptions and pictures saved from the Marketplace. They are loaded \
+             again when they are shown. Your plugins, their settings and the list of revoked \
+             versions stay.",
+        )
+        .clicked()
+    {
+        updates.clear_cache();
+    }
+    let mut on = updates.notifies();
+    let r = at(o, VALUE_X, 121.0, 180.0, 20.0);
+    if checkbox(ui, r, &mut on, "Notify me about updates")
+        .on_hover_text(
+            "Shows a notice in Deckly's window once for each new version. The Plugins panel \
+             counts them in any case, and you always hear of a plugin that was revoked.",
+        )
+        .changed()
+    {
+        updates.set_notifies(on);
+    }
+    let mut on = updates.keeps_previous();
+    let r = at(o, VALUE_X + 200.0, 121.0, 250.0, 20.0);
+    if checkbox(ui, r, &mut on, "Keep the previous version")
+        .on_hover_text(
+            "After an update you can go back to the version before. When this is off, the next \
+             update of a plugin deletes that version once the new one works. If an update \
+             fails, the version before comes back in any case.",
+        )
+        .changed()
+    {
+        updates.set_keeps_previous(on);
+    }
     let last = last_checked(updates);
     let (text, color) = match updates.failed() {
         true => (
@@ -3269,7 +3311,7 @@ pub(crate) fn plugin_updates(ui: &mut Ui, o: Pos2, updates: &Updates) {
         ),
         false => (format!("{last}. Deckly installs none by itself."), TEXT_DIM),
     };
-    wrapped(ui, o, VALUE_X, 121.0, 500.0, &text, color);
+    wrapped(ui, o, VALUE_X, 121.0 + MARKETPLACE_ROW, 500.0, &text, color);
 }
 
 fn label(ui: &Ui, o: Pos2, y: f32, h: f32, text: &str) {

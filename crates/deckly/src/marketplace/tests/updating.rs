@@ -979,3 +979,81 @@ fn without_a_marketplace_the_updates_say_so() {
     assert_has(&texts, &["The Marketplace is not available yet"]);
     assert!(!texts.contains("No updates found"), "{texts}");
 }
+
+#[test]
+fn a_new_version_is_told_once() {
+    let mut rig = Rig::new();
+    rig.install(TIMER);
+    rig.install(DECKLY);
+    let updates = rig.screen.window.manager.updates().clone();
+    updates.check_now();
+    updates.look();
+    assert_eq!(updates.news(&rig.host), None);
+
+    rig.release(TIMER, "0.0.2", |_| {});
+    updates.check_now();
+    updates.look();
+    let news = updates.news(&rig.host).unwrap();
+    assert!(
+        news.contains("Version 0.0.2 of Sample Focus Timer"),
+        "{news}"
+    );
+    assert!(news.contains("Updates in the Marketplace"), "{news}");
+    // Neither again nor after a restart, but still counted.
+    updates.check_now();
+    updates.look();
+    assert_eq!(updates.news(&rig.host), None);
+    rig.restart();
+    rig.running(TIMER);
+    let updates = rig.screen.window.manager.updates().clone();
+    updates.check_now();
+    updates.look();
+    assert_eq!(updates.news(&rig.host), None);
+    assert_eq!(rig.count(), 1);
+
+    // Turned off, nothing is told. What comes up meanwhile is, later.
+    updates.set_notifies(false);
+    assert!(!runtime::lock(&rig.state).settings.notify_plugin_updates);
+    rig.release(DECKLY, "0.0.2", |_| {});
+    updates.check_now();
+    updates.look();
+    assert_eq!(updates.news(&rig.host), None);
+    assert_eq!(rig.count(), 2);
+    updates.set_notifies(true);
+    let news = updates.news(&rig.host).unwrap();
+    assert!(news.starts_with("2 plugin updates are available"), "{news}");
+
+    // The window shows what it finds, so no notice does.
+    rig.release(TIMER, "0.0.3", |_| {});
+    rig.check_now();
+    assert_eq!(updates.news(&rig.host), None);
+}
+
+#[test]
+fn the_previous_version_is_kept_only_if_the_user_wants_it() {
+    let mut rig = Rig::outdated(TIMER, |new| new.run = "exit 3".into());
+    rig.set(TIMER, json!({"mine": 1}));
+    let updates = rig.screen.window.manager.updates().clone();
+    updates.set_keeps_previous(false);
+    // One that fails is undone as always.
+    rig.click("  Update");
+    let why = rig.finish(TIMER).unwrap();
+    assert!(why.contains("the previous one was put back"), "{why}");
+    rig.is(TIMER, "0.0.1", Status::Running);
+    assert_eq!(rig.settings(TIMER), json!({"mine": 1}));
+
+    rig.release(TIMER, "0.0.3", |new| new.run = SAVES.into());
+    rig.check_now();
+    rig.screen.window.manager.dismiss(TIMER);
+    rig.screen.open(TIMER);
+    rig.click("  Update");
+    assert_eq!(rig.finish(TIMER), None);
+    rig.is(TIMER, "0.0.3", Status::Running);
+    assert!(rig.copy(TIMER).kept.is_none());
+    assert!(!rig.screen.open(TIMER).contains("Go back"));
+    let saved = crate::store::data_dir().unwrap().join("plugin-previous");
+    wait("its settings to go too", || {
+        let left = std::fs::read_dir(saved.join(format!("{TIMER}.d")));
+        left.map_or(0, |d| d.count()) == 0
+    });
+}

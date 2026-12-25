@@ -607,6 +607,28 @@ fn preferences_look_for_updates_now_and_once_a_day() {
     ];
     assert_has(&draw(&updates, Vec::new()), &wanted);
 
+    // The other choices, and back.
+    let wanted = [
+        "Notify me about updates",
+        "Keep the previous version",
+        "Clear Cache",
+    ];
+    assert_has(&draw(&updates, Vec::new()), &wanted);
+    for on in [false, true] {
+        press(&updates, pos2(232.0, 131.0));
+        press(&updates, pos2(432.0, 131.0));
+        let settings = &runtime::lock(&rig.state).settings;
+        assert_eq!(settings.notify_plugin_updates, on);
+        assert_eq!(settings.keep_previous_plugins, on);
+        assert!(settings.check_plugin_updates);
+    }
+    let files = rig.market.dir.path().join("files");
+    let count = || std::fs::read_dir(&files).unwrap().count();
+    assert!(count() > 0);
+    press(&updates, pos2(650.0, 106.0));
+    wait("the end of it", || rig.told().contains("cache was cleared"));
+    assert_eq!(count(), 0);
+
     // The daily check can be turned off, and asking works all the same.
     press(&updates, pos2(350.0, 106.0));
     assert!(!runtime::lock(&rig.state).settings.check_plugin_updates);

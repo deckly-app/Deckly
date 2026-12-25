@@ -252,6 +252,51 @@ fn a_failed_update_does_not_touch_the_way_back() {
     deckly.runs("1");
 }
 
+/// Not keeping the release before takes away the way back afterwards, and
+/// nothing of what a failed or interrupted update needs.
+#[test]
+fn without_a_way_back_a_failed_or_interrupted_update_is_undone_all_the_same() {
+    let _one = one_at_a_time();
+    let f = Fixture::new("drop-previous");
+    let deckly = f.updated();
+    deckly.host.keep_previous(false);
+    // What was kept before that stays until the next update has started.
+    assert_eq!(deckly.kept().as_deref(), Some("1"));
+    let why = deckly.release(f.package("acme", "3", "exit 3"));
+    assert!(why.unwrap_err().contains("previous one was put back"));
+    deckly.runs("2");
+    assert_eq!(deckly.kept().as_deref(), Some("1"));
+
+    // Stopped before the new one answered.
+    let (file, release) = f.package("acme", "3", "exec sleep 60");
+    let host = deckly.host.clone();
+    let update = std::thread::spawn(move || {
+        let file = std::fs::File::open(file).unwrap();
+        host.install_release(file, &release, Box::new(|| Ok(())))
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while f.starts().iter().filter(|v| *v == "3").count() < 2 {
+        assert!(Instant::now() < deadline, "{:?}", f.starts());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(f.folders(), [KEPT, PREVIOUS, ID]);
+    drop(deckly);
+    assert!(update.join().unwrap().is_err());
+    let deckly = f.start();
+    deckly.runs("2");
+    deckly.host.keep_previous(false);
+
+    deckly.release(f.package("acme", "3", WORKS)).unwrap();
+    deckly.runs("3");
+    assert_eq!(deckly.kept(), None);
+    assert_eq!(f.folders(), [ID]);
+    assert!(deckly.back().unwrap_err().contains("no earlier version"));
+    // From the next update on there is a way back again.
+    deckly.host.keep_previous(true);
+    deckly.release(f.package("acme", "4", WORKS)).unwrap();
+    assert_eq!(deckly.kept().as_deref(), Some("3"));
+}
+
 #[test]
 fn an_earlier_version_that_does_not_start_any_more_gives_way() {
     let _one = one_at_a_time();

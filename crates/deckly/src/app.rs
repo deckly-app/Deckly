@@ -4610,6 +4610,11 @@ impl eframe::App for App {
         self.plugin_settings_window(&ctx);
         self.rename_window(&ctx);
         self.update_banner(&ctx);
+        if let Some(host) = &self.host
+            && let Some(news) = self.background.plugin_manager.updates().news(host)
+        {
+            runtime::lock(&self.state).notify(news);
+        }
         self.notice(&ctx);
         // Windows of their own come last. New letters go to the window that
         // is drawn next, and eframe keeps those for this one to itself while

@@ -173,6 +173,13 @@ impl Source {
         self.files.parent().unwrap_or(&self.files)
     }
 
+    /// Deletes the details and pictures that were loaded before, and says how
+    /// many bytes they had. The catalog itself stays, and with it what is
+    /// known about revoked releases.
+    pub fn clear_cache(&self) -> std::io::Result<u64> {
+        clear(&self.files)
+    }
+
     /// The catalog saved on this computer, without asking the host.
     pub fn saved(&self, host: &Host) -> Option<Index> {
         let saved = self.store.cached().ok().flatten()?;
@@ -529,6 +536,29 @@ fn read_limited(body: impl Read, max: u64) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+/// Deletes the files in `dir`, and nothing in folders or behind links.
+fn clear(dir: &Path) -> std::io::Result<u64> {
+    let entries = match std::fs::read_dir(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        entries => entries?,
+    };
+    let (mut bytes, mut failed) = (0, None);
+    for entry in entries {
+        let entry = entry?;
+        let about = entry.metadata()?;
+        if !about.is_file() {
+            continue;
+        }
+        match std::fs::remove_file(entry.path()) {
+            Ok(()) => bytes += about.len(),
+            // Trimmed by a loader at the same time.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => failed = Some(e),
+        }
+    }
+    failed.map_or(Ok(bytes), Err)
+}
+
 /// Files that were loaded before, by the name their content gives them.
 /// Nothing in here is trusted when it is read.
 struct Cache {
@@ -822,6 +852,27 @@ pub mod tests {
         std::fs::write(&file, b"damaged").unwrap();
         host.details(&plugin).unwrap();
         assert_ne!(std::fs::read(&file).unwrap(), b"damaged");
+    }
+
+    #[test]
+    fn clearing_the_cache_leaves_the_catalog() {
+        let host = TestHost::new(3);
+        assert_eq!(host.source().clear_cache().unwrap(), 0);
+        let index = host.load().1.unwrap().unwrap().index;
+        let plugin = sky(&index);
+        host.details(&plugin).unwrap();
+        host.picture(&plugin.icon).unwrap();
+        let files = host.dir.path().join("files");
+        assert_eq!(std::fs::read_dir(&files).unwrap().count(), 2);
+        std::fs::create_dir(files.join("folder")).unwrap();
+        assert!(host.source().clear_cache().unwrap() > plugin.icon.bytes);
+        let left = std::fs::read_dir(&files).unwrap();
+        assert_eq!(left.count(), 1);
+        // What is known about revoked releases is not in there.
+        host.set_offline();
+        let (saved, _) = host.load();
+        assert!(saved.is_some());
+        assert!(matches!(host.details(&plugin), Err(Problem::Offline(_))));
     }
 
     #[test]

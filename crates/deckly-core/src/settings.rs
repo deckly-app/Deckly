@@ -69,6 +69,11 @@ pub struct Settings {
     /// Only reads its catalog; nothing is installed until the user asks.
     /// Revoked releases are looked for in any case.
     pub check_plugin_updates: bool,
+    /// Say once in the editor that newer versions of plugins were found.
+    pub notify_plugin_updates: bool,
+    /// Keep the version before an update of a plugin, to go back to it. An
+    /// update that fails puts it back in any case.
+    pub keep_previous_plugins: bool,
     /// A release version the user chose to skip; no offer for it again.
     pub skipped_update: String,
     /// Started at login, Deckly stays in the tray instead of opening its
@@ -98,6 +103,8 @@ impl Default for Settings {
             confirm_folder_auto_exit_reset: true,
             check_updates: true,
             check_plugin_updates: true,
+            notify_plugin_updates: true,
+            keep_previous_plugins: true,
             skipped_update: String::new(),
             start_in_tray: false,
             ffmpeg_path: None,
