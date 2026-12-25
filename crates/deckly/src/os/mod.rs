@@ -123,6 +123,9 @@ pub enum MediaKey {
 }
 
 impl MediaKey {
+    pub const MACOS_STOP_NOTICE: &str =
+        "macOS has no system-wide Stop command for the active player.";
+
     pub const ALL: [MediaKey; 7] = [
         MediaKey::PlayPause,
         MediaKey::Next,

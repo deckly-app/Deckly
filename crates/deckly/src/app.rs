@@ -3597,12 +3597,17 @@ impl App {
                     .width(200.0)
                     .show_ui(ui, |ui| {
                         for m in MediaKey::ALL {
-                            if ui.selectable_label(m == current, m.label()).clicked() {
+                            if media_option(ui, m, current, cfg!(target_os = "macos")).clicked() {
                                 actions::set_setting(s, "media", json!(m.id()));
                             }
                         }
                     });
                 ui.end_row();
+                if cfg!(target_os = "macos") {
+                    ui.label("");
+                    ui.add(egui::Label::new(MediaKey::MACOS_STOP_NOTICE).wrap());
+                    ui.end_row();
+                }
             }
             actions::GO_TO_PAGE => {
                 label(ui, "Page");
@@ -5394,6 +5399,29 @@ fn hotkey_from_events(events: &[egui::Event]) -> Option<Option<Hotkey>> {
         }
         _ => None,
     })
+}
+
+fn media_option(ui: &mut Ui, key: MediaKey, current: MediaKey, macos: bool) -> egui::Response {
+    ui.add_enabled(
+        !(macos && key == MediaKey::Stop),
+        egui::Button::selectable(key == current, key.label()),
+    )
+}
+
+#[test]
+fn only_stop_is_disabled_on_macos_even_when_imported() {
+    let mut output = egui::Context::default().run_ui(Default::default(), |ui| {
+        for current in [MediaKey::PlayPause, MediaKey::Stop] {
+            for key in MediaKey::ALL {
+                assert_eq!(
+                    media_option(ui, key, current, true).enabled(),
+                    key != MediaKey::Stop
+                );
+                assert!(media_option(ui, key, current, false).enabled());
+            }
+        }
+    });
+    output.textures_delta.clear();
 }
 
 #[cfg(test)]

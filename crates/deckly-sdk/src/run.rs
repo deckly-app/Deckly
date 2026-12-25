@@ -38,6 +38,7 @@ enum Event {
 pub(crate) struct Common {
     out: Arc<Output>,
     timers: Sender<TimerCtl>,
+    timer_ids: Arc<AtomicU64>,
     globals: Globals,
     store: Arc<Store>,
     waker: Arc<Waker>,
@@ -96,6 +97,7 @@ fn make<A: Action>(info: KeyInfo, shared: &Common, shown: bool) -> Box<dyn Slot>
         alive: AtomicBool::new(true),
         shown,
         timer: AtomicU64::new(0),
+        timer_ids: shared.timer_ids.clone(),
         out: shared.out.clone(),
         timers: shared.timers.clone(),
         globals: shared.globals.clone(),
@@ -293,6 +295,7 @@ where
     let shared = Common {
         out,
         timers,
+        timer_ids: Arc::new(AtomicU64::new(0)),
         globals,
         store,
         waker,
