@@ -2055,7 +2055,7 @@ pub const NOTICE_TIME: Duration = Duration::from_secs(6);
 
 /// Presses and releases a key of a device that is not there, and runs what is
 /// on it to its end.
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub fn press(
     state: &Shared,
     host: &Host,

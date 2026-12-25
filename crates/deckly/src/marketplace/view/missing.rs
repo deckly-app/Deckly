@@ -32,7 +32,7 @@ impl Restore {
         !self.review.is_empty() || self.removal.is_some()
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub fn removed_next(&self) -> Option<String> {
         self.removal.as_ref().map(|p| p.id.clone())
     }
