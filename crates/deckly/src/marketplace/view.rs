@@ -4,7 +4,7 @@
 
 use super::listing::{Listed, clean, explain};
 use super::source::Problem;
-use super::{Phase, Slot, View, Window, date};
+use super::{Phase, Slot, View, Window, date, last_checked};
 use crate::logo;
 use crate::theme::{
     ACCENT, KEY_BORDER, LIST, LIST_HEADER, POPUP, PREF_FIELD, PREF_STRIP, SUCCESS, TEXT, TEXT_DIM,
@@ -22,6 +22,7 @@ use std::time::SystemTime;
 
 mod installed;
 mod missing;
+mod update_all;
 
 pub(super) use missing::Restore;
 
@@ -75,6 +76,7 @@ impl Window {
                 || self.removal.is_some()
                 || self.reviewed.is_some()
                 || self.going_back.is_some()
+                || self.update_all.is_some()
                 || self.restore.asks();
             let page = self.selected.is_some() && !front;
             let find = find && !front;

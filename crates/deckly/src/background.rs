@@ -111,8 +111,8 @@ pub struct Background {
     reopens_window: bool,
     /// Update checks and downloads; outlives each window.
     pub updater: Updater,
-    /// Finds updates of plugins; outlives each window too.
-    pub plugin_updates: crate::marketplace::Updates,
+    /// Finds, installs and updates plugins; outlives each window too.
+    pub plugin_manager: crate::marketplace::Manager,
     /// The window is closing to come back later, not to quit.
     closing_to_tray: Cell<bool>,
 }
@@ -208,6 +208,12 @@ impl Background {
         let plugin_updates =
             crate::marketplace::Updates::new(marketplace, state.clone(), repaint_updates);
         plugin_updates.start();
+        let plugin_manager = crate::marketplace::Manager::new(
+            host.clone(),
+            state.clone(),
+            plugin_updates,
+            plugin_repaint.clone(),
+        );
         if let (Some(host), Some(events)) = (&host, host_events) {
             plugins::start(
                 state.clone(),
@@ -229,7 +235,7 @@ impl Background {
             reopens_window: REOPENS_WINDOW,
             closing_to_tray: Cell::new(false),
             updater,
-            plugin_updates,
+            plugin_manager,
         })
     }
 
@@ -401,7 +407,12 @@ impl Background {
             Default::default(),
         )));
         Rc::new(Self {
-            plugin_updates: crate::marketplace::Updates::new(None, state.clone(), Arc::new(|| {})),
+            plugin_manager: crate::marketplace::Manager::new(
+                None,
+                state.clone(),
+                crate::marketplace::Updates::new(None, state.clone(), Arc::new(|| {})),
+                Arc::new(|| {}),
+            ),
             state,
             runtime: channel().0,
             host: None,

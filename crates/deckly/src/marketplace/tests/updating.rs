@@ -98,7 +98,7 @@ impl Rig {
 
     fn turn_off(&self, id: &str) {
         let manager = &self.screen.window.manager;
-        manager.set_enabled(&self.screen.ctx, &self.copy(id), false);
+        manager.set_enabled(&self.copy(id), false);
         assert_eq!(self.finish(id), None);
     }
 
@@ -129,7 +129,7 @@ impl Rig {
         let plugin = window.index.as_ref().unwrap().get(id).unwrap().clone();
         let source = window.source.clone().unwrap();
         let manager = &window.manager;
-        manager.update(&self.screen.ctx, &source, &plugin, agreed);
+        manager.update(&source, &plugin, agreed);
         self.finish(id)
     }
 
@@ -628,7 +628,7 @@ fn a_changed_earlier_version_is_not_offered() {
     let kept = rig.root.path().join(format!("plugins/.{TIMER}.kept/run"));
     std::fs::write(&kept, "#!/bin/sh\necho evil 6.6.6 >> ../../started.txt\n").unwrap();
     let manager = &rig.screen.window.manager;
-    manager.roll_back(&rig.screen.ctx, &copy);
+    manager.roll_back(&copy);
     assert!(rig.finish(TIMER).is_some());
     rig.is(TIMER, "0.0.2", Status::Running);
     rig.restart();
@@ -668,7 +668,7 @@ fn a_stop_right_after_going_back_does_not_lose_the_settings() {
     rig.restart();
     assert_eq!(rig.settings(TIMER), json!({"later": 2}));
     let manager = &rig.screen.window.manager;
-    manager.set_enabled(&rig.screen.ctx, &rig.copy(TIMER), true);
+    manager.set_enabled(&rig.copy(TIMER), true);
     assert_eq!(rig.finish(TIMER), None);
     rig.is(TIMER, "0.0.1", Status::Running);
     rig.has_settings(TIMER, json!({"mine": 1}));
@@ -841,7 +841,7 @@ fn removing_a_plugin_forgets_its_way_back() {
     assert!(crate::kept_settings::has(TIMER, &kept));
     let copy = rig.copy(TIMER);
     let manager = &rig.screen.window.manager;
-    manager.remove(&rig.screen.ctx, &copy, Also::default());
+    manager.remove(&copy, Also::default());
     assert_eq!(rig.finish(TIMER), None);
     assert!(!crate::kept_settings::has(TIMER, &kept));
     let left = std::fs::read_dir(rig.root.path().join("plugins")).unwrap();

@@ -19,7 +19,7 @@ impl Screen {
         let state = crate::runtime::State::new(vec![], deckly_core::Settings::default());
         let state: Shared = Arc::new(std::sync::Mutex::new(state));
         let updates = Updates::new(source.clone(), state.clone(), Arc::new(|| {}));
-        Self::with(source, Manager::new(None, state, updates))
+        Self::with(source, Manager::new(None, state, updates, Arc::new(|| {})))
     }
 
     fn with(source: Option<Source>, manager: Manager) -> Self {

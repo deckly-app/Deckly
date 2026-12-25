@@ -955,8 +955,11 @@ impl App {
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             ui.add_space(17.0);
-            let updates = &self.background.plugin_updates;
-            let label = match updates.count(&host) {
+            let manager = &self.background.plugin_manager;
+            let label = match manager.updates().count(&host) {
+                _ if manager.all().is_some_and(|all| all.runs()) => {
+                    "Marketplace… (updating)".into()
+                }
                 0 => "Marketplace…".to_owned(),
                 1 => "Marketplace… (1 update)".to_owned(),
                 n => format!("Marketplace… ({n} updates)"),
@@ -969,8 +972,7 @@ impl App {
                 egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Marketplace")
             });
             if button.clicked() {
-                self.marketplace
-                    .open(ui.ctx(), &self.host, &self.state, updates);
+                self.marketplace.open(ui.ctx(), manager);
             }
         });
         ui.horizontal(|ui| {
@@ -1256,7 +1258,7 @@ impl App {
                 }
             } else if ui.button(format!("{}  Uninstall", icon::TRASH)).clicked() {
                 let host = host.clone();
-                let updates = self.background.plugin_updates.clone();
+                let updates = self.background.plugin_manager.updates().clone();
                 let state = self.state.clone();
                 let (id, name) = (p.id.clone(), p.name.clone());
                 std::thread::spawn(move || {
@@ -4017,6 +4019,7 @@ impl App {
             kind,
             host: self.host.as_ref(),
             updater: &self.background.updater,
+            plugin_updates: self.background.plugin_manager.updates(),
             video_setup: &mut self.video_setup,
         };
         self.prefs.show(ctx, &mut env);
@@ -4027,9 +4030,8 @@ impl App {
 
     /// Opens the Marketplace window on the plugins that keys wait for.
     fn find_missing(&mut self, ctx: &egui::Context) {
-        let updates = &self.background.plugin_updates;
-        self.marketplace
-            .open_missing(ctx, &self.host, &self.state, updates);
+        let manager = &self.background.plugin_manager;
+        self.marketplace.open_missing(ctx, manager);
     }
 
     /// The "Turn on video import" window, and the video import it waits
@@ -5550,8 +5552,7 @@ mod tray_tests {
         let ctx = egui::Context::default();
         let mut app = tray_editor(false);
         app.prefs.open(&ctx, None);
-        app.marketplace
-            .open(&ctx, &None, &app.state, &app.background.plugin_updates);
+        app.marketplace.open(&ctx, &app.background.plugin_manager);
         let commands = pass(&mut app, &ctx, true);
         assert!(!app.marketplace.is_open());
         assert!(commands.contains(&ViewportCommand::CancelClose));

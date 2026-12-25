@@ -54,6 +54,10 @@ struct Run {
     checked: Option<u64>,
     /// When it was last asked.
     tried: Option<u64>,
+    /// The user wants to know now.
+    asked: bool,
+    /// The last answer to that was none.
+    failed: bool,
 }
 
 /// The release a plugin has in the last catalog that was read.
@@ -157,11 +161,13 @@ impl Updates {
         // A time that is still to come was written before the clock was set
         // back. It must not stop the checks until it is reached again.
         let over = |at: u64, wait: Duration| at > now || now - at >= wait.as_secs();
-        let daily = self.enabled() && over(lock(&self.0.saved).checked, DAY);
+        let asked = lock(&self.0.run).asked;
+        let daily = asked || (self.enabled() && over(lock(&self.0.saved).checked, DAY));
         {
             let mut run = lock(&self.0.run);
             let due = |at: Option<u64>, wait| at.is_none_or(|at| over(at, wait));
-            if !(daily || due(run.checked, SAFETY)) || !due(run.tried, RETRY) {
+            let due = (daily || due(run.checked, SAFETY)) && due(run.tried, RETRY);
+            if !asked && !due {
                 return;
             }
             run.tried = Some(now);
@@ -174,6 +180,10 @@ impl Updates {
             }
             Err(Problem::Offline(why) | Problem::Refused(why)) => {
                 eprintln!("deckly: cannot look for plugin updates: {why:.200}");
+                let mut run = lock(&self.0.run);
+                (run.asked, run.failed) = (false, asked || run.failed);
+                drop(run);
+                (self.0.repaint)();
             }
         }
     }
@@ -182,7 +192,7 @@ impl Updates {
         let now = Some(self.now());
         *lock(&self.0.run) = Run {
             checked: now,
-            tried: None,
+            ..Run::default()
         };
     }
 
@@ -217,6 +227,27 @@ impl Updates {
         (self.0.repaint)();
     }
 
+    /// Looks for updates as soon as possible, also when that is off.
+    pub fn check_now(&self) {
+        lock(&self.0.run).asked = true;
+        self.wake();
+    }
+
+    /// Whether the user still waits for [`Updates::check_now`].
+    pub fn checking(&self) -> bool {
+        lock(&self.0.run).asked
+    }
+
+    /// Whether the last [`Updates::check_now`] found no current catalog.
+    pub fn failed(&self) -> bool {
+        lock(&self.0.run).failed
+    }
+
+    fn wake(&self) {
+        *lock(&self.0.woken) = true;
+        self.0.wake.notify_all();
+    }
+
     /// When updates were last looked for.
     pub fn last(&self) -> Option<SystemTime> {
         let at = lock(&self.0.saved).checked;
@@ -234,8 +265,7 @@ impl Updates {
             state.save_settings();
         }
         if on {
-            *lock(&self.0.woken) = true;
-            self.0.wake.notify_all();
+            self.wake();
         }
     }
 

@@ -82,7 +82,7 @@ fn start_host(root: &std::path::Path, state: &Shared, source: &Source) -> Host {
 
 fn open_window(source: Source, host: &Host, state: &Shared) -> Screen {
     let updates = Updates::with_clock(Some(source.clone()), state.clone(), Arc::new(|| {}), clock);
-    let manager = Manager::new(Some(host.clone()), state.clone(), updates);
+    let manager = Manager::new(Some(host.clone()), state.clone(), updates, Arc::new(|| {}));
     let mut screen = Screen::with(Some(source), manager);
     screen.size = vec2(1180.0, 1400.0);
     screen.settle();
@@ -479,7 +479,7 @@ fn a_saved_catalog_can_be_browsed_but_not_installed_from() {
     let window = &rig.screen.window;
     let plugin = window.selected.clone().unwrap();
     let source = window.source.clone().unwrap();
-    window.manager.install(&rig.screen.ctx, &source, &plugin);
+    window.manager.install(&source, &plugin);
     let why = rig.finish(DECKLY).unwrap();
     assert!(why.contains("can't be reached"), "{why}");
     rig.untouched();
@@ -494,7 +494,7 @@ fn an_incompatible_release_is_neither_offered_nor_installed() {
     let window = &rig.screen.window;
     let plugin = window.selected.clone().unwrap();
     let source = window.source.clone().unwrap();
-    window.manager.install(&rig.screen.ctx, &source, &plugin);
+    window.manager.install(&source, &plugin);
     let why = rig.finish(id).unwrap();
     assert!(why.contains("does not allow it"), "{why}");
     rig.untouched();
@@ -512,7 +512,7 @@ fn a_copy_from_elsewhere_is_never_replaced() {
         let window = &rig.screen.window;
         let plugin = window.selected.clone().unwrap();
         let source = window.source.clone().unwrap();
-        window.manager.install(&rig.screen.ctx, &source, &plugin);
+        window.manager.install(&source, &plugin);
         rig.finish(DECKLY).unwrap()
     };
     let why = try_it(&rig);
@@ -555,7 +555,7 @@ fn a_plugin_is_turned_off_and_on_without_a_restart() {
     let toggle = |rig: &Rig, on| {
         let manager = &rig.screen.window.manager;
         let copy = manager.copies().into_iter().find(|c| c.id == COMMUNITY);
-        manager.set_enabled(&rig.screen.ctx, &copy.unwrap(), on);
+        manager.set_enabled(&copy.unwrap(), on);
         assert_eq!(rig.finish(COMMUNITY), None);
     };
     toggle(&rig, false);

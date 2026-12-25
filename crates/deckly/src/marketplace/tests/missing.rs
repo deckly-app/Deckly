@@ -481,7 +481,7 @@ fn a_long_selection_is_installed_a_few_at_a_time() {
     let window = &rig.screen.window;
     let index = window.index.clone().unwrap();
     for id in &ids {
-        window.install(&rig.screen.ctx, index.get(id).unwrap());
+        window.install(index.get(id).unwrap());
     }
     let manager = window.manager.clone();
     let steps = || {
@@ -539,7 +539,7 @@ fn a_revoked_plugin_is_not_offered_for_the_keys_that_miss_it() {
     assert!(!texts.contains("  Install selected (1)"), "{texts}");
     // Nor for a window that still shows it.
     let window = &import.rig.screen.window;
-    window.install(&import.rig.screen.ctx, &agreed);
+    window.install(&agreed);
     assert!(import.rig.finish(DICE).is_some());
     import.rig.untouched();
     import.keys_are_intact();
@@ -568,7 +568,7 @@ fn a_paused_or_unlisted_plugin_says_why_and_is_not_offered() {
     let window = &import.rig.screen.window;
     let index = window.index.clone().unwrap();
     for id in [DICE, TIMER] {
-        window.install(&import.rig.screen.ctx, index.get(id).unwrap());
+        window.install(index.get(id).unwrap());
     }
     assert_eq!(import.tasks(), 0);
     import.rig.untouched();
