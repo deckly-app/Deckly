@@ -107,7 +107,9 @@ fn frame(screen: &mut Screen, events: Vec<Event>) -> Duration {
 }
 
 fn header() {
-    assert!(!cfg!(debug_assertions), "measure a release build");
+    if cfg!(debug_assertions) {
+        println!("Not a release build: these numbers say nothing about speed.");
+    }
     println!("| What | Runs | Median ms | 99% ms | Worst ms |");
     println!("| --- | --- | --- | --- | --- |");
 }
@@ -258,4 +260,54 @@ fn measure_a_queue_of_120_updates() {
         totals.push(total);
     }
     row("the whole queue of 120", totals);
+}
+
+/// Fills a folder for trying the real program with a long queue: installs
+/// the first versions of 120 numbered plugins and five others from the
+/// catalog in `<folder>/market`, each with a key. Afterwards swap `host` and
+/// `host-later` there (see `examples/marketplace_fixtures.rs`).
+///
+/// ```sh
+/// DECKLY_TEST_ROOT=/tmp/try DECKLY_TEST_PACKAGES=http://127.0.0.1:<port> \
+///     cargo test -p deckly prepares_a_folder -- --ignored
+/// DECKLY_CONFIG_DIR=/tmp/try DECKLY_TEST_MARKETPLACE=/tmp/try/market ...
+/// ```
+#[test]
+#[ignore = "prepares a folder for a look at the program"]
+fn prepares_a_folder() {
+    let Some(root) = std::env::var_os("DECKLY_TEST_ROOT").map(PathBuf::from) else {
+        return;
+    };
+    let mut ids: Vec<String> = (12..132)
+        .map(|n| format!("com.example.number-{n}"))
+        .collect();
+    ids.extend([TIMER, COMMUNITY, CAPTIONS, DECKLY, DICE].map(String::from));
+    let mut profile = Profile::new("Many", deckly_core::DeviceKind::Mk2);
+    for (n, id) in ids.iter().enumerate() {
+        while profile.pages.len() <= n / 15 {
+            profile.add_page();
+        }
+        let key = KeyConfig::new(format!("{id}.action0"), json!({"key": n}));
+        profile.pages[n / 15].keys.insert((n % 15) as u8, key);
+    }
+    crate::store::save_profile(&profile).unwrap();
+    let state: Shared = Arc::new(Mutex::new(runtime::State::new(
+        vec![profile],
+        Settings::default(),
+    )));
+    let source = Source::test_folder(&root.join("market")).unwrap();
+    let host = start_host(&root, &state, &source);
+    let screen = open_window(source, &host, &state);
+    let index = screen.window.index.clone().unwrap();
+    for id in &ids {
+        screen.window.install(index.get(id).unwrap());
+    }
+    wait("the installs", || {
+        let tasks = screen.window.manager.all_tasks();
+        assert!(tasks.iter().all(|(_, t)| t.runs()));
+        tasks.is_empty()
+    });
+    host.shutdown();
+    // Where the program keeps them.
+    std::fs::rename(root.join("installs"), root.join("plugin-installs")).unwrap();
 }

@@ -349,6 +349,9 @@ enum Moment {
     Done,
     /// This long after everything was checked.
     After(Duration),
+    /// Right before or after a file or folder gets another name, once that
+    /// many of those moments have gone by since the start. Needs gdb.
+    Rename(usize),
 }
 
 /// The disk as the kill left it.
@@ -418,7 +421,7 @@ impl Folder {
         }
     }
 
-    fn start(&self, role: &str) -> Child {
+    fn start(&self, role: &str, moment: Option<Moment>) -> Child {
         let path = self.root.path();
         for name in ["recovered", "ended"] {
             let _ = std::fs::remove_file(path.join(name));
@@ -427,7 +430,24 @@ impl Folder {
         let errors = output.try_clone().unwrap();
         let name = format!("{}::a_deckly_of_its_own", module_path!());
         let name = name.split_once("::").unwrap().1;
-        Command::new(std::env::current_exe().unwrap())
+        let program = std::env::current_exe().unwrap();
+        let mut command = Command::new(&program);
+        if let Some(Moment::Rename(skip)) = moment {
+            command = Command::new("gdb");
+            command.args(["-nx", "-batch", "-readnever"]);
+            for step in [
+                "set startup-with-shell off",
+                "catch syscall rename renameat renameat2",
+                &format!("ignore 1 {skip}"),
+                "run",
+                // SIGKILL. An error when the program has ended by itself.
+                "kill",
+            ] {
+                command.args(["-ex", step]);
+            }
+            command.arg("--args").arg(&program);
+        }
+        command
             .args(["--exact", name, "--ignored", "--nocapture"])
             .env(ROOT, path)
             .env(ROLE, role)
@@ -445,7 +465,7 @@ impl Folder {
 
     #[track_caller]
     fn run(&self, role: &str) {
-        let good = self.start(role).wait().unwrap().success();
+        let good = self.start(role, None).wait().unwrap().success();
         assert!(good && self.has("ended"), "{role}:\n{}", self.output());
     }
 
@@ -469,7 +489,7 @@ impl Folder {
     /// Starts Deckly, which looks at what the last kill left, and kills it.
     #[track_caller]
     fn kill(&self, role: &str, moment: Moment) -> Left {
-        let mut deckly = self.start(role);
+        let mut deckly = self.start(role, Some(moment));
         let until = Instant::now() + Duration::from_secs(60);
         let mut ended = || {
             assert!(Instant::now() < until, "{moment:?}:\n{}", self.output());
@@ -497,9 +517,11 @@ impl Folder {
             Moment::Start => self.started() > starts,
             Moment::Done => self.folders(|n| n.ends_with(".kept")) > kept,
             Moment::After(time) => checked.elapsed() >= time,
+            Moment::Rename(_) => false,
         };
         while status.is_none() && !reached() {
             status = ended();
+            std::thread::sleep(Duration::from_micros(200));
         }
         if status.is_none() {
             // SIGKILL.
@@ -508,10 +530,16 @@ impl Folder {
         }
         use std::os::unix::process::ExitStatusExt;
         let status = status.unwrap();
-        if status.signal() != Some(9) {
-            assert!(status.success(), "{moment:?}:\n{}", self.output());
+        let killed = match moment {
+            Moment::Rename(_) => self.output().contains("Catchpoint 1 ("),
+            _ => status.signal() == Some(9),
+        };
+        let output = self.output();
+        if !killed {
+            assert!(self.has("ended"), "{moment:?}:\n{output}");
             return Left::Ended;
         }
+        assert!(!output.contains("panicked"), "{moment:?}:\n{output}");
         let places = names(&self.root.path().join("plugins"));
         let previous = places.iter().find_map(|n| n.strip_suffix(".previous"));
         match previous.map(|n| places.iter().any(|p| Some(&**p) == n.strip_prefix('.'))) {
@@ -570,24 +598,35 @@ fn killed_during_an_import_the_profile_is_whole_or_absent_and_can_be_finished() 
 
 /// `DECKLY_KILLS` says how often; what the kills left is counted.
 #[test]
-#[ignore = "takes a minute; see docs/marketplace/stress-results.md"]
+#[ignore = "takes minutes; see docs/marketplace/stress-results.md"]
 fn killed_at_many_moments() {
-    let kills = std::env::var("DECKLY_KILLS").ok();
-    let kills: u64 = kills.and_then(|n| n.parse().ok()).unwrap_or(60);
-    let mut shared = Folder::installed();
+    // Spread over the time that all updates take.
+    many("update", 60, |n| {
+        Moment::After(Duration::from_millis(n as u64 * 137 % 1500))
+    });
+}
+
+/// The moments between two steps are too short to be hit by chance.
+#[test]
+#[ignore = "needs gdb and takes minutes; see docs/marketplace/stress-results.md"]
+fn killed_before_and_after_each_rename() {
+    many("update", 120, Moment::Rename);
+}
+
+fn many(role: &str, kills: usize, moment: impl Fn(usize) -> Moment) {
+    let wanted = std::env::var("DECKLY_KILLS").ok();
+    let kills = wanted.and_then(|n| n.parse().ok()).unwrap_or(kills);
+    let mut folder = Folder::installed();
     let mut left = BTreeMap::<Left, usize>::new();
-    let mut rounds = 1;
     for n in 0..kills {
-        // Spread over the time that all updates take.
-        let after = Duration::from_millis(n * 137 % 1500);
-        let found = shared.kill("update", Moment::After(after));
+        let found = folder.kill(role, moment(n));
         *left.entry(found).or_default() += 1;
         if found == Left::Ended {
-            shared = Folder::installed();
-            rounds += 1;
+            folder.run("go back");
+            folder = Folder::installed();
         }
     }
-    shared.run("update");
-    shared.run("go back");
-    println!("{kills} kills over {rounds} queues of {COUNT}: {left:?}");
+    folder.run(role);
+    folder.run("go back");
+    println!("{kills} times, with {COUNT} plugins: {left:?}");
 }

@@ -608,6 +608,7 @@ fn answer(
 }
 
 /// The samples above and as many numbered ones as `count` needs.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn catalog(count: usize) -> Fixture {
     catalog_with(count, 24)
 }
