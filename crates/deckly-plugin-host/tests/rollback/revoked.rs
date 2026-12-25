@@ -158,11 +158,7 @@ fn a_revoked_package_is_refused_from_a_file_a_folder_and_the_catalog() {
     // As a backup or another folder brings it back.
     let folder = f.0.join(format!("restored/{ID}"));
     std::fs::create_dir_all(folder.parent().unwrap()).unwrap();
-    let copied = std::process::Command::new("cp")
-        .arg("-r")
-        .args([&f.folder(ID), &folder])
-        .status();
-    assert!(copied.unwrap().success());
+    plugin::copy_dir(&f.folder(ID), &folder);
     // It is known again, although a folder names no package.
     deckly.host.install(&folder).unwrap();
     deckly.runs("1");
@@ -288,8 +284,8 @@ fn a_change_does_not_make_a_revoked_copy_a_good_one() {
     deckly.learn(&[&one]);
     drop(deckly);
     let run = f.folder(ID).join("run");
-    let text = std::fs::read_to_string(&run).unwrap();
-    std::fs::write(&run, text + "\n").unwrap();
+    let program = std::fs::read(&run).unwrap();
+    std::fs::write(&run, [&program[..], b"\n"].concat()).unwrap();
     let deckly = f.start();
     let deadline = Instant::now() + Duration::from_secs(20);
     while deckly.plugin().map(|p| p.status) != Some(blocked()) {

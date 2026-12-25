@@ -1,6 +1,7 @@
-//! Deckly as a process of its own that is killed (SIGKILL) in the middle of
-//! "Update all" or of an import, and started again. This test program runs
-//! itself for that; both share one throwaway folder.
+//! Deckly as a process of its own that is killed (SIGKILL, on Windows
+//! `TerminateProcess`) in the middle of "Update all" or of an import, and
+//! started again. This test program runs itself for that; both share one
+//! throwaway folder.
 
 use super::*;
 use crate::marketplace::missing;
@@ -529,11 +530,15 @@ impl Folder {
             deckly.kill().unwrap();
             status = Some(deckly.wait().unwrap());
         }
-        use std::os::unix::process::ExitStatusExt;
         let status = status.unwrap();
+        #[cfg(unix)]
+        let by_us = std::os::unix::process::ExitStatusExt::signal(&status) == Some(9);
+        // What `Child::kill` makes it end with; a failed test has another.
+        #[cfg(windows)]
+        let by_us = status.code() == Some(1);
         let killed = match moment {
             Moment::Rename(_) => self.output().contains("Catchpoint 1 ("),
-            _ => status.signal() == Some(9),
+            _ => by_us,
         };
         let output = self.output();
         if !killed {

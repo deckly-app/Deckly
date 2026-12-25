@@ -1,18 +1,21 @@
 //! Replacing an installed plugin through [`Host`], with Deckly stopped at
 //! each step and started again. Everything runs in throwaway folders with
-//! shell scripts as plugins; nothing of the user's Deckly is touched.
-#![cfg(unix)]
+//! small programs as plugins; nothing of the user's Deckly is touched. A few
+//! tests need what only Unix has: folders nobody may write to, limits set by a
+//! shell, a disk of their own.
 #![allow(clippy::unwrap_used)] // Helpers of the tests fail the test.
 
 use deckly_plugin_host::proto::{PluginMessage, current_target, encode_message};
 use deckly_plugin_host::{AppInfo, Config, DevConfig, Host, HostEvent, Status};
+#[cfg(unix)]
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+
+mod plugin;
 
 const ID: &str = "com.example.replaced";
 const OTHER: &str = "com.example.bystander";
@@ -65,11 +68,10 @@ impl Fixture {
         std::fs::write(dir.join("ready"), encode_message(&ready).unwrap()).unwrap();
         let starts = self.0.join("starts");
         let script = format!(
-            "#!/bin/sh\necho \"{id} {version} $$\" >> '{}'\n{script}\n",
+            "echo \"{id} {version} $$\" >> '{}'\n{script}",
             starts.display()
         );
-        std::fs::write(dir.join("run"), script).unwrap();
-        std::fs::set_permissions(dir.join("run"), PermissionsExt::from_mode(0o755)).unwrap();
+        plugin::write_program(&dir.join("run"), &script);
         dir
     }
 
@@ -126,12 +128,22 @@ impl Fixture {
         }
     }
 
-    /// Runs one of the ignored tests below in a process of its own, by way
-    /// of a shell command that ends in `exec "$@"`.
-    fn run_apart(&self, shell: &str, test: &str) -> Child {
-        Command::new("sh")
-            .args(["-c", shell, "sh"])
-            .arg(std::env::current_exe().unwrap())
+    /// Runs one of the ignored tests below in a process of its own.
+    fn run_apart(&self, test: &str) -> Child {
+        let program = std::env::current_exe().unwrap();
+        self.run_through(&mut Command::new(program), test)
+    }
+
+    /// The same by way of a shell command that ends in `exec "$@"`.
+    #[cfg(unix)]
+    fn run_in_shell(&self, shell: &str, test: &str) -> Child {
+        let mut command = Command::new("sh");
+        command.args(["-c", shell, "sh"]);
+        self.run_through(command.arg(std::env::current_exe().unwrap()), test)
+    }
+
+    fn run_through(&self, command: &mut Command, test: &str) -> Child {
+        command
             .args(["--exact", test, "--ignored", "--nocapture"])
             .env(ROOT, &self.0)
             // A limit on file sizes would also end it for writing to a log
@@ -152,8 +164,9 @@ impl Fixture {
         deckly.runs(OTHER, "1");
     }
 
-    /// Makes the plugins folder read-only. False where that stops nobody
+    /// Makes the plugins folder read-only, for Unix. False where that stops nobody
     /// (root), so there is nothing to test.
+    #[cfg(unix)]
     fn deny_writes(&self) -> bool {
         self.set_mode(0o555);
         let probe = self.0.join("plugins/probe");
@@ -166,7 +179,9 @@ impl Fixture {
         denied
     }
 
+    #[cfg(unix)]
     fn set_mode(&self, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
         let dir = self.0.join("plugins");
         std::fs::set_permissions(dir, PermissionsExt::from_mode(mode)).unwrap();
     }
@@ -174,8 +189,12 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        let writable = PermissionsExt::from_mode(0o755);
-        let _ = std::fs::set_permissions(self.0.join("plugins"), writable);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let writable = PermissionsExt::from_mode(0o755);
+            let _ = std::fs::set_permissions(self.0.join("plugins"), writable);
+        }
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
@@ -243,7 +262,7 @@ fn killed_before_the_new_copy_answers_the_next_start_runs_the_previous_one() {
     let f = Fixture::new("killed-at-start");
     f.install_first();
     f.package(ID, "2", SILENT);
-    let mut killed = f.run_apart("exec \"$@\"", "replaces_and_waits");
+    let mut killed = f.run_apart("replaces_and_waits");
     let new = format!("{ID} 2 ");
     wait(
         || f.starts().iter().any(|s| s.starts_with(&new)),
@@ -258,6 +277,7 @@ fn killed_before_the_new_copy_answers_the_next_start_runs_the_previous_one() {
     assert_eq!(f.folders(), [OTHER, ID]);
 }
 
+#[cfg(unix)]
 #[test]
 fn killed_while_unpacking_the_new_copy_the_installed_one_is_untouched() {
     let _one = one_at_a_time();
@@ -278,7 +298,7 @@ fn killed_while_unpacking_the_new_copy_the_installed_one_is_untouched() {
     zip.finish().unwrap();
     // The system kills it in the middle of writing the large file.
     let shell = "ulimit -c 0; ulimit -f 128; exec \"$@\"";
-    let mut killed = f.run_apart(shell, "replaces_and_waits");
+    let mut killed = f.run_in_shell(shell, "replaces_and_waits");
     assert_eq!(killed.wait().unwrap().code(), None, "not killed");
     let left = f.folders();
     assert!(left.iter().any(|n| n.starts_with(".staging-")), "{left:?}");
@@ -398,6 +418,7 @@ fn a_new_copy_changes_no_settings_unless_it_starts() {
     assert_eq!(f.folders(), [OTHER, ID]);
 }
 
+#[cfg(unix)]
 #[test]
 fn denied_confirmation_keeps_settings_and_newer_unrelated_edits_across_restart() {
     let _one = one_at_a_time();
@@ -548,10 +569,10 @@ fn sdk_replacement_requires_plugin_registration() {
         std::fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
         let exe = std::env::current_exe().unwrap();
         let script = format!(
-            "#!/bin/sh\nexport TEST_SDK_PORT=$2 TEST_SDK_TOKEN=$4 TEST_SDK_EVENT={event}\nexec '{}' --exact sdk_peer --ignored\n",
+            "export TEST_SDK_PORT=$2 TEST_SDK_TOKEN=$4 TEST_SDK_EVENT={event}\nexec '{}' --exact sdk_peer --ignored",
             exe.display()
         );
-        std::fs::write(dir.join("run"), script).unwrap();
+        plugin::write_program(&dir.join("run"), &script);
         dir
     };
     let deckly = f.start();
@@ -613,6 +634,8 @@ fn a_package_cannot_replace_another_plugin_by_claiming_its_folder_as_an_id() {
     assert_eq!(std::fs::read(dir.join("manifest.json")).unwrap(), manifest);
 }
 
+/// Windows lets nobody move the folder of a running plugin.
+#[cfg(unix)]
 #[test]
 fn destination_collision_is_refused_before_stopping_the_running_plugin() {
     let _one = one_at_a_time();
@@ -668,23 +691,28 @@ fn uninstall_refuses_unrelated_contents_before_stopping_the_plugin() {
     assert!(f.installed(ID).join("deckly-plugin.json").is_file());
     std::fs::remove_file(marker).unwrap();
 
-    let target = f.installed(ID);
-    let moved = f.0.join("moved");
-    std::fs::rename(&target, &moved).unwrap();
-    std::fs::rename(f.package(OTHER, "1", WORKS), &target).unwrap();
-    std::fs::write(target.join("notes"), b"keep").unwrap();
-    refused();
-    std::fs::remove_file(target.join("deckly-plugin.json")).unwrap();
-    refused();
-    assert_eq!(std::fs::read(target.join("notes")).unwrap(), b"keep");
+    // Windows lets nobody move the folder of a running plugin.
+    #[cfg(unix)]
+    {
+        let target = f.installed(ID);
+        let moved = f.0.join("moved");
+        std::fs::rename(&target, &moved).unwrap();
+        std::fs::rename(f.package(OTHER, "1", WORKS), &target).unwrap();
+        std::fs::write(target.join("notes"), b"keep").unwrap();
+        refused();
+        std::fs::remove_file(target.join("deckly-plugin.json")).unwrap();
+        refused();
+        assert_eq!(std::fs::read(target.join("notes")).unwrap(), b"keep");
 
-    std::fs::remove_dir_all(&target).unwrap();
-    std::fs::rename(&moved, &target).unwrap();
+        std::fs::remove_dir_all(&target).unwrap();
+        std::fs::rename(&moved, &target).unwrap();
+    }
     deckly.host.remove(ID).unwrap();
     assert_eq!(deckly.state(ID), None);
     assert!(f.folders().is_empty());
 }
 
+#[cfg(unix)]
 #[test]
 fn a_denied_write_leaves_the_running_plugin_alone() {
     let _one = one_at_a_time();
@@ -736,11 +764,14 @@ fn invalid_previous_copy_cannot_replace_the_installed_plugin() {
         assert!(previous.join("deckly-plugin.json").is_file());
     };
     blocked();
-    let manifest = previous.join("deckly-plugin.json");
-    std::fs::remove_file(&manifest).unwrap();
-    std::os::unix::fs::symlink(target.join("deckly-plugin.json"), &manifest).unwrap();
-    blocked();
-    assert!(manifest.is_symlink());
+    #[cfg(unix)]
+    {
+        let manifest = previous.join("deckly-plugin.json");
+        std::fs::remove_file(&manifest).unwrap();
+        std::os::unix::fs::symlink(target.join("deckly-plugin.json"), &manifest).unwrap();
+        blocked();
+        assert!(manifest.is_symlink());
+    }
 }
 
 #[test]
@@ -778,6 +809,7 @@ fn an_unreadable_previous_manifest_never_authorizes_a_failed_candidate() {
     f.start().runs(ID, "1");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_recovery_that_is_denied_leaves_the_plugin_stopped_until_it_works() {
     let _one = one_at_a_time();
@@ -851,10 +883,11 @@ fn a_full_disk_neither_replaces_nor_stops_a_recovery() {
     let shell = "exec unshare -Urm sh -c \
         'mount -t tmpfs -o size=1m tmpfs \"$DECKLY_REPLACEMENT_TEST_ROOT/plugins\" && exec \"$@\"' \
         sh \"$@\"";
-    let mut done = f.run_apart(shell, "on_a_full_disk");
+    let mut done = f.run_in_shell(shell, "on_a_full_disk");
     assert!(done.wait().unwrap().success());
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "run by another test, on a small disk"]
 fn on_a_full_disk() {
@@ -874,12 +907,7 @@ fn on_a_full_disk() {
     }
     // An unconfirmed new copy, and then not a byte left.
     std::fs::rename(f.installed(ID), f.installed(&format!(".{ID}.previous"))).unwrap();
-    let copied = Command::new("cp")
-        .arg("-r")
-        .arg(f.package(ID, "3", WORKS))
-        .arg(f.installed(ID))
-        .status();
-    assert!(copied.unwrap().success());
+    plugin::copy_dir(&f.package(ID, "3", WORKS), &f.installed(ID));
     std::fs::write(f.installed(ID).join("filler"), vec![1; 2 * 1024 * 1024]).unwrap_err();
     let deckly = f.start();
     deckly.runs(ID, "1");

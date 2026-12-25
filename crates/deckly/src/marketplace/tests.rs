@@ -1,6 +1,5 @@
 //! The window's states, drawn without a screen.
 
-#[cfg(unix)]
 mod changes;
 
 use super::source::tests::TestHost;

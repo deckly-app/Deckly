@@ -18,5 +18,19 @@ uuid = { version = "1.29.0", features = ["v4"] }
 # Checks Node.js downloads against the release's SHA-256 list.
 sha2 = "0.10.9"
 
+# Hears of the exit of a plugin whose output another program holds open.
+# Already in Cargo.lock.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.5", features = ["process"] }
+
+# The same, and ends what a plugin left running in its folder.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
 [lints]
 workspace = true

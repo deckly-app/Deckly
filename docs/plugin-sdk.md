@@ -592,6 +592,10 @@ The host starts the plugin with pipes on standard input and output.
 - When Deckly exits or crashes the pipe closes, the SDK's reader thread sees
   end of file and exits the process. No guard process per plugin. The host
   still kills a plugin that does not go away in time.
+- A program that the plugin started may have inherited its output, on Windows
+  always, so the host also waits for the exit of the process itself. On
+  Windows the process is in a job object, through which the host ends what
+  the plugin left running before it moves or deletes the plugin's folder.
 - Standard error is the plugin's log; the host writes it to the plugin's log
   file. Standard output belongs to the protocol: the SDK takes it over at
   start, and a stray `println!` is a protocol error that the host reports in

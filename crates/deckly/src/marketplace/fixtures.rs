@@ -19,6 +19,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+#[path = "../../../deckly-plugin-host/tests/plugin/mod.rs"]
+pub mod plugin;
+
 pub struct Fixture {
     pub catalog: Catalog,
     pub revocations: Revocations,
@@ -83,7 +86,7 @@ impl Fixture {
         if next.padding > 0 {
             extra.push(("more", noise(next.padding)));
         }
-        let bytes = package(id, release, &icon, &next.run, extra);
+        let bytes = package(id, release, &icon, &program(id, &version, &next.run), extra);
         let path = list_package(&next.repository, id, release, &bytes);
         self.packages.insert(path.clone(), bytes);
         listing.publisher = next.publisher;
@@ -220,7 +223,7 @@ pub struct Next {
     pub details: Details,
     pub publisher: Publisher,
     pub repository: String,
-    /// What its shell script does. `ready` and `settings` are messages that
+    /// What its program does, as a shell script. `ready` and `settings` are messages that
     /// it can send.
     pub run: String,
     /// The plugin-wide settings in the message `settings`.
@@ -408,13 +411,20 @@ const LARGE: [&str; 2] = ["com.example.sky", "com.deckly.sample-clock"];
 const PADDING: u32 = 600_000;
 
 /// A plugin that leaves a line in `started.txt` in the configuration folder
-/// and then does what `run` says. A shell script, so it does not start on
-/// Windows.
+/// and then does what `run` says.
+fn program(id: &str, version: &Version, run: &str) -> Vec<u8> {
+    let script = format!("echo '{id} {version}' >> ../../started.txt\n{run}");
+    plugin::program(&script).unwrap_or_else(|why| {
+        eprintln!("the sample plugins will not start: {why}");
+        script.into_bytes()
+    })
+}
+
 fn package(
     id: &str,
     release: &Release,
     icon: &[u8],
-    run: &str,
+    program: &[u8],
     extra: Vec<(&str, Vec<u8>)>,
 ) -> Vec<u8> {
     let version = &release.version;
@@ -435,12 +445,11 @@ fn package(
         protocol: proto::PROTOCOL,
         sdk: String::new(),
     };
-    let script = format!("#!/bin/sh\necho '{id} {version}' >> ../../started.txt\n{run}\n");
     let mut files = vec![
         (proto::MANIFEST_FILE, manifest.to_string().into_bytes()),
         ("icon.png", icon.to_vec()),
         ("ready", encode_message(&ready).unwrap_or_default()),
-        ("run", script.into_bytes()),
+        ("run", program.to_vec()),
     ];
     files.extend(extra);
     if LARGE.contains(&id) {
@@ -464,9 +473,9 @@ fn noise(bytes: u32) -> Vec<u8> {
 }
 
 /// What a [`Server`] answers for a path. The example that serves a catalog
-/// uses only the first ones, and so do the tests on Windows.
+/// uses only the first ones.
 #[derive(Clone)]
-#[cfg_attr(not(all(test, unix)), allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code))]
 pub enum Serve {
     File(Vec<u8>),
     /// Slowly: this many bytes a second.
@@ -531,7 +540,7 @@ impl Server {
     }
 
     /// The most downloads at the same time since this was last asked.
-    #[cfg_attr(not(all(test, unix)), allow(dead_code))]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn most_at_once(&self) -> usize {
         self.busy.1.swap(0, Ordering::SeqCst)
     }
@@ -687,10 +696,16 @@ pub fn catalog_with(count: usize, icons: u32) -> Fixture {
         }
     }
     // Last, so that each package holds what the listing says.
-    for listing in &mut listings {
+    for (n, listing) in listings.iter_mut().enumerate() {
         for release in &mut listing.releases {
             let icon = files.get(&release.icon.path()).cloned().unwrap_or_default();
-            let bytes = package(&listing.id, release, &icon, RUN, Vec::new());
+            // Only so many are ever installed, and on Windows each program
+            // takes room.
+            let program = match n {
+                0..200 => program(&listing.id, &release.version, RUN),
+                _ => RUN.into(),
+            };
+            let bytes = package(&listing.id, release, &icon, &program, Vec::new());
             let path = list_package(&listing.repository, &listing.id, release, &bytes);
             packages.insert(path, bytes);
         }

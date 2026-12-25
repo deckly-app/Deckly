@@ -866,7 +866,7 @@ impl Store {
             f.sync_all()
         });
         written
-            .and_then(|()| std::fs::rename(&temp, &path))
+            .and_then(|()| crate::install::retry(|| std::fs::rename(&temp, &path)))
             .map_err(|e| {
                 let _ = std::fs::remove_file(&temp);
                 fail(&e)

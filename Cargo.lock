@@ -1207,11 +1207,13 @@ name = "deckly-plugin-host"
 version = "0.0.6"
 dependencies = [
  "deckly-plugin-protocol",
+ "rustix 1.1.5",
  "serde",
  "serde_json",
  "sha2",
  "tungstenite",
  "uuid",
+ "windows 0.62.2",
  "zip",
 ]
 
