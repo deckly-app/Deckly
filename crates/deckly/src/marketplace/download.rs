@@ -1,6 +1,7 @@
 //! Downloads one package from the address the signed catalog gives it, into
 //! a file without a name. What arrives is counted and hashed on the way, and
-//! nothing but the exact package is handed on.
+//! nothing but the exact package is handed on. The small files of the
+//! Marketplace itself (`site`) are read in the same way, into memory.
 //!
 //! Like Deckly's own updates this uses the system's `curl`, but its settings
 //! file is not read and it follows no redirect by itself: each address is
@@ -20,6 +21,7 @@ const MAX_HOPS: usize = 3;
 /// A download that takes longer is given up.
 const MAX_TIME: Duration = Duration::from_secs(30 * 60);
 const MAX_HEAD_BYTES: usize = 64 * 1024;
+const TOO_LARGE: &str = "The file is larger than Deckly allows.";
 const CHUNK: usize = 64 * 1024;
 /// How often a download that waits looks whether it was cancelled.
 const POLL: Duration = Duration::from_millis(100);
@@ -53,7 +55,7 @@ impl Route {
     }
 
     /// Whether the package at `signed` may come from `next`.
-    fn allows(&self, signed: &str, next: &str) -> Result<(), String> {
+    pub(super) fn allows(&self, signed: &str, next: &str) -> Result<(), String> {
         match self {
             Self::Web => allowed(signed, next),
             #[cfg(any(test, feature = "test-marketplace"))]
@@ -135,13 +137,70 @@ pub fn package(
     file: &mut File,
     go_on: &mut dyn FnMut(u64) -> bool,
 ) -> Result<(), Stop> {
-    let deadline = Instant::now() + MAX_TIME;
+    let (mut answer, head) = ask(route, url, size, MAX_TIME, &[], go_on)?;
+    match head.status {
+        200 => answer.body(head.body, size, sha256, file, go_on),
+        404 | 410 => Err("The package is no longer where the catalog says.".into()),
+        status => Err(format!("The server answered with error {status}.").into()),
+    }
+}
+
+/// Reads a file of at most `max` bytes, within `time`. `Ok(None)` only when
+/// the server says that there is none; whatever else is not the whole file is
+/// an error.
+pub fn small_file(
+    route: &Route,
+    url: &str,
+    max: u64,
+    time: Duration,
+) -> Result<Option<Vec<u8>>, String> {
+    // The name of the app and nothing else, and no answer from a cache on
+    // the way that has not asked the host again.
+    let extra = ["-A", "Deckly", "-H", "Cache-Control: no-cache"];
+    let failed = |stop| match stop {
+        Stop::Cancelled => "The download was cancelled.".to_owned(),
+        Stop::Failed(why) => why,
+    };
+    // The answer to a missing file is a page of its own, which can be larger.
+    let most = max.max(MAX_HEAD_BYTES as u64);
+    let (mut answer, head) = ask(route, url, most, time, &extra, &mut |_| true).map_err(failed)?;
+    match head.status {
+        200 => {}
+        404 => return Ok(None),
+        status => return Err(format!("The server answered with error {status}.")),
+    }
+    let mut bytes = Vec::new();
+    let mut next = Some(head.body);
+    while let Some(more) = next {
+        bytes.extend(more);
+        if bytes.len() as u64 > max {
+            return Err(TOO_LARGE.into());
+        }
+        next = answer.next(0, &mut |_| true).map_err(failed)?;
+    }
+    match answer.curl.wait().ok().and_then(|s| s.code()) {
+        Some(0) => Ok(Some(bytes)),
+        Some(63) => Err(TOO_LARGE.into()),
+        _ => Err(answer.failure()),
+    }
+}
+
+/// Asks for `url` and follows the redirects that `route` allows. The answer
+/// is any other one.
+fn ask(
+    route: &Route,
+    url: &str,
+    size: u64,
+    time: Duration,
+    extra: &[&str],
+    go_on: &mut dyn FnMut(u64) -> bool,
+) -> Result<(Answer, Head), Stop> {
+    let deadline = Instant::now() + time;
     let mut at = route.start(url)?;
     for _ in 0..=MAX_HOPS {
-        let mut answer = Answer::ask(route, &at, size, deadline)?;
+        let mut answer = Answer::ask(route, &at, size, deadline, extra)?;
         let head = answer.head(go_on)?;
         match head.status {
-            200 => return answer.body(head.body, size, sha256, file, go_on),
             301 | 302 | 303 | 307 | 308 => {
                 let next = head
                     .location
@@ -149,8 +208,7 @@ pub fn package(
                 route.allows(url, &next)?;
                 at = next;
             }
-            404 | 410 => return Err("The package is no longer where the catalog says.".into()),
-            status => return Err(format!("The server answered with error {status}.").into()),
+            _ => return Ok((answer, head)),
         }
     }
     Err("The server sent Deckly on too many times.".into())
@@ -178,7 +236,15 @@ impl Drop for Answer {
 }
 
 impl Answer {
-    fn ask(route: &Route, url: &str, size: u64, deadline: Instant) -> Result<Self, String> {
+    fn ask(
+        route: &Route,
+        url: &str,
+        size: u64,
+        deadline: Instant,
+        extra: &[&str],
+    ) -> Result<Self, String> {
+        // Rounded up: with 0, curl would wait for ever.
+        let left = deadline.saturating_duration_since(Instant::now()).as_secs() + 1;
         let mut curl = crate::update::system_tool("curl");
         // `-q` has to be first. The address is taken as it is: no patterns,
         // no tidied path.
@@ -186,8 +252,9 @@ impl Answer {
             .args(["--path-as-is", "--suppress-connect-headers"])
             .args(["--connect-timeout", "20"])
             .args(["--speed-limit", "100", "--speed-time", "30"])
-            .args(["--max-time", &MAX_TIME.as_secs().to_string()])
+            .args(["--max-time", &left.to_string()])
             .args(["--max-filesize", &size.to_string()])
+            .args(extra)
             .args(["--url", url])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

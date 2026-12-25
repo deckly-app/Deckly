@@ -10,6 +10,7 @@
 use super::download::Route;
 use super::listing::{self, Index, Listed, this_host};
 use super::manage::MAX_AT_ONCE;
+use super::site::Site;
 use crate::prefs::shrink_to;
 use deckly_catalog::{Client, Details, Host, Image, Offer};
 use deckly_plugin_host::{Host as PluginHost, Revoked};
@@ -31,18 +32,18 @@ const PICTURE_PIXELS: u32 = 1600;
 /// The largest image the format allows, at 16 bits per channel.
 const MAX_DECODE_BYTES: u64 = 160 * 1024 * 1024;
 
-type Body = Box<dyn Read>;
+pub(super) type Body = Box<dyn Read>;
 /// Opens a file of the Marketplace by its relative path. `Ok(None)` means
 /// that the host says it does not exist. An error means that the host could
 /// not be reached. It needs a time limit of its own.
-type Open = dyn Fn(&str) -> Result<Option<Body>, String> + Send + Sync;
+pub(super) type Open = dyn Fn(&str) -> Result<Option<Body>, String> + Send + Sync;
 
 /// A Marketplace to browse.
 #[derive(Clone)]
 pub struct Source {
     store: Store,
     files: PathBuf,
-    open: Arc<Open>,
+    pub(super) open: Arc<Open>,
     /// The last catalog that was checked with the host in this run. Only
     /// this allows an install; the saved one never does.
     newest: Arc<Mutex<Option<Fresh>>>,
@@ -88,13 +89,21 @@ impl Source {
                 .ok();
         }
         let root = TrustRoot::production().ok()?;
-        // The host's address comes with the root.
-        let open = |_: &str| Err("this Deckly has no address for the Marketplace".into());
+        // Only here, behind the production root, is anything asked for on
+        // the web.
         Some(Self::new(
             &crate::store::data_dir()?.join("marketplace"),
             root,
-            Arc::new(open),
+            Self::web(Site::production()),
         ))
+    }
+
+    /// Reads the files of the Marketplace from the web.
+    pub(super) fn web(site: Site) -> Arc<Open> {
+        Arc::new(move |path: &str| {
+            let file = site.read(path)?;
+            Ok(file.map(|bytes| Box::new(std::io::Cursor::new(bytes)) as Body))
+        })
     }
 
     fn new(dir: &Path, root: TrustRoot, open: Arc<Open>) -> Self {

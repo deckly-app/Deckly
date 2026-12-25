@@ -2,7 +2,8 @@
 //! verified catalog, also without a network, install them, and turn off or
 //! remove what is installed.
 //!
-//! `source` loads and verifies on its own threads, `listing` decides what
+//! `source` loads and verifies on its own threads, from the web through
+//! `site`, `listing` decides what
 //! to show, `view` draws it. `manage` changes what is installed, with
 //! packages from `download`; that goes on when the window closes. `updates`
 //! looks for revoked releases every few hours and for newer versions once a
@@ -21,6 +22,7 @@ mod listing;
 mod manage;
 mod missing;
 mod review;
+mod site;
 mod source;
 mod update_all;
 mod updates;
