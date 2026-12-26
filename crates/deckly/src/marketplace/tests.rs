@@ -118,8 +118,8 @@ fn assert_has(texts: &str, wanted: &[&str]) {
 }
 
 #[test]
-fn without_a_production_root_the_window_says_so_and_offers_nothing() {
-    let mut screen = Screen::new(Source::configured());
+fn without_a_marketplace_the_window_says_so_and_offers_nothing() {
+    let mut screen = Screen::new(None);
     let texts = screen.settle();
     assert_eq!(screen.window.phase(), Phase::NotYet);
     assert_has(&texts, &["The Marketplace is not available yet"]);
