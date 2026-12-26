@@ -38,7 +38,9 @@ jobs:
           if ($LASTEXITCODE) { exit 1 }
           $cli = "$pwd\target\release\deckly-cli.exe"
           foreach ($p in 'weather', 'dice') {
-            Push-Location "plugins\$p"
+            # Outside of Deckly's own Cargo workspace.
+            Move-Item "plugins\$p" "$env:RUNNER_TEMP\$p"
+            Push-Location "$env:RUNNER_TEMP\$p"
             & $cli pack -o "$kit\plugins\$p.decklyPlugin"
             if ($LASTEXITCODE) { exit 1 }
             Pop-Location
