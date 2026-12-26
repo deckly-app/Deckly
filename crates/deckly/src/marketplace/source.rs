@@ -388,7 +388,7 @@ fn spawn<T: Send + 'static>(
         .spawn(move || {
             work(&|value| {
                 let heard = tx.send(value).is_ok();
-                ctx.request_repaint();
+                super::wake(&ctx);
                 heard
             });
         })?;
