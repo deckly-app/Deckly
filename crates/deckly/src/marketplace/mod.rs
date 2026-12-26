@@ -34,7 +34,7 @@ pub use source::Source;
 pub use updates::Updates;
 
 use crate::logo;
-use crate::runtime::Shared;
+use crate::runtime::{Msg, Shared};
 use deckly_catalog::{Badge, Details};
 use deckly_plugin_host::Host;
 use eframe::egui::{self, Color32, TextureHandle, TextureOptions};
@@ -43,8 +43,8 @@ use manage::{Also, Copy};
 use review::Concern;
 use source::{Done, Files, Job, Problem, Update};
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
-use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use update_all::{Compared, Question};
 
@@ -69,8 +69,7 @@ pub fn source() -> Option<Source> {
 /// and removals that run go on.
 #[derive(Default)]
 pub struct Marketplace {
-    window: Option<Window>,
-    keys_changed: bool,
+    window: Option<Arc<Mutex<Window>>>,
 }
 
 /// How many plugins the keys of these profiles use that are not here.
@@ -90,7 +89,8 @@ impl Marketplace {
             ctx.send_viewport_cmd_to(viewport_id(), egui::ViewportCommand::Focus);
         } else {
             let source = manager.updates().source();
-            self.window = Some(Window::new(ctx, source, manager.clone()));
+            let window = Window::new(ctx, source, manager.clone());
+            self.window = Some(Arc::new(Mutex::new(window)));
         }
     }
 
@@ -98,15 +98,12 @@ impl Marketplace {
     /// or removed by that.
     pub fn open_missing(&mut self, ctx: &egui::Context, manager: &Manager) {
         self.open(ctx, manager);
-        if let Some(window) = &mut self.window {
+        if let Some(window) = &self.window {
+            let mut window = lock(window);
             window.select(None);
             window.view = View::Missing;
         }
-    }
-
-    /// Whether the user took actions off keys here since this was last asked.
-    pub fn keys_changed(&mut self) -> bool {
-        std::mem::take(&mut self.keys_changed)
+        wake(ctx);
     }
 
     pub fn close(&mut self) {
@@ -118,27 +115,59 @@ impl Marketplace {
         self.window.is_some()
     }
 
-    /// Runs every frame. Returns a web address the user wants to open.
-    pub fn show(&mut self, ctx: &egui::Context) -> Option<String> {
-        let window = self.window.as_mut()?;
-        window.poll(ctx);
+    /// Runs with every frame of the main window. This one draws on its own:
+    /// Wayland gives a covered main window no frames, so a window drawn
+    /// together with it would stand still in full screen.
+    pub fn show(&mut self, ctx: &egui::Context, state: &Shared, runtime: &Sender<Msg>) {
+        if self.window.as_ref().is_some_and(|w| lock(w).closed) {
+            self.close();
+        }
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+        let (state, runtime) = (state.clone(), runtime.clone());
         let builder = egui::ViewportBuilder::default()
             .with_title("Marketplace - Deckly")
             .with_icon(logo::window_icon())
             .with_inner_size(SIZE)
             .with_min_inner_size(MIN_SIZE);
-        let mut close = false;
-        ctx.show_viewport_immediate(viewport_id(), builder, |ui, _class| {
-            close |= ui.ctx().input(|i| i.viewport().close_requested());
+        ctx.show_viewport_deferred(viewport_id(), builder, move |ui, _class| {
+            let ctx = ui.ctx().clone();
+            let mut window = lock(&window);
+            window.poll(&ctx);
             window.contents(ui);
+            if let Some(url) = window.link.take()
+                && let Err(e) = crate::os::open_url(&url)
+            {
+                crate::runtime::lock(&state).notify(e);
+            }
+            if std::mem::take(&mut window.restore.changed) {
+                let _ = runtime.send(Msg::Refresh);
+            }
+            if ctx.input(|i| i.viewport().close_requested()) {
+                window.closed = true;
+                // Only a frame of the main window removes this one, and it
+                // gets none while this one covers the whole screen.
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            }
+            // It shows what changes here. Also, a thread that asks for a
+            // repaint during this frame means that window but gets this one.
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
         });
-        let link = window.link.take();
-        self.keys_changed |= std::mem::take(&mut window.restore.changed);
-        if close {
-            self.close();
-        }
-        link
     }
+}
+
+/// Repaints the main window and, if it is open, the Marketplace. From any
+/// thread.
+pub fn wake(ctx: &egui::Context) {
+    ctx.request_repaint_of(egui::ViewportId::ROOT);
+    if ctx.input(|i| i.raw.viewports.contains_key(&viewport_id())) {
+        ctx.request_repaint_of(viewport_id());
+    }
+}
+
+fn lock(window: &Mutex<Window>) -> MutexGuard<'_, Window> {
+    window.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 fn viewport_id() -> egui::ViewportId {
@@ -232,6 +261,8 @@ struct Window {
     focus_back: bool,
     /// A web address to open.
     link: Option<String>,
+    /// The user closed the window.
+    closed: bool,
 }
 
 impl Window {
@@ -266,6 +297,7 @@ impl Window {
             focus_search: false,
             focus_back: false,
             link: None,
+            closed: false,
         };
         window.reload(ctx);
         window

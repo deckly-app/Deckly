@@ -70,21 +70,21 @@ impl Wake {
     fn send(&self, command: Command) {
         let _ = self.commands.send(command);
         match self.window() {
-            Some(window) => window.request_repaint(),
+            Some(window) => crate::marketplace::wake(&window),
             None => self.main.wake(),
         }
     }
 
     fn repaint(&self) {
         if let Some(window) = self.window() {
-            window.request_repaint();
+            crate::marketplace::wake(&window);
         }
     }
 
     /// With no window open, `main` is the one to update the tray menu.
     fn changed(&self) {
         match self.window() {
-            Some(window) => window.request_repaint(),
+            Some(window) => crate::marketplace::wake(&window),
             None => {
                 let _ = self.commands.send(Command::Refresh);
                 self.main.wake();

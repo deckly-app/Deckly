@@ -4631,14 +4631,7 @@ impl eframe::App for App {
             profile.device,
         );
         self.video_setup(&ctx);
-        if let Some(url) = self.marketplace.show(&ctx)
-            && let Err(e) = crate::os::open_url(&url)
-        {
-            runtime::lock(&self.state).notify(e);
-        }
-        if self.marketplace.keys_changed() {
-            let _ = self.runtime.send(Msg::Refresh);
-        }
+        self.marketplace.show(&ctx, &self.state, &self.runtime);
         // Plugins dropped on the window are installed.
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
@@ -5670,7 +5663,7 @@ mod tray_tests {
         crate::theme::apply(&ctx);
         ctx.set_embed_viewports(false);
         let mut app = tray_editor(false);
-        app.marketplace.open(&ctx, &app.background.plugin_manager);
+        app.prefs.open(&ctx, None);
         let mut frame = eframe::Frame::_new_kittest();
         for notice in [None, Some("Plugin updates: 123 updated"), Some("%&@#[]{}")] {
             if let Some(text) = notice {
@@ -5686,7 +5679,43 @@ mod tray_tests {
             }
         }
         assert!(CHILD.get() > 0);
-        assert!(app.marketplace.is_open());
+        assert!(app.prefs.is_open());
+    }
+
+    /// On Wayland a covered main window gets no frames, so in full screen the
+    /// Marketplace took no clicks while it was drawn together with it.
+    #[test]
+    fn the_marketplace_draws_and_closes_without_the_main_window() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        ctx.set_embed_viewports(false);
+        let mut app = tray_editor(false);
+        app.marketplace.open(&ctx, &app.background.plugin_manager);
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut main = |app: &mut App| {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                eframe::App::ui(app, ui, &mut frame);
+            });
+            output.textures_delta.clear();
+            let mut others = output.viewport_output.into_iter();
+            others.find(|(id, _)| *id != ViewportId::ROOT)
+        };
+        let (id, window) = main(&mut app).unwrap();
+        let draw = window.viewport_ui_cb.expect("it can draw on its own");
+        let mut input = egui::RawInput {
+            viewport_id: id,
+            ..Default::default()
+        };
+        let info = input.viewports.entry(id).or_default();
+        info.events.push(ViewportEvent::Close);
+        let mut output = ctx.run_ui(input, |ui| draw(ui));
+        output.textures_delta.clear();
+        assert!(!output.shapes.is_empty());
+        // Uncovers the main window, whose next frame removes this one.
+        let commands = &output.viewport_output[&id].commands;
+        assert!(commands.contains(&ViewportCommand::Fullscreen(false)));
+        assert!(main(&mut app).is_none());
+        assert!(!app.marketplace.is_open());
     }
 
     #[test]
