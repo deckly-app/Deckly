@@ -79,8 +79,8 @@ pub enum Update {
 }
 
 impl Source {
-    /// The Marketplace this Deckly browses. `None` while it has none: there
-    /// is no production root yet, and no other root is ever trusted here.
+    /// The Marketplace this Deckly browses, signed for the production root:
+    /// no other root is ever trusted here. `None` without a data folder.
     pub fn configured() -> Option<Self> {
         #[cfg(feature = "test-marketplace")]
         if let Some(folder) = std::env::var_os("DECKLY_TEST_MARKETPLACE") {
@@ -754,11 +754,12 @@ pub mod tests {
         index.get("com.example.sky").unwrap().clone()
     }
 
-    /// Until the owner provisions a root there is nothing to browse, and no
-    /// test root or listing takes its place.
+    /// Without a test folder it is the real one, never made-up listings.
     #[test]
-    fn deckly_itself_has_no_marketplace_yet() {
-        assert!(Source::configured().is_none());
+    fn deckly_itself_browses_the_production_marketplace() {
+        let source = Source::configured().unwrap();
+        assert!(!source.test);
+        assert!(matches!(source.route, Route::Web));
     }
 
     #[test]
