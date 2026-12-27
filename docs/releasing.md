@@ -72,9 +72,9 @@ DECKLY_ARCHIVE=dist/deckly-x86_64-unknown-linux-gnu.tar.gz DECKLY_PREFIX=/tmp/de
 6. Homebrew follows by itself: publishing the release runs the Homebrew
    workflow (`.github/workflows/homebrew.yml`), which puts the release's
    `deckly.rb` into `Formula/deckly.rb` of `deckly-app/homebrew-tap`. It
-   needs the repository secret `HOMEBREW_TAP_TOKEN`, a fine-grained token
-   for `deckly-app/homebrew-tap` with Contents read and write. When it
-   fails (an expired token), fix the secret and run the workflow by hand
+   needs the repository secret `HOMEBREW_TAP_KEY`, the private half of a
+   deploy key of `deckly-app/homebrew-tap` with write access; the key does
+   not expire. When the workflow fails, fix the cause and run it by hand
    with the tag.
 7. AUR is not set up yet: there is no AUR account for Deckly. Each release
    still carries `aur-deckly-bin.tar.gz`; once the account exists, unpack it
