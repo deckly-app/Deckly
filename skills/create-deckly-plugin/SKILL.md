@@ -85,7 +85,17 @@ The plugin id must never change once people use the plugin.
    - What the user may change is a setting with a form; passwords and tokens
      are secret fields.
    - It must work on Windows, macOS and Linux (X11 and Wayland).
-4. Replace the icons in `assets/` with simple SVGs of your own that fit.
+   - Keys are transparent, also for errors and results. Fill the background
+     only when the colour says something or the user chose it.
+   - What the user looks up by name (a city, a song, a channel) is a search
+     field, `form.search`, never a text field with a list and a refresh button.
+     If the SDK in `Cargo.toml` does not have it yet, say so to the user.
+   - Settings few people need go in a closed section, "Advanced".
+4. Replace the icons in `assets/` with SVGs of your own: one object that is
+   clear at 32 pixels without the plugin's name, two to four colours, no
+   stars, glows or tiny details. Draw two or three variants, look at each
+   small and large, and let the user choose. The rules for keys and icons:
+   <https://deckly-app.github.io/Deckly/guide/look.html>.
 5. Write tests with the SDK's test harness for what the action does.
 
 ## 5. Check and load it
@@ -124,6 +134,9 @@ Tell the user, in their language and without jargon:
   makes one `.decklyPlugin` file, which **Add File…** in the Plugins tab
   installs. A packed file works only on the system it was packed on, until
   files from several systems are merged;
+- if they released it on GitHub: the README starts with the button **Download
+  for Deckly**, which is ready in a comment there. **Install in Deckly** is only
+  for a plugin that is in the Marketplace;
 - what you checked and what you did not. You did not see the key on the
   device unless the user told you so.
 

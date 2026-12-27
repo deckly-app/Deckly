@@ -22,6 +22,7 @@ name = "cargo-deckly"
 path = "src/bin/cargo-deckly.rs"
 
 [dependencies]
+deckly-draw.workspace = true
 deckly-plugin-protocol.workspace = true
 serde_json.workspace = true
 serde.workspace = true

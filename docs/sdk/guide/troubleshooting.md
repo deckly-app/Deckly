@@ -112,14 +112,14 @@ to see its manifest, and test it with the [harness](testing.md).
 A handler is blocking the plugin's one event thread. Move slow work to a
 thread of its own; see [Timers and threads](timers.md#slow-work-on-another-thread).
 
-**A plugin runs, but its keys have no settings, its form is greyed out, and
-Deckly says that what it saved belongs to another copy.**
+**A plugin runs, but its keys have no settings, and Deckly says that this is a
+different copy of the plugin.**
 Deckly gives what a plugin saved only to copies from where it was saved: a
 development link, a copy installed by hand, a changed copy you kept, or one
 Marketplace publisher. After you link a plugin you also installed (or the
-other way round), the new copy waits for you: choose **Let This Copy Use the
-Keys' Settings** in the key's settings, in the plugin's form or in its menu
-in the plugin list. It then gets the settings of its keys, and starts
+other way round), the new copy waits for you: choose **Allow**
+in the key's settings or in the plugin's settings, or **Allow Saved
+Settings** in its menu in the plugin list. It then gets the settings of its keys, and starts
 without secrets and global settings, which you enter again. The other copy's
 are kept for its return, except that a changed copy you kept never comes
 back: what it saved stays on disk, unused. Rebuilding a linked plugin, or

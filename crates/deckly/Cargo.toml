@@ -15,6 +15,7 @@ test-marketplace = ["deckly-trust/test-trust"]
 deckly-catalog.workspace = true
 deckly-core.workspace = true
 deckly-device.workspace = true
+deckly-draw.workspace = true
 deckly-plugin-host.workspace = true
 deckly-trust.workspace = true
 serde.workspace = true
@@ -75,7 +76,10 @@ zbus = { version = "5.19.0", default-features = false, features = ["async-io", "
 # Simulated input: the Wayland virtual keyboard, the clipboard for what keys
 # cannot carry, XTEST and /dev/uinput. All pure Rust, and already in the tree
 # through winit, except for the XTEST feature.
-wayland-client = "0.31.15"
+wayland-client = { version = "0.31.15", features = ["system"] }
+# Brings the window to the front (xdg-activation); with `system` above it
+# uses winit's own connection. Both already in the tree through winit.
+wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
 wayland-protocols-misc = { version = "0.3.12", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
 x11rb = { version = "0.13.2", default-features = false, features = ["xtest"] }
@@ -87,7 +91,7 @@ objc2-core-graphics = { version = "0.3.2", default-features = false, features = 
 # Lock screen notifications; already in the tree through objc2-core-graphics.
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFDictionary", "CFNotificationCenter", "CFNumber", "CFString"] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSEvent", "NSGraphicsContext", "NSRunningApplication", "NSWorkspace", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSResponder", "NSView", "NSWindow", "objc2-core-graphics"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSGeometry", "NSNotification", "NSOperation", "NSString", "NSURL"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "objc2-core-services", "NSAppleEventDescriptor", "NSAppleEventManager", "NSBundle", "NSGeometry", "NSNotification", "NSOperation", "NSString", "NSURL"] }
 # Blocks for notification observers; already in the tree through AppKit.
 block2 = { version = "0.6.2", default-features = false, features = ["std"] }
 # Autorelease pools for native icon previews on the background worker; already

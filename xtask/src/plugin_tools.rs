@@ -7,8 +7,9 @@ use std::path::Path;
 use std::process::Command;
 
 /// The plugin crates and the example plugins built on them.
-const PACKAGES: [&str; 5] = [
+const PACKAGES: [&str; 6] = [
     "deckly-plugin-protocol",
+    "deckly-draw",
     "deckly-sdk",
     "deckly-cli",
     "hello-deckly",
@@ -137,7 +138,7 @@ fn unknown(arg: &OsString) -> String {
 }
 
 const CHECK_HELP: &str = "cargo dev sdk [--fix]\n\
-Checks deckly-plugin-protocol, deckly-sdk, deckly-cli and the example plugins:\n\
+Checks deckly-plugin-protocol, deckly-draw, deckly-sdk, deckly-cli and the example plugins:\n\
 format, clippy with warnings as errors, tests.\n\
 --fix  Format the code instead of only checking it.";
 
@@ -159,7 +160,12 @@ mod tests {
 
     #[test]
     fn checks_cover_every_plugin_crate_and_example() {
-        for package in ["deckly-plugin-protocol", "deckly-sdk", "deckly-cli"] {
+        for package in [
+            "deckly-plugin-protocol",
+            "deckly-draw",
+            "deckly-sdk",
+            "deckly-cli",
+        ] {
             assert!(PACKAGES.contains(&package));
         }
         let manifest = std::fs::read_to_string(crate::root().unwrap().join("Cargo.toml")).unwrap();

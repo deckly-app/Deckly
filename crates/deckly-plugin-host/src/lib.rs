@@ -467,7 +467,8 @@ impl Host {
         }
     }
 
-    /// Asks a Deckly plugin for the options of a dynamic choice field; the
+    /// Asks a Deckly plugin for the options of a dynamic choice field, or
+    /// for what a search field finds with `query`; the
     /// answer comes back as [`Command::Choices`]. Without an instance the
     /// field belongs to the plugin-wide form.
     pub fn ask_choices(
@@ -475,6 +476,7 @@ impl Host {
         plugin: &str,
         request: u64,
         field: &str,
+        query: Option<&str>,
         instance: Option<&Instance>,
     ) -> bool {
         let key = instance.and_then(pipe::key_of);
@@ -482,11 +484,13 @@ impl Host {
             return false;
         }
         let field = field.to_owned();
+        let query = query.map(str::to_owned);
         self.send_message(
             plugin,
             HostMessage::GetChoices {
                 request,
                 field,
+                query,
                 key,
             },
         )

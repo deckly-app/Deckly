@@ -251,7 +251,7 @@ fn forms_reach_the_plugin_through_the_real_host() {
     let face = wait_for(&rx, |e| face_of(e, "page.1"));
     assert_eq!(face.label.as_deref(), Some("Filtered"));
 
-    assert!(host.ask_choices(PLUGIN, 41, "start", Some(&k)));
+    assert!(host.ask_choices(PLUGIN, 41, "start", None, Some(&k)));
     let options = wait_for(&rx, |e| match e {
         HostEvent::Command {
             command:
@@ -265,7 +265,7 @@ fn forms_reach_the_plugin_through_the_real_host() {
         _ => None,
     });
     assert_eq!(options.len(), 3);
-    assert!(host.ask_choices(PLUGIN, 42, "nothing", None));
+    assert!(host.ask_choices(PLUGIN, 42, "nothing", None, None));
     let error = wait_for(&rx, |e| match e {
         HostEvent::Command {
             command: Command::Choices {
@@ -287,7 +287,7 @@ fn forms_reach_the_plugin_through_the_real_host() {
     });
     assert_eq!(settings["count"], 10);
     // A plugin that is not running is not asked.
-    assert!(!host.ask_choices("com.example.none", 43, "start", None));
+    assert!(!host.ask_choices("com.example.none", 43, "start", None, None));
     host.shutdown();
     let _ = std::fs::remove_dir_all(&root);
 }

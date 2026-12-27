@@ -5,6 +5,7 @@
 //! without an implementation returns an error instead of silently doing
 //! nothing.
 
+pub mod activation;
 pub mod active_window;
 pub mod applications;
 pub mod autostart;
@@ -13,6 +14,7 @@ pub mod elevate;
 pub mod instance;
 pub mod main_thread;
 pub mod placement;
+pub mod scheme;
 pub mod screen_lock;
 pub mod secrets;
 pub mod tray;

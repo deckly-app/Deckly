@@ -66,14 +66,11 @@ who pays:
 ```
 
 The code is MIT, but the forecasts are not: they have a licence of their own
-that asks for a credit. Weather shows the credit on its keys and names the
-sources in its README.
+that asks for a credit. Weather names the sources in its settings, its README
+and its Marketplace page. A key has no room for a link.
 
-It is also an example of **not publishing yet**. Everything is built and
-tested, but the service has not confirmed how the credit must look on a key,
-nor how many users the free access allows. Until that is answered, there is
-no release. If your plugin depends on somebody else's service, ask before you
-submit.
+If your plugin depends on somebody else's service, read its terms before you
+submit, and ask when they do not say how to credit it.
 
 ## Two smaller examples to read now
 

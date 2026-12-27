@@ -303,7 +303,7 @@ fn make_link(_: &Path, link: &Path) -> Result<(), String> {
     ))
 }
 
-/// The menu entry with `Exec=deckly` pointed at `program`, as `install.sh`
+/// The menu entry with `Exec=deckly %u` pointed at `program`, as `install.sh`
 /// does: desktop sessions often lack `~/.local/bin` on `PATH`.
 fn desktop_entry(text: &str, program: &Path) -> Result<String, String> {
     let program = program
@@ -322,9 +322,15 @@ fn desktop_entry(text: &str, program: &Path) -> Result<String, String> {
             Some(body) => (body, "\n"),
             None => (line, ""),
         };
-        if body == "Exec=deckly" {
+        // Releases before the links have no `%u`.
+        let argument = match body {
+            "Exec=deckly" => Some(""),
+            "Exec=deckly %u" => Some(" %u"),
+            _ => None,
+        };
+        if let Some(argument) = argument {
             found = true;
-            out.push_str(&format!("Exec=\"{program}\"{end}"));
+            out.push_str(&format!("Exec=\"{program}\"{argument}{end}"));
         } else {
             out.push_str(line);
         }
@@ -588,7 +594,9 @@ mod tests {
         assert!(INSTALL_SH.contains(PACKAGE_UDEV_RULES));
         assert!(INSTALL_SH.contains(&format!("for exe in {}; do", dist::PROGRAMS.join(" "))));
         assert!(INSTALL_SH.contains("ln -sf \"$lib/deckly\" \"$prefix/bin/deckly\""));
-        assert!(INSTALL_SH.contains(r#"sed "s|^Exec=deckly\$|Exec=\"$lib/deckly\"|""#));
+        assert!(
+            INSTALL_SH.contains(r#"sed "s|^Exec=deckly\( %u\)\{0,1\}\$|Exec=\"$lib/deckly\"\1|""#)
+        );
 
         let prefix = Path::new("/p");
         for step in plan(Os::Linux, Path::new("/s"), prefix) {
@@ -634,7 +642,7 @@ mod tests {
         let text = include_str!("../../assets/linux/deckly.desktop");
         let lib = Path::new("/home/me/.local/lib/deckly/deckly");
         let entry = desktop_entry(text, lib).unwrap();
-        assert!(entry.contains("\nExec=\"/home/me/.local/lib/deckly/deckly\"\n"));
+        assert!(entry.contains("\nExec=\"/home/me/.local/lib/deckly/deckly\" %u\n"));
         assert!(!entry.contains("Exec=deckly"));
         assert_eq!(entry.lines().count(), text.lines().count());
         assert!(entry.ends_with('\n') == text.ends_with('\n'));
@@ -755,7 +763,7 @@ mod tests {
             lib.join("deckly")
         );
         let entry = fs::read_to_string(prefix.join("share/applications/deckly.desktop")).unwrap();
-        assert!(entry.contains(&format!("Exec=\"{}\"", lib.join("deckly").display())));
+        assert!(entry.contains(&format!("Exec=\"{}\" %u", lib.join("deckly").display())));
         assert!(
             prefix
                 .join("share/icons/hicolor/scalable/apps/deckly.svg")

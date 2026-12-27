@@ -13,12 +13,12 @@ mod backup;
 mod clipboard;
 mod cropper;
 mod ffmpeg;
-mod fonts;
 mod forms;
 mod history;
 mod image_editor;
 mod kept_settings;
 mod launch;
+mod link;
 mod lock_gate;
 mod logo;
 mod marketplace;
@@ -55,7 +55,11 @@ fn main() -> eframe::Result {
     } else {
         std::time::Duration::ZERO
     };
-    let instance = match store::config_dir().map(|dir| os::instance::claim(&dir, wait)) {
+    let start = os::instance::Start {
+        link: link::Link::from_args(&args),
+        activation: os::activation::Activation::from_env(),
+    };
+    let instance = match store::config_dir().map(|dir| os::instance::claim(&dir, wait, &start)) {
         Some(Ok(Some(instance))) => Some(instance),
         Some(Ok(None)) => return Ok(()),
         Some(Err(e)) => {
@@ -64,7 +68,11 @@ fn main() -> eframe::Result {
         }
         None => None,
     };
+    os::scheme::register();
     let background = background::Background::start(instance);
+    background.started(start);
+    #[cfg(target_os = "macos")]
+    os::scheme::listen(background.link_opener());
     let start_in_tray = runtime::lock(&background.state).settings.start_in_tray;
     let launch = launch::Launch::from_args(&args);
     let mut hidden = !launch::opens_window(launch, start_in_tray, || background.tray_ready());

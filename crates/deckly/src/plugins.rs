@@ -15,11 +15,10 @@ use crate::secrets;
 use crate::store;
 use deckly_core::{DeviceKind, FeedbackMarks, KeyConfig, MarkStyle, Page};
 use deckly_device::ConnectedDevice;
+use deckly_draw::{SVG_SIZE, render_svg};
 use deckly_plugin_host::manifest::{image_file, safe_join};
 use deckly_plugin_host::proto::Form;
-use deckly_plugin_host::{
-    Command, Face, Host, HostEvent, ImageFormat, Instance, Origin, Status, protocol,
-};
+use deckly_plugin_host::{Command, Face, Host, HostEvent, Instance, Origin, Status, protocol};
 use image::RgbaImage;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -30,7 +29,6 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::time::Instant;
 
 /// Plugin images are decoded at the largest key size used today.
-const IMAGE_SIZE: u32 = 144;
 const MAX_IMAGE_DATA: usize = 4 * 1024 * 1024;
 const MAX_GLOBAL_SETTINGS_BYTES: usize = 1024 * 1024;
 
@@ -845,7 +843,7 @@ impl Worker {
                 {
                     return;
                 }
-                let image = match decode_image_data(format, data) {
+                let image = match deckly_draw::decode_plugin_image(format, data, SVG_SIZE) {
                     Ok(img) => key_image(img),
                     Err(e) => {
                         self.log(plugin, &format!("set_image: {e}"));
@@ -1401,7 +1399,7 @@ pub fn decode_picture(path: &Path) -> Result<RgbaImage, String> {
     }
     std::fs::read(path)
         .map_err(|e| e.to_string())
-        .and_then(|bytes| render_svg(&bytes))
+        .and_then(|bytes| render_svg(&bytes, SVG_SIZE))
 }
 
 /// Decodes what a plugin sends with `setImage`: a data URL (PNG, JPEG, SVG;
@@ -1423,7 +1421,7 @@ pub fn decode_plugin_image(data: &str, dir: &Path) -> Result<RgbaImage, String> 
         percent_decode(payload)
     };
     if meta.starts_with("image/svg") {
-        render_svg(&bytes)
+        render_svg(&bytes, SVG_SIZE)
     } else {
         let img = image::load_from_memory(&bytes).map_err(|e| e.to_string())?;
         if img.width() > 2048 || img.height() > 2048 {
@@ -1431,58 +1429,6 @@ pub fn decode_plugin_image(data: &str, dir: &Path) -> Result<RgbaImage, String> 
         }
         Ok(img.into_rgba8())
     }
-}
-
-/// Decodes image bytes a Deckly plugin sent as a blob.
-fn decode_image_data(format: ImageFormat, data: Vec<u8>) -> Result<RgbaImage, String> {
-    match format {
-        ImageFormat::Svg => render_svg(&data),
-        ImageFormat::Rgba { width, height } => {
-            RgbaImage::from_raw(width, height, data).ok_or_else(|| "wrong raw image size".into())
-        }
-        ImageFormat::Png | ImageFormat::Jpeg => {
-            let kind = if format == ImageFormat::Png {
-                image::ImageFormat::Png
-            } else {
-                image::ImageFormat::Jpeg
-            };
-            let mut reader = image::ImageReader::with_format(std::io::Cursor::new(data), kind);
-            let mut limits = image::Limits::default();
-            limits.max_image_width = Some(2048);
-            limits.max_image_height = Some(2048);
-            limits.max_alloc = Some(64 * 1024 * 1024);
-            reader.limits(limits);
-            reader
-                .decode()
-                .map(|img| img.into_rgba8())
-                .map_err(|e| e.to_string())
-        }
-    }
-}
-
-fn render_svg(bytes: &[u8]) -> Result<RgbaImage, String> {
-    use resvg::{tiny_skia, usvg};
-    let options = usvg::Options {
-        fontdb: crate::fonts::system(),
-        ..Default::default()
-    };
-    let tree = usvg::Tree::from_data(bytes, &options).map_err(|e| e.to_string())?;
-    let size = IMAGE_SIZE;
-    let mut pixmap = tiny_skia::Pixmap::new(size, size).ok_or("cannot allocate image")?;
-    let s = tree.size();
-    let scale = (size as f32 / s.width()).min(size as f32 / s.height());
-    let (dx, dy) = (
-        (size as f32 - s.width() * scale) / 2.0,
-        (size as f32 - s.height() * scale) / 2.0,
-    );
-    let transform = tiny_skia::Transform::from_row(scale, 0.0, 0.0, scale, dx, dy);
-    resvg::render(&tree, transform, &mut pixmap.as_mut());
-    let mut img = RgbaImage::new(size, size);
-    for (dst, src) in img.pixels_mut().zip(pixmap.pixels()) {
-        let c = src.demultiply();
-        *dst = image::Rgba([c.red(), c.green(), c.blue(), c.alpha()]);
-    }
-    Ok(img)
 }
 
 fn base64(text: &str) -> Option<Vec<u8>> {
@@ -1881,7 +1827,7 @@ mod tests {
         let svg = "data:image/svg+xml;charset=utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' \
                    width='72' height='72'%3E%3Crect width='72' height='72' fill='%23ff0000'/%3E%3C/svg%3E";
         let img = decode_plugin_image(svg, dir).unwrap();
-        assert_eq!(img.dimensions(), (IMAGE_SIZE, IMAGE_SIZE));
+        assert_eq!(img.dimensions(), (SVG_SIZE, SVG_SIZE));
         assert_eq!(img.get_pixel(70, 70).0, [255, 0, 0, 255]);
         // A 1x1 green PNG in base64.
         let mut png = Vec::new();
@@ -1921,44 +1867,6 @@ mod tests {
         assert_eq!(base64("aGVsbG8=").unwrap(), b"hello");
         assert_eq!(base64("aGVs\nbG8").unwrap(), b"hello");
         assert_eq!(percent_decode("a%20b%zz"), b"a b%zz");
-    }
-
-    #[test]
-    fn image_blobs_decode_by_their_format() {
-        let rgba = decode_image_data(
-            ImageFormat::Rgba {
-                width: 2,
-                height: 1,
-            },
-            vec![9; 8],
-        )
-        .unwrap();
-        assert_eq!(rgba.dimensions(), (2, 1));
-        assert!(
-            decode_image_data(
-                ImageFormat::Rgba {
-                    width: 2,
-                    height: 2
-                },
-                vec![9; 8]
-            )
-            .is_err()
-        );
-        let mut png = Vec::new();
-        RgbaImage::from_pixel(3, 4, image::Rgba([1, 2, 3, 255]))
-            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-            .unwrap();
-        assert_eq!(
-            decode_image_data(ImageFormat::Png, png.clone())
-                .unwrap()
-                .dimensions(),
-            (3, 4)
-        );
-        // Bytes that do not match the format are an error, not a crash.
-        assert!(decode_image_data(ImageFormat::Jpeg, png).is_err());
-        assert!(decode_image_data(ImageFormat::Png, b"junk".to_vec()).is_err());
-        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 4 4"><rect width="4" height="4" fill="red"/></svg>"#;
-        assert!(decode_image_data(ImageFormat::Svg, svg.to_vec()).is_ok());
     }
 
     #[test]

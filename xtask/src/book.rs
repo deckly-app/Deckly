@@ -221,6 +221,10 @@ impl Book {
         } else {
             join(page, file).ok_or("leaves the book")?
         };
+        // mdBook copies pictures beside the pages.
+        if target.ends_with(".jpg") && self.dir.join(&target).is_file() {
+            return Ok(());
+        }
         let Some(page) = self.pages.iter().find(|p| p.path == target) else {
             return Err(if self.dir.join(&target).exists() {
                 "not a page of the book".into()

@@ -8,10 +8,11 @@
 //! reference (see `crate::secrets`). Dynamic choices are asked from the
 //! plugin when they are first shown; a plugin that is slow or gone shows a
 //! loading line, then a failure with a retry, and never holds the form up.
+//! A search field asks while the user types (see `search`).
 
 use crate::actions;
 use crate::secrets;
-use crate::theme::{TEXT_DIM, TEXT_FAINT, WARNING};
+use crate::theme::{ACCENT, TEXT_DIM, TEXT_FAINT, WARNING};
 use deckly_plugin_host::proto::{Choice, Color, Field, FieldKind, Form};
 use deckly_plugin_host::{Host, Instance};
 use eframe::egui::{self, RichText, Ui};
@@ -27,7 +28,11 @@ pub const CHOICES_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_ANSWERS: usize = 64;
 /// Width of text fields, as in the built-in actions' settings.
 const FIELD_WIDTH: f32 = 320.0;
+/// Makes a text box as high as the lists and buttons beside it.
+const FIELD_MARGIN: egui::Margin = egui::Margin::symmetric(10, 5);
 const CHOICE_WIDTH: f32 = 220.0;
+
+mod search;
 
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
 
@@ -93,6 +98,23 @@ pub enum Options {
     Failed(String),
 }
 
+impl Options {
+    /// Takes the plugin's answer, or gives up after the timeout.
+    fn poll(&mut self, owner: &str, answers: &mut Answers, now: Instant) {
+        let Options::Loading { request, since } = *self else {
+            return;
+        };
+        *self = match answers.take(request, owner) {
+            Some(Ok(options)) => Options::Ready(options),
+            Some(Err(why)) => Options::Failed(why),
+            None if now.duration_since(since) >= CHOICES_TIMEOUT => {
+                Options::Failed("The plugin did not answer in time.".into())
+            }
+            None => return,
+        };
+    }
+}
+
 /// What a form shows besides the settings: input not saved yet, messages,
 /// options, the hotkey being recorded. Reset when the form shows something
 /// else.
@@ -103,6 +125,12 @@ pub struct FormState {
     errors: HashMap<String, String>,
     secrets: HashMap<String, String>,
     options: HashMap<String, Options>,
+    /// The search field being typed into, if any, by key.
+    searches: HashMap<String, search::Search>,
+    /// The saved value a search field's option was asked for, and when.
+    named: HashMap<String, (String, Instant)>,
+    /// Collapsed sections the user opened or closed, by place in the form.
+    sections: HashMap<usize, bool>,
     recording: Option<String>,
     /// The settings as the last frame left them, to tell which fields
     /// someone else (the plugin, undo) changed since.
@@ -134,9 +162,9 @@ pub struct Outcome {
     pub secret_changed: bool,
 }
 
-/// Says why this copy of a plugin gets nothing the plugin saved, with a
-/// button that passes the keys' settings on to it; true once pressed. The
-/// plugin starts again, so it hears of its keys anew.
+/// Asks whether this copy of a plugin may use the settings another copy
+/// saved, or says why it gets none; true once allowed. The plugin starts
+/// again, so it hears of its keys anew.
 pub fn withheld_row(
     ui: &mut Ui,
     why: &str,
@@ -146,21 +174,85 @@ pub fn withheld_row(
 ) -> bool {
     let mut allowed = false;
     ui.vertical(|ui| {
-        ui.horizontal_top(|ui| {
-            ui.label(RichText::new(icon::LOCK_KEY).color(WARNING));
-            ui.add(egui::Label::new(RichText::new(why).color(WARNING)).wrap());
-        });
-        if owner.origin.is_some() {
-            ui.add(egui::Label::new(RichText::new(secrets::ALLOW_WHY).color(TEXT_DIM)).wrap());
-            if ui
-                .button(format!("{}  {}", icon::KEY, secrets::ALLOW))
-                .clicked()
-            {
-                allowed = allow(owner, host, state);
-            }
+        let Some(whose) = secrets::other_copy(owner) else {
+            ui.horizontal_top(|ui| {
+                ui.label(RichText::new(icon::LOCK_KEY).color(WARNING));
+                ui.add(egui::Label::new(RichText::new(why).color(WARNING)).wrap());
+            });
+            return;
+        };
+        ui.add(egui::Label::new(RichText::new(OTHER_COPY).strong()).wrap());
+        ui.add(egui::Label::new(MAY_USE).wrap());
+        ui.add_space(4.0);
+        if ui.add(allow_button()).clicked() {
+            allowed = allow(owner, host, state);
         }
+        more(ui, owner.plugin, &whose);
     });
     allowed
+}
+
+/// Fills a plugin's settings window with the question [`withheld_row`] asks,
+/// instead of settings nobody can edit; true for "Not Now". `whose` is from
+/// [`secrets::other_copy`].
+pub fn ask_window(
+    ui: &mut Ui,
+    name: &str,
+    picture: Option<egui::TextureId>,
+    whose: &str,
+    owner: secrets::Owner<'_>,
+    host: Option<&Host>,
+    state: &crate::runtime::Shared,
+) -> bool {
+    let mut not_now = false;
+    ui.vertical_centered(|ui| {
+        ui.add_space(18.0);
+        if let Some(picture) = picture {
+            ui.image((picture, egui::Vec2::splat(56.0)));
+            ui.add_space(10.0);
+        }
+        let title = format!("This is a different copy of {name}");
+        ui.add(egui::Label::new(RichText::new(title).strong().size(15.0)).wrap());
+        ui.add_space(2.0);
+        ui.add(egui::Label::new(RichText::new(MAY_USE).color(TEXT_DIM)).wrap());
+        ui.add_space(14.0);
+        let size = egui::vec2(104.0, 28.0);
+        let gap = ui.spacing().item_spacing.x;
+        ui.allocate_ui_with_layout(
+            egui::vec2(size.x * 2.0 + gap, size.y),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                if ui.add(allow_button().min_size(size)).clicked() {
+                    allow(owner, host, state);
+                }
+                not_now = ui
+                    .add(egui::Button::new("Not Now").min_size(size))
+                    .clicked();
+            },
+        );
+        ui.add_space(10.0);
+    });
+    more(ui, owner.plugin, whose);
+    ui.add_space(6.0);
+    not_now
+}
+
+const OTHER_COPY: &str = "This is a different copy of the plugin";
+const MAY_USE: &str = "Allow it to use your saved key settings?";
+
+fn allow_button() -> egui::Button<'static> {
+    egui::Button::new(RichText::new("Allow").color(egui::Color32::WHITE)).fill(ACCENT)
+}
+
+/// What allowing does, folded away.
+fn more(ui: &mut Ui, plugin: &str, whose: &str) {
+    egui::CollapsingHeader::new(RichText::new("More").color(TEXT_DIM))
+        .id_salt(("other-copy", plugin))
+        .show(ui, |ui| {
+            for text in [secrets::ALLOW_WHY, whose] {
+                ui.add(egui::Label::new(RichText::new(text).color(TEXT_DIM)).wrap());
+            }
+        });
 }
 
 /// Lets a copy use the settings of the plugin's keys and starts it again;
@@ -205,6 +297,18 @@ impl FormState {
 
     /// Asks the plugin for a field's options.
     fn ask(&mut self, key: &str, place: &Place<'_>, settings: &Value) {
+        let options = self.request(key, None, place, settings);
+        self.options.insert(key.to_owned(), options);
+    }
+
+    /// Sends a request for options, or for what `query` finds.
+    fn request(
+        &self,
+        key: &str,
+        query: Option<&str>,
+        place: &Place<'_>,
+        settings: &Value,
+    ) -> Options {
         let request = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
         let registered = crate::runtime::lock(place.state).choices.register(
             request,
@@ -213,41 +317,27 @@ impl FormState {
             Instant::now(),
         );
         if !registered {
-            self.options.insert(
-                key.to_owned(),
-                Options::Failed("Too many lists are loading. Try again.".into()),
-            );
-            return;
+            return Options::Failed("Too many lists are loading. Try again.".into());
         }
         let instance = current_instance(place, settings);
         let sent = place
             .host
-            .is_some_and(|h| h.ask_choices(place.plugin, request, key, instance.as_ref()));
-        let options = if sent {
+            .is_some_and(|h| h.ask_choices(place.plugin, request, key, query, instance.as_ref()));
+        if sent {
             Options::Loading {
                 request,
                 since: Instant::now(),
             }
         } else {
             Options::Failed("The plugin is not running.".into())
-        };
-        self.options.insert(key.to_owned(), options);
+        }
     }
 
     /// Takes the plugin's answer, or gives up after the timeout.
     fn poll(&mut self, key: &str, answers: &mut Answers, now: Instant) {
-        let Some(Options::Loading { request, since }) = self.options.get(key).cloned() else {
-            return;
-        };
-        let next = match answers.take(request, &self.owner) {
-            Some(Ok(options)) => Options::Ready(options),
-            Some(Err(why)) => Options::Failed(why),
-            None if now.duration_since(since) >= CHOICES_TIMEOUT => {
-                Options::Failed("The plugin did not answer in time.".into())
-            }
-            None => return,
-        };
-        self.options.insert(key.to_owned(), next);
+        if let Some(options) = self.options.get_mut(key) {
+            options.poll(&self.owner, answers, now);
+        }
     }
 
     /// Draws the form's rows into a two-column grid (label, field) and
@@ -278,17 +368,24 @@ impl FormState {
             }
             ui.end_row();
         }
+        if secrets::other_copy(owner).is_some() {
+            return outcome;
+        }
         // A copy that gets no settings has none to edit. A key's stay
         // editable while the plugin is only starting.
         let locked = withheld.is_some() && (origin.is_some() || place.instance.is_none());
+        let mut folded = false;
         for (index, field) in form.fields.iter().enumerate() {
-            if !form.is_visible(index, settings) {
+            if !form.is_visible(index, settings) || folded && field.kind != FieldKind::Section {
                 continue;
             }
             match field.kind {
                 FieldKind::Unknown => continue,
                 FieldKind::Section => {
-                    ui.label(RichText::new(&field.label).strong());
+                    folded = field.collapsed && !self.section(ui, form, index, settings);
+                    if !field.collapsed {
+                        ui.label(RichText::new(&field.label).strong());
+                    }
                     ui.label("");
                     ui.end_row();
                     continue;
@@ -329,6 +426,29 @@ impl FormState {
         }
         self.seen = Some(settings.clone());
         outcome
+    }
+
+    /// Draws the heading of a collapsed section and says whether its fields
+    /// show. Until the user decides, they do when one needs attention.
+    fn section(&mut self, ui: &mut Ui, form: &Form, index: usize, settings: &Value) -> bool {
+        let open = self.sections.get(&index).copied().unwrap_or_else(|| {
+            let problems = form.problems(settings);
+            form.fields[index + 1..]
+                .iter()
+                .take_while(|f| f.kind != FieldKind::Section)
+                .any(|f| problems.iter().any(|(key, _)| *key == f.key))
+        });
+        let caret = if open {
+            icon::CARET_DOWN
+        } else {
+            icon::CARET_RIGHT
+        };
+        let label = form.fields[index].label.as_str();
+        let heading = RichText::new(format!("{caret}  {label}")).strong();
+        if ui.add(egui::Button::new(heading).frame(false)).clicked() {
+            self.sections.insert(index, !open);
+        }
+        open
     }
 
     /// Drops input not saved yet for fields whose saved value someone else
@@ -416,6 +536,7 @@ impl FormState {
                 };
                 let edit = edit
                     .hint_text(RichText::new(&field.placeholder).color(TEXT_FAINT))
+                    .margin(FIELD_MARGIN)
                     .desired_width(FIELD_WIDTH);
                 if ui.add(edit).changed() {
                     self.typed(field, settings, text);
@@ -432,6 +553,7 @@ impl FormState {
                     });
                     let edit = egui::TextEdit::singleline(&mut text)
                         .hint_text(RichText::new(&field.placeholder).color(TEXT_FAINT))
+                        .margin(FIELD_MARGIN)
                         .desired_width(FIELD_WIDTH - 90.0);
                     let mut changed = ui.add(edit).changed();
                     if ui.button("Choose…").clicked() {
@@ -494,6 +616,7 @@ impl FormState {
                 }
             }
             FieldKind::Choice => self.choice(ui, field, settings, current.as_ref(), place),
+            FieldKind::Search => self.search(ui, field, settings, current.as_ref(), place),
             FieldKind::Color => {
                 let mut rgb = current
                     .as_ref()
@@ -603,6 +726,7 @@ impl FormState {
                     egui::TextEdit::singleline(&mut text)
                         .password(true)
                         .hint_text(RichText::new(&field.placeholder).color(TEXT_FAINT))
+                        .margin(FIELD_MARGIN)
                         .desired_width(FIELD_WIDTH),
                 );
                 if loading {

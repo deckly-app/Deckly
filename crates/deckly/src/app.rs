@@ -9,6 +9,7 @@ use crate::actions::{self, ACTIONS, Category};
 use crate::background::Background;
 use crate::clipboard::{self, KeyClipboard};
 use crate::history::{Direction, History, Location, shortcut as history_shortcut};
+use crate::link::Link;
 use crate::os::tray::Command;
 use crate::os::{Hotkey, MediaKey};
 use crate::plugins::{self, KeyImage, Overlay};
@@ -385,6 +386,8 @@ pub struct App {
     background: Rc<Background>,
     /// The tray asked for Preferences; they open with the next pass.
     prefs_after_show: bool,
+    /// A link to open in the next pass, for the same reason.
+    link_after_show: Option<Link>,
     /// Closing the window keeps Deckly running. Off without a tray, and once
     /// the user chose to quit.
     close_to_tray: bool,
@@ -405,7 +408,7 @@ impl App {
         apply(&cc.egui_ctx);
         let prefs = Preferences::new();
         prefs.offer_import(&cc.egui_ctx, &background.state);
-        let close_to_tray = background.attach(&cc.egui_ctx);
+        let close_to_tray = background.attach(cc);
         let hide_at_start = start_hidden && close_to_tray;
         let concealed = if hide_at_start {
             crate::os::window::conceal(cc)
@@ -464,6 +467,7 @@ impl App {
             concealed,
             background,
             prefs_after_show: false,
+            link_after_show: None,
         }
     }
 
@@ -476,6 +480,9 @@ impl App {
         if std::mem::take(&mut self.prefs_after_show) {
             self.prefs.open(ctx, self.selected_device.as_deref());
         }
+        if let Some(link) = self.link_after_show.take() {
+            self.open_link(ctx, link);
+        }
         if self.close_to_tray && ctx.input(|i| i.viewport().close_requested()) {
             if self.background.reopens_window() {
                 self.background.set_closing_to_tray(true);
@@ -487,6 +494,11 @@ impl App {
         while let Some(command) = self.background.next_command() {
             match command {
                 Command::Show => self.show(ctx),
+                Command::Link(link) => {
+                    self.show(ctx);
+                    self.link_after_show = Some(link);
+                    ctx.request_repaint();
+                }
                 Command::Preferences => {
                     self.show(ctx);
                     // A hidden window's pass cannot create windows: egui
@@ -516,6 +528,7 @@ impl App {
         self.prefs.close();
         self.marketplace.close();
         self.prefs_after_show = false;
+        self.link_after_show = None;
         if let Some(host) = &self.host {
             host.close_inspector();
         }
@@ -534,6 +547,20 @@ impl App {
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
+    /// Shows what a link names. Nothing is installed by that.
+    fn open_link(&mut self, ctx: &egui::Context, link: Link) {
+        // An open Marketplace may cover a message in this window.
+        if link == Link::Bad && !self.marketplace.is_open() {
+            runtime::lock(&self.state).notify(crate::link::BAD_LINK);
+            return;
+        }
+        // winit cannot bring another window to the front on Wayland; only a
+        // new one comes there by itself.
+        let new_window = self.background.raiser().is_wayland();
+        let manager = &self.background.plugin_manager;
+        self.marketplace.open_link(ctx, manager, link, new_window);
     }
 
     /// Picks the device and profile the editor shows this frame. Returns the
@@ -979,10 +1006,13 @@ impl App {
             ui.add_space(17.0);
             if ui
                 .button(format!("{}  Add File…", icon::DOWNLOAD_SIMPLE))
-                .on_hover_text(
+                .on_hover_text(if self.background.raiser().is_wayland() {
+                    // winit does not take dropped files there.
+                    "Add a plugin file: .decklyPlugin, .streamDeckPlugin or .zip"
+                } else {
                     "Add a plugin file: .decklyPlugin, .streamDeckPlugin or .zip \
-                     (or drop one on the window)",
-                )
+                     (or drop one on the window)"
+                })
                 .clicked()
                 && let Some(path) = rfd::FileDialog::new()
                     .add_filter("Plugin", &["decklyPlugin", "streamDeckPlugin", "zip"])
@@ -1089,8 +1119,9 @@ impl App {
             .then(|| crate::secrets::withheld(owner))
             .flatten();
         let color = if withheld.is_some() { WARNING } else { color };
-        if withheld.is_some() {
-            status.push_str(" · without its settings");
+        // Alone, since the row has no room for "Running" as well.
+        if withheld.is_some() && p.status == Status::Running {
+            status = "Without its settings".to_owned();
         }
         if p.dev_source.is_some() {
             status = format!("Development · {status}");
@@ -3256,6 +3287,12 @@ impl App {
 
     /// The window with a Deckly plugin's own settings form.
     fn plugin_settings_window(&mut self, ctx: &egui::Context) {
+        let picture = self.plugin_settings.as_ref().and_then(|open| {
+            let s = runtime::lock(&self.state);
+            let plugin = s.catalog.plugins.iter().find(|p| p.id == open.plugin)?;
+            plugin.icon.clone()
+        });
+        let picture = picture.map(|image| self.image_texture(ctx, &image));
         let Some(open) = &mut self.plugin_settings else {
             return;
         };
@@ -3295,6 +3332,7 @@ impl App {
         };
         let mut keep_open = true;
         let mut changed = false;
+        let mut not_now = false;
         egui::Window::new(format!("{name} Settings"))
             .id(egui::Id::new(("plugin-settings", &open.plugin)))
             .open(&mut keep_open)
@@ -3305,6 +3343,19 @@ impl App {
             .vscroll(true)
             .max_height((ctx.content_rect().height() - 80.0).max(100.0))
             .show(ctx, |ui| {
+                if let Some(whose) = crate::secrets::other_copy(owner) {
+                    let host = self.host.as_ref();
+                    not_now = crate::forms::ask_window(
+                        ui,
+                        &name,
+                        picture,
+                        &whose,
+                        owner,
+                        host,
+                        &self.state,
+                    );
+                    return;
+                }
                 egui::Grid::new("plugin-settings-form")
                     .num_columns(2)
                     .spacing(vec2(14.0, 10.0))
@@ -3337,7 +3388,7 @@ impl App {
                 }
             }
         }
-        if !keep_open {
+        if !keep_open || not_now {
             self.plugin_settings = None;
         }
     }
@@ -4439,6 +4490,12 @@ impl eframe::App for App {
             return;
         }
         let ctx = ui.ctx().clone();
+        // By the second frame the first one is on the screen.
+        if ctx.cumulative_frame_nr() < 2 {
+            ctx.request_repaint();
+        } else {
+            self.background.raiser().shown();
+        }
         self.plugin_page_area = None;
         // Set the owner before a selected key can request its settings page.
         if !self.owner_set
@@ -5621,6 +5678,38 @@ mod tray_tests {
         assert!(app.prefs.is_open());
     }
 
+    #[test]
+    fn a_link_shows_the_hidden_window_and_then_the_marketplace() {
+        let ctx = egui::Context::default();
+        let mut app = tray_editor(false);
+        pass(&mut app, &ctx, true);
+        let link = Link::Plugin("com.example.a".into());
+        app.background.send(Command::Link(link.clone()));
+        let commands = pass(&mut app, &ctx, false);
+        assert!(commands.contains(&ViewportCommand::Visible(true)));
+        assert!(!app.marketplace.is_open());
+        pass(&mut app, &ctx, false);
+        assert!(app.marketplace.is_open());
+        // Closing again cancels one that is on its way.
+        app.background.send(Command::Link(link));
+        pass(&mut app, &ctx, false);
+        pass(&mut app, &ctx, true);
+        pass(&mut app, &ctx, false);
+        assert!(!app.marketplace.is_open());
+    }
+
+    #[test]
+    fn a_bad_link_only_says_so() {
+        let ctx = egui::Context::default();
+        let mut app = tray_editor(false);
+        app.background.send(Command::Link(Link::Bad));
+        pass(&mut app, &ctx, false);
+        pass(&mut app, &ctx, false);
+        assert!(!app.marketplace.is_open());
+        let notice = runtime::lock(&app.state).notice.clone();
+        assert_eq!(notice.unwrap().0, crate::link::BAD_LINK);
+    }
+
     /// Clicking Preferences in the tray with the window hidden crashed:
     /// `ui` follows `tick` in the same pass, and in a hidden window's pass
     /// eframe cannot create a window, so it never calls the viewport's
@@ -6325,6 +6414,7 @@ mod clipboard_tests {
             list_width: LIST_WIDTH,
             background,
             prefs_after_show: false,
+            link_after_show: None,
             close_to_tray: false,
             hide_at_start: false,
             concealed: None,

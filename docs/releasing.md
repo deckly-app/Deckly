@@ -54,6 +54,8 @@ DECKLY_ARCHIVE=dist/deckly-x86_64-unknown-linux-gnu.tar.gz DECKLY_PREFIX=/tmp/de
    reads and approves the text, then the branch is merged into `main`.
 2. Tag `main` and push the tag: `git tag v0.0.1 origin/main` and
    `git push origin v0.0.1`.
+   The first release that opens `deckly:` links has to be the version named by
+   `FIRST_DECKLY` in the registry's `crates/deckly-registry/src/pages.rs`.
 3. Wait for the Release workflow. It first runs the CI checks (formatting,
    clippy and tests on Linux, Windows and macOS), builds only when they
    pass, and drafts the release only when every build succeeded. A failed

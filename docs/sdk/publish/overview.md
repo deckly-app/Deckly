@@ -56,6 +56,9 @@ the Marketplace only after a maintainer approved exactly that version.
 - Finished versions `x.y.z`, such as `0.0.1`. No `-beta`.
 - A plugin ID of your own. `com.deckly.*` is for the Deckly project. A fork
   needs a new ID, and must name the original and keep its licence.
+- At least one picture of the plugin's real keys. An icon that says what the
+  plugin is, and keys that leave the user's wallpaper alone, unless a fill
+  means something: [the rules](../guide/look.md).
 - Your own name, texts and pictures. Do not look like another plugin, a
   company or the Deckly project.
 - Code that people can check. Not accepted: a plugin that updates itself,

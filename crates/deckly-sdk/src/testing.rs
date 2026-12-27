@@ -185,7 +185,29 @@ impl Harness {
         timeout: Duration,
     ) -> std::result::Result<Vec<Choice>, String> {
         let key = Some(self.key(context));
-        self.ask(field, key, timeout)
+        self.ask(field, None, key, timeout)
+    }
+
+    /// Types `query` into a search field of a key's form.
+    pub fn search(
+        &mut self,
+        context: &str,
+        field: &str,
+        query: &str,
+        timeout: Duration,
+    ) -> std::result::Result<Vec<Choice>, String> {
+        let key = Some(self.key(context));
+        self.ask(field, Some(query), key, timeout)
+    }
+
+    /// Types `query` into a search field of the plugin-wide form.
+    pub fn plugin_search(
+        &mut self,
+        field: &str,
+        query: &str,
+        timeout: Duration,
+    ) -> std::result::Result<Vec<Choice>, String> {
+        self.ask(field, Some(query), None, timeout)
     }
 
     /// Asks for the options of a dynamic choice in the plugin-wide form.
@@ -194,12 +216,13 @@ impl Harness {
         field: &str,
         timeout: Duration,
     ) -> std::result::Result<Vec<Choice>, String> {
-        self.ask(field, None, timeout)
+        self.ask(field, None, None, timeout)
     }
 
     fn ask(
         &mut self,
         field: &str,
+        query: Option<&str>,
         key: Option<KeyInfo>,
         timeout: Duration,
     ) -> std::result::Result<Vec<Choice>, String> {
@@ -208,6 +231,7 @@ impl Harness {
         self.send(&HostMessage::GetChoices {
             request,
             field: field.into(),
+            query: query.map(str::to_owned),
             key,
         });
         self.wait_for(timeout, |m| match &m.message {

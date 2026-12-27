@@ -8,6 +8,7 @@ here works in Deckly's source code and can still change before a release.
 | --- | --- | --- |
 | `doctor` | Says what this computer lacks for making plugins | `cargo --version`, `git --version` |
 | `marketplace init` | Starts a Marketplace listing | [Write the file yourself](../publish/listing.md#without-the-tool) |
+| `screenshot` | Makes pictures of the keys for the README and the listing | Nothing else draws them |
 | `validate --marketplace` | Checks the listing | Nothing checks it before a maintainer does |
 | `release` | Releases a version on GitHub | [Push a tag yourself](../publish/release.md#with-the-published-tool) |
 | `publish` | Submits a release to the Marketplace | [Open the pull request yourself](../publish/submit.md#by-hand) |
@@ -88,6 +89,17 @@ building or failed.
 | `-p <package>`, `--package <package>` | The plugin, in a workspace with several. |
 
 The steps, and what each question means: [Make a release](../publish/release.md).
+
+## screenshot
+
+`deckly-cli screenshot [file]` runs the plugin and draws its keys into PNG
+pictures, as `marketplace/pictures.json` (or the named file) says. The file and
+the styles: [README and pictures](../publish/pictures.md).
+
+| Flag | Does |
+| --- | --- |
+| `--release` | Builds the plugin with optimizations first. |
+| `-p <package>`, `--package <package>` | The plugin, in a workspace with several. |
 
 ## publish
 

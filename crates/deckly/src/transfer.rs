@@ -745,7 +745,7 @@ pub fn commit(
     }
     outcome
         .sections
-        .extend(report_sections(&report, crate::fonts::installed));
+        .extend(report_sections(&report, deckly_draw::fonts::installed));
     outcome.sections.sort_by_key(|section| section.tone);
     outcome
 }

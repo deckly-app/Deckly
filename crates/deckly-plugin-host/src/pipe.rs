@@ -717,6 +717,7 @@ mod tests {
         let mut ask = HostMessage::GetChoices {
             request: 1,
             field: "f".into(),
+            query: None,
             key: Some(key),
         };
         filter_settings(&mut ask, &reveal);

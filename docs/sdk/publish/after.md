@@ -11,6 +11,14 @@
   where the source is, that the plugin runs with all rights of the user's
   account, and that a review can miss things.
 - **Your texts**: description, access, paid services and release notes.
+- **A web page** at `https://deckly-app.github.io/marketplace/plugins/<plugin id>/`
+  with your picture and the summary. It opens the plugin in Deckly.
+
+## Change the button in your README
+
+Replace **Download for Deckly** with **Install in Deckly**. The line is on the
+plugin's web page, under "The button for your README", and in
+[README and pictures](pictures.md#the-button). Nobody else changes your README.
 
 ## Updates
 

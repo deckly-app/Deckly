@@ -57,7 +57,7 @@ fn listing(summary: &str, targets: &[&str]) -> String {
         "access": [],
         "paid_services": [],
         "support_url": "https://example.org/help",
-        "media": {"icon": {"file": "icon.png", "redistributable": true}, "screenshots": []}
+        "media": {"icon": {"file": "icon.png", "redistributable": true}, "screenshots": [{"file": "icon.png", "redistributable": true}]}
     })
     .to_string()
 }

@@ -19,6 +19,7 @@ compile_error!("`test-marketplace` trusts test keys and must not be in a release
 mod download;
 #[cfg(test)]
 mod fixtures;
+mod link;
 mod listing;
 mod manage;
 mod missing;
@@ -46,6 +47,7 @@ use picture::Picture;
 use review::Concern;
 use source::{Done, Files, Job, Problem, Update};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -113,11 +115,33 @@ impl Marketplace {
         wake(ctx);
     }
 
+    /// Opens the window on the page of the plugin that a link names. Nothing
+    /// is installed by that. `new_window`: an open window can only come to
+    /// the front as a new one, which keeps everything in it.
+    pub fn open_link(
+        &mut self,
+        ctx: &egui::Context,
+        manager: &Manager,
+        link: crate::link::Link,
+        new_window: bool,
+    ) {
+        let again = self.window.is_some() && new_window;
+        self.open(ctx, manager);
+        if let Some(window) = &self.window {
+            let mut window = lock(window);
+            window.follow(ctx, link);
+            if again {
+                window.flexible = None;
+                WINDOW.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        wake(ctx);
+    }
+
     pub fn close(&mut self) {
         self.window = None;
     }
 
-    #[cfg(test)]
     pub fn is_open(&self) -> bool {
         self.window.is_some()
     }
@@ -190,8 +214,11 @@ fn lock(window: &Mutex<Window>) -> MutexGuard<'_, Window> {
     window.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+/// Counts the windows that took the place of an open one.
+static WINDOW: AtomicU64 = AtomicU64::new(0);
+
 fn viewport_id() -> egui::ViewportId {
-    egui::ViewportId::from_hash_of("deckly-marketplace")
+    egui::ViewportId::from_hash_of(("deckly-marketplace", WINDOW.load(Ordering::Relaxed)))
 }
 
 /// What the main area shows.
@@ -270,6 +297,8 @@ struct Window {
     /// What the three above find; `None` after one of them changed.
     found: Option<Arc<Found>>,
     selected: Option<Arc<Listed>>,
+    /// The ID of a plugin that a link named and that is not found yet.
+    linked: Option<crate::link::Link>,
 
     /// The selected plugin's details, by the hash that names them.
     details: Option<(String, Slot<Box<Details>>)>,
@@ -334,6 +363,7 @@ impl Window {
             unavailable: false,
             found: None,
             selected: None,
+            linked: None,
             details: None,
             pictures: HashMap::new(),
             enlarged: None,
@@ -379,6 +409,11 @@ impl Window {
     }
 
     fn poll(&mut self) {
+        self.poll_catalog();
+        self.find_linked();
+    }
+
+    fn poll_catalog(&mut self) {
         self.compare_updates();
         while let Some(updates) = &self.updates {
             match updates.try_recv() {
@@ -682,6 +717,7 @@ impl Window {
 
     fn select(&mut self, plugin: Option<Arc<Listed>>) {
         self.selected = plugin;
+        self.linked = None;
         // Pictures are large; the ones still loading are dropped on arrival.
         self.pictures.clear();
         self.enlarged = None;
