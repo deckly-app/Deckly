@@ -95,7 +95,7 @@ fn frame(screen: &mut Screen, events: Vec<Event>) -> Duration {
     };
     screen.time += 0.016;
     let start = Instant::now();
-    screen.window.poll(&screen.ctx);
+    screen.window.poll();
     let window = &mut screen.window;
     let mut output = screen.ctx.run_ui(input, |ui| window.contents(ui));
     output.textures_delta.clear();

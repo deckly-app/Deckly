@@ -35,7 +35,7 @@ impl Screen {
 
     /// Takes what has arrived, draws one frame and returns its texts.
     fn frame(&mut self, events: Vec<Event>) -> String {
-        self.window.poll(&self.ctx);
+        self.window.poll();
         self.draw(events)
     }
 

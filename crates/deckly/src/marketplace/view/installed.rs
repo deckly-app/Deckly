@@ -508,19 +508,19 @@ impl Window {
         let listed = listed.filter(|plugin| copy.is_from(plugin)).cloned();
         let update = self.update_of(copy).cloned();
         let picture = copy.icon.as_ref().map(|image| {
-            let texture = self.copy_icons.entry(image.id).or_insert_with(|| {
+            let icon = self.copy_icons.entry(image.id).or_insert_with(|| {
                 let size = [image.img.width() as usize, image.img.height() as usize];
                 let pixels = ColorImage::from_rgba_unmultiplied(size, image.img.as_raw());
                 let name = format!("installed-{}", image.id);
-                ui.ctx().load_texture(name, pixels, TextureOptions::LINEAR)
+                Picture::new(name, pixels)
             });
-            (texture.id(), NO_ICON)
+            (icon.clone(), NO_ICON)
         });
         let mut open = false;
         strip(ui, |ui| {
             ui.horizontal_top(|ui| {
                 let (rect, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
-                plugin_icon(ui, rect, picture);
+                plugin_icon(ui, rect, picture.as_ref());
                 ui.add_space(4.0);
                 ui.vertical(|ui| {
                     ui.set_width((ui.available_width() - 210.0).max(160.0));

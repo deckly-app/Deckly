@@ -3,6 +3,7 @@
 //! "Storefront" (deckly-app/Deckly#18).
 
 use super::listing::{Listed, clean, explain};
+use super::picture::Picture;
 use super::source::Problem;
 use super::{Phase, Slot, View, Window, date, last_checked};
 use crate::logo;
@@ -14,7 +15,8 @@ use deckly_catalog::{Badge, Details, Image};
 use eframe::egui::{
     self, Align, Align2, Button, Color32, ColorImage, CornerRadius, CursorIcon, FontId, Frame, Id,
     Key, Label, Layout, Margin, Modifiers, Rect, Response, RichText, ScrollArea, Sense, Stroke,
-    StrokeKind, TextureId, TextureOptions, Ui, Vec2, WidgetInfo, WidgetType, pos2, vec2,
+    StrokeKind, TextureId, TextureOptions, Ui, Vec2, WidgetInfo, WidgetType,
+    emath::GuiRounding as _, pos2, vec2,
 };
 use egui_phosphor::regular as icon;
 use std::sync::Arc;
@@ -101,12 +103,16 @@ impl Window {
         ui.horizontal(|ui| {
             ui.add_space(6.0);
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
-            let logo = stored_texture(ui.ctx(), "marketplace-logo", || {
+            let id = Id::new("marketplace-logo");
+            let logo = ui.data(|d| d.get_temp::<Picture>(id)).unwrap_or_else(|| {
                 let icon = logo::window_icon();
                 let size = [icon.width as usize, icon.height as usize];
-                ColorImage::from_rgba_unmultiplied(size, &icon.rgba)
+                let image = ColorImage::from_rgba_unmultiplied(size, &icon.rgba);
+                let logo = Picture::new("marketplace-logo", image);
+                ui.data_mut(|d| d.insert_temp(id, logo.clone()));
+                logo
             });
-            paint_image(ui, rect, logo, CornerRadius::ZERO, FULL);
+            paint_picture(ui, rect, &logo, CornerRadius::ZERO, FULL);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 ui.label(strong("Deckly", 15.0));
@@ -293,7 +299,7 @@ impl Window {
             se: 0,
             ..radius
         };
-        artwork(ui, art, top, picture);
+        artwork(ui, art, top, picture.as_ref());
         let pad = 14.0;
         let icon_rect = Rect::from_min_size(
             pos2(rect.left() + pad, art.bottom() - 22.0),
@@ -301,7 +307,7 @@ impl Window {
         );
         ui.painter()
             .rect_filled(icon_rect.expand(3.0), CornerRadius::same(11), fill);
-        plugin_icon(ui, icon_rect, picture);
+        plugin_icon(ui, icon_rect, picture.as_ref());
         paint_badge(
             ui,
             pos2(icon_rect.right() + 10.0, art.bottom() + 6.0),
@@ -691,19 +697,23 @@ impl Window {
         if let Some(image) = &banner {
             self.want_picture(image);
         }
-        let radius = CornerRadius::same(12);
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 150.0), Sense::hover());
-        match banner.as_ref().and_then(|b| self.pictures.get(&b.sha256)) {
-            Some(Slot::Ready(texture)) => {
-                let uv = cover(texture.size_vec2(), rect.size());
-                paint_image(ui, rect, texture.id(), radius, uv);
+        // Without a banner there is nothing to see there but the icon again.
+        if let Some(banner) = &banner {
+            let radius = CornerRadius::same(12);
+            let size = vec2(ui.available_width(), 150.0);
+            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+            match self.pictures.get(&banner.sha256) {
+                Some(Slot::Ready(image)) => {
+                    let uv = cover(image.size(), rect.size());
+                    paint_picture(ui, rect, image, radius, uv);
+                }
+                _ => artwork(ui, rect, radius, picture.as_ref()),
             }
-            _ => artwork(ui, rect, radius, picture),
+            ui.add_space(14.0);
         }
-        ui.add_space(14.0);
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(72.0), Sense::hover());
-            plugin_icon(ui, rect, picture);
+            plugin_icon(ui, rect, picture.as_ref());
             ui.add_space(6.0);
             let status_width = 190.0;
             ui.vertical(|ui| {
@@ -824,11 +834,11 @@ impl Window {
         let radius = CornerRadius::same(8);
         ui.painter().rect_filled(rect, radius, PREF_STRIP);
         match self.pictures.get(&image.sha256) {
-            Some(Slot::Ready(texture)) => {
-                let size = texture.size_vec2();
+            Some(Slot::Ready(picture)) => {
+                let size = picture.size();
                 let scale = (rect.width() / size.x).min(rect.height() / size.y);
                 let shown = Rect::from_center_size(rect.center(), size * scale);
-                paint_image(ui, shown, texture.id(), radius, FULL);
+                paint_picture(ui, shown, picture, radius, FULL);
                 let id = ui.id().with(("screenshot", label));
                 let r = area(ui, rect, id, label, true).on_hover_text("Show it larger");
                 if r.clicked() {
@@ -856,13 +866,14 @@ impl Window {
 
     fn enlarged_picture(&mut self, ui: &mut Ui) {
         let shown = self.enlarged.as_ref().and_then(|e| self.pictures.get(e));
-        let Some(Slot::Ready(texture)) = shown else {
+        let Some(Slot::Ready(picture)) = shown else {
             self.enlarged = None;
             return;
         };
         let room = ui.ctx().content_rect().size() - vec2(60.0, 110.0);
-        let size = texture.size_vec2();
-        let scale = (room.x / size.x).min(room.y / size.y);
+        let size = picture.size();
+        // Larger than it is, a screenshot of small keys only gets blurry.
+        let scale = (room.x / size.x).min(room.y / size.y).min(1.0);
         let modal = egui::Modal::new(Id::new("marketplace-picture"))
             .frame(
                 Frame::new()
@@ -872,7 +883,7 @@ impl Window {
             )
             .show(ui.ctx(), |ui| {
                 let (rect, _) = ui.allocate_exact_size(size * scale.max(0.05), Sense::hover());
-                paint_image(ui, rect, texture.id(), CornerRadius::same(4), FULL);
+                paint_picture(ui, rect, picture, CornerRadius::same(4), FULL);
                 ui.vertical_centered(|ui| button(ui, icon::X, "Close").clicked())
                     .inner
             });
@@ -1092,7 +1103,11 @@ fn paint_text(ui: &Ui, rect: Rect, value: &str, id: FontId, color: Color32, rows
 
 const FULL: Rect = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
 
-fn paint_image(ui: &Ui, rect: Rect, texture: TextureId, radius: CornerRadius, uv: Rect) {
+/// `uv` is the part of the picture that fills `rect`.
+fn paint_picture(ui: &Ui, rect: Rect, picture: &Picture, radius: CornerRadius, uv: Rect) {
+    // Between two pixels even a picture of the right size gets blurry.
+    let rect = rect.round_to_pixels(ui.pixels_per_point());
+    let texture = picture.texture(ui.ctx(), rect.size() / uv.size());
     let shape = egui::epaint::RectShape::filled(rect, radius, Color32::WHITE);
     ui.painter().add(shape.with_texture(texture, uv));
 }
@@ -1116,13 +1131,13 @@ fn stored_texture(ctx: &egui::Context, name: &str, make: impl FnOnce() -> ColorI
 }
 
 /// A plugin's artwork: its icon's colour, with the icon large and faint.
-fn artwork(ui: &Ui, rect: Rect, radius: CornerRadius, picture: Option<(TextureId, Color32)>) {
+fn artwork(ui: &Ui, rect: Rect, radius: CornerRadius, picture: Option<&(Picture, Color32)>) {
     // Darker towards the bottom left, multiplied with the colour.
     let shade = stored_texture(ui.ctx(), "marketplace-shade", || {
         let pixels = [150, 255, 90, 170].map(Color32::from_gray).to_vec();
         ColorImage::new([2, 2], pixels)
     });
-    let ground = picture.map_or(NO_ICON, |(_, ground)| ground);
+    let ground = picture.map_or(NO_ICON, |(_, ground)| *ground);
     let between = Rect::from_min_max(pos2(0.25, 0.25), pos2(0.75, 0.75));
     let shape = egui::epaint::RectShape::filled(rect, radius, ground);
     ui.painter().add(shape.with_texture(shade, between));
@@ -1132,7 +1147,7 @@ fn artwork(ui: &Ui, rect: Rect, radius: CornerRadius, picture: Option<(TextureId
         ui.painter()
             .with_clip_rect(rect.intersect(ui.clip_rect()))
             .image(
-                icon,
+                icon.texture(ui.ctx(), Vec2::splat(side)),
                 Rect::from_center_size(at, Vec2::splat(side)),
                 FULL,
                 Color32::from_white_alpha(36),
@@ -1140,10 +1155,10 @@ fn artwork(ui: &Ui, rect: Rect, radius: CornerRadius, picture: Option<(TextureId
     }
 }
 
-fn plugin_icon(ui: &Ui, rect: Rect, picture: Option<(TextureId, Color32)>) {
+fn plugin_icon(ui: &Ui, rect: Rect, picture: Option<&(Picture, Color32)>) {
     let radius = CornerRadius::same((rect.width() * 0.2) as u8);
     match picture {
-        Some((icon, _)) => paint_image(ui, rect, icon, radius, FULL),
+        Some((icon, _)) => paint_picture(ui, rect, icon, radius, FULL),
         None => {
             ui.painter().rect_filled(rect, radius, PREF_FIELD);
             ui.painter().text(
