@@ -1119,8 +1119,9 @@ impl App {
             .then(|| crate::secrets::withheld(owner))
             .flatten();
         let color = if withheld.is_some() { WARNING } else { color };
-        if withheld.is_some() {
-            status.push_str(" · without its settings");
+        // Alone, since the row has no room for "Running" as well.
+        if withheld.is_some() && p.status == Status::Running {
+            status = "Without its settings".to_owned();
         }
         if p.dev_source.is_some() {
             status = format!("Development · {status}");
@@ -3286,6 +3287,12 @@ impl App {
 
     /// The window with a Deckly plugin's own settings form.
     fn plugin_settings_window(&mut self, ctx: &egui::Context) {
+        let picture = self.plugin_settings.as_ref().and_then(|open| {
+            let s = runtime::lock(&self.state);
+            let plugin = s.catalog.plugins.iter().find(|p| p.id == open.plugin)?;
+            plugin.icon.clone()
+        });
+        let picture = picture.map(|image| self.image_texture(ctx, &image));
         let Some(open) = &mut self.plugin_settings else {
             return;
         };
@@ -3325,6 +3332,7 @@ impl App {
         };
         let mut keep_open = true;
         let mut changed = false;
+        let mut not_now = false;
         egui::Window::new(format!("{name} Settings"))
             .id(egui::Id::new(("plugin-settings", &open.plugin)))
             .open(&mut keep_open)
@@ -3335,6 +3343,19 @@ impl App {
             .vscroll(true)
             .max_height((ctx.content_rect().height() - 80.0).max(100.0))
             .show(ctx, |ui| {
+                if let Some(whose) = crate::secrets::other_copy(owner) {
+                    let host = self.host.as_ref();
+                    not_now = crate::forms::ask_window(
+                        ui,
+                        &name,
+                        picture,
+                        &whose,
+                        owner,
+                        host,
+                        &self.state,
+                    );
+                    return;
+                }
                 egui::Grid::new("plugin-settings-form")
                     .num_columns(2)
                     .spacing(vec2(14.0, 10.0))
@@ -3367,7 +3388,7 @@ impl App {
                 }
             }
         }
-        if !keep_open {
+        if !keep_open || not_now {
             self.plugin_settings = None;
         }
     }

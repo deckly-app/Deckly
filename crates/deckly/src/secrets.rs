@@ -283,21 +283,26 @@ impl Access {
             }
         };
         if allowed != key {
-            let owner = match Origin::from_key(&allowed) {
-                Some(Origin::Kept { .. }) if matches!(origin, Origin::Kept { .. }) => {
-                    "an earlier changed copy you kept".to_owned()
-                }
-                Some(owner) => owner.to_string(),
-                None => "another copy".to_owned(),
-            };
             return Err(format!(
-                "What this plugin saved belongs to {owner}, and this is {origin}. Deckly gives \
-                 it no settings or secrets, and stores none from it, until you allow it."
+                "This is a different copy of the plugin. It cannot use your saved settings \
+                 until you allow it. {}",
+                saved_by(&allowed, origin)
             ));
         }
         let grant = self.plugins.get(owner.plugin);
         let legacy = grant.map_or("manual", Grant::legacy);
         Ok((legacy != key).then(|| scope(origin)))
+    }
+
+    /// Whose settings a copy waits for, when the user can let it use them.
+    fn other_copy(&mut self, owner: Owner<'_>) -> Option<String> {
+        let origin = owner.origin?;
+        if self.broken.is_some() || self.scope(owner, false).is_ok() {
+            return None;
+        }
+        let grant = self.plugins.get(owner.plugin)?;
+        let allowed = grant.allowed.as_deref().unwrap_or(grant.legacy());
+        Some(saved_by(allowed, origin))
     }
 
     /// The scope what an origin saved is kept under, whether or not it may
@@ -346,6 +351,19 @@ fn read_access(file: &Path) -> Result<Option<BTreeMap<String, Grant>>, String> {
         return Err(format!("{} is not one Deckly wrote", file.display()));
     }
     Ok(Some(all.plugins))
+}
+
+/// Says which copy saved a plugin's settings, by its [`Origin::key`], and
+/// which one asks for them.
+fn saved_by(allowed: &str, origin: &Origin) -> String {
+    let owner = match Origin::from_key(allowed) {
+        Some(Origin::Kept { .. }) if matches!(origin, Origin::Kept { .. }) => {
+            "an earlier changed copy you kept".to_owned()
+        }
+        Some(owner) => owner.to_string(),
+        None => "another copy".to_owned(),
+    };
+    format!("The settings were saved by {owner}. This is {origin}.")
 }
 
 /// The plugins linked for development, from the plugin tool's link file.
@@ -397,17 +415,22 @@ fn access() -> &'static Arc<Mutex<Access>> {
 }
 
 /// What the button that calls [`allow`] says.
-pub const ALLOW: &str = "Let This Copy Use the Keys' Settings";
+pub const ALLOW: &str = "Allow Saved Settings";
 /// What it does, in full.
-pub const ALLOW_WHY: &str = "Once allowed, this copy gets the settings of all the plugin's keys, \
-     with anything private another copy saved in them, such as a login. The plugin's secrets \
-     and shared settings are not passed on: enter them again. Those of other copies are not \
-     deleted.";
+pub const ALLOW_WHY: &str = "This copy gets the settings of all the plugin's keys, including any \
+     logins saved in them. Passwords and the plugin's own settings are not shared: you enter \
+     those again. Nothing is deleted.";
 
 /// Why a copy of a plugin gets nothing the plugin saved; `None` when it does
 /// (or will, as the first to ask).
 pub fn withheld(owner: Owner<'_>) -> Option<String> {
     lock(access()).scope(owner, false).err()
+}
+
+/// Whose settings a copy waits for, when [`allow`] would give them to it;
+/// `None` when it has them, or when allowing cannot help.
+pub fn other_copy(owner: Owner<'_>) -> Option<String> {
+    lock(access()).other_copy(owner)
 }
 
 /// Whether a copy of a plugin may have the plugin's settings and change
@@ -1342,6 +1365,8 @@ mod tests {
         vault.set(OWNER, "id-1", "hunter2").unwrap();
         // A Marketplace copy with the same id gets none of it...
         assert!(vault.withheld(new).is_some());
+        let whose = lock(&vault.access).other_copy(new).unwrap();
+        assert!(whose.contains("acme"), "{whose}");
         let mut shown = settings.clone();
         reveal(vault, new, &mut shown);
         assert_eq!(shown["password"], "");
@@ -1361,6 +1386,7 @@ mod tests {
         // Allowed, it starts with no secrets of its own.
         vault.allow(new).unwrap();
         assert_eq!(vault.withheld(new), None);
+        assert_eq!(lock(&vault.access).other_copy(new), None);
         assert_eq!(vault.get(new, "id-1").unwrap(), None);
         let mut shown = settings.clone();
         reveal(vault, new, &mut shown);
