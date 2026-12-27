@@ -28,6 +28,8 @@ pub const CHOICES_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_ANSWERS: usize = 64;
 /// Width of text fields, as in the built-in actions' settings.
 const FIELD_WIDTH: f32 = 320.0;
+/// Makes a text box as high as the lists and buttons beside it.
+const FIELD_MARGIN: egui::Margin = egui::Margin::symmetric(10, 5);
 const CHOICE_WIDTH: f32 = 220.0;
 
 mod search;
@@ -467,6 +469,7 @@ impl FormState {
                 };
                 let edit = edit
                     .hint_text(RichText::new(&field.placeholder).color(TEXT_FAINT))
+                    .margin(FIELD_MARGIN)
                     .desired_width(FIELD_WIDTH);
                 if ui.add(edit).changed() {
                     self.typed(field, settings, text);
@@ -483,6 +486,7 @@ impl FormState {
                     });
                     let edit = egui::TextEdit::singleline(&mut text)
                         .hint_text(RichText::new(&field.placeholder).color(TEXT_FAINT))
+                        .margin(FIELD_MARGIN)
                         .desired_width(FIELD_WIDTH - 90.0);
                     let mut changed = ui.add(edit).changed();
                     if ui.button("Choose…").clicked() {
@@ -655,6 +659,7 @@ impl FormState {
                     egui::TextEdit::singleline(&mut text)
                         .password(true)
                         .hint_text(RichText::new(&field.placeholder).color(TEXT_FAINT))
+                        .margin(FIELD_MARGIN)
                         .desired_width(FIELD_WIDTH),
                 );
                 if loading {

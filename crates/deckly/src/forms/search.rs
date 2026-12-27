@@ -3,7 +3,7 @@
 //! not being typed into, so what is on the screen is what is used: leaving
 //! without picking a result changes nothing.
 
-use super::{FIELD_WIDTH, FormState, Options, Place, set};
+use super::{FIELD_MARGIN, FIELD_WIDTH, FormState, Options, Place, set};
 use crate::theme::{TEXT_DIM, TEXT_FAINT, WARNING};
 use deckly_plugin_host::proto::limits::MAX_QUERY_CHARS;
 use deckly_plugin_host::proto::{Choice, Field};
@@ -194,6 +194,7 @@ impl FormState {
         let edit = egui::TextEdit::singleline(&mut text)
             .id(id)
             .hint_text(RichText::new(hint).color(TEXT_FAINT))
+            .margin(FIELD_MARGIN)
             .desired_width(FIELD_WIDTH);
         let edit = if search.is_some() {
             edit.char_limit(max.min(MAX_QUERY_CHARS))
