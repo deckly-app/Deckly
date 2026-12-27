@@ -426,3 +426,18 @@ fn dates_are_read_from_the_clock() {
     assert_eq!(day(146_097), "1 January 2370");
     assert_eq!(date(UNIX_EPOCH - Duration::from_secs(1)), "1 January 1970");
 }
+
+#[test]
+fn the_window_keeps_one_size_until_it_has_appeared() {
+    let mut screen = Screen::new(None);
+    assert!(screen.window.opening());
+    let ctx = screen.ctx.clone();
+    screen.window.appear(&ctx);
+    assert!(screen.window.opening());
+    let from = screen.window.flexible;
+    // Later frames do not put it off.
+    screen.window.appear(&ctx);
+    assert_eq!(screen.window.flexible, from);
+    screen.window.flexible = Some(std::time::Instant::now());
+    assert!(!screen.window.opening());
+}

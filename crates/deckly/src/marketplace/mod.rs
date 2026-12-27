@@ -53,8 +53,10 @@ use update_all::{Compared, Question};
 
 const SIZE: [f32; 2] = [1180.0, 800.0];
 const MIN_SIZE: [f32; 2] = [760.0, 520.0];
-/// How long the window has a fixed size after it opens on Linux.
-const OPENING: Duration = Duration::from_millis(600);
+/// How long the window keeps its fixed size on Linux: after it got the focus,
+/// and after its first frame when it gets none.
+const FOCUSED: Duration = Duration::from_millis(300);
+const UNFOCUSED: Duration = Duration::from_secs(2);
 /// Icons waiting to be loaded. More are asked for as these arrive, so a
 /// quick scroll does not leave a long queue behind.
 const MAX_WAITING_ICONS: usize = 8;
@@ -131,21 +133,27 @@ impl Marketplace {
             return;
         };
         let (state, runtime) = (state.clone(), runtime.clone());
-        let builder = egui::ViewportBuilder::default()
+        let mut builder = egui::ViewportBuilder::default()
             .with_title("Marketplace - Deckly")
             .with_icon(logo::window_icon())
             .with_inner_size(SIZE)
-            .with_min_inner_size(MIN_SIZE)
-            .with_resizable(!lock(&window).opening());
+            .with_min_inner_size(MIN_SIZE);
+        // Tiling compositors (Hyprland, Sway, niri, i3) let a window float
+        // when its smallest size is its largest, and decide that when it
+        // appears. So this one has only one size until then, and keeps
+        // floating when it gets others. Not `with_resizable`: winit does not
+        // bring the limits back after it.
+        if cfg!(target_os = "linux") {
+            builder = if lock(&window).opening() {
+                builder.with_min_inner_size(SIZE).with_max_inner_size(SIZE)
+            } else {
+                builder.with_max_inner_size(egui::Vec2::INFINITY)
+            };
+        }
         ctx.show_viewport_deferred(viewport_id(), builder, move |ui, _class| {
             let ctx = ui.ctx().clone();
             let mut window = lock(&window);
-            let first = window.shown.is_none();
-            window.shown.get_or_insert_with(Instant::now);
-            if first {
-                // The main window makes this one resizable.
-                ctx.request_repaint_after_for(OPENING, egui::ViewportId::ROOT);
-            }
+            window.appear(&ctx);
             window.poll();
             window.contents(ui);
             if let Some(url) = window.link.take()
@@ -275,17 +283,29 @@ struct Window {
     link: Option<String>,
     /// The user closed the window.
     closed: bool,
-    /// When its first frame was drawn.
-    shown: Option<Instant>,
+    /// From when on it may have any size.
+    flexible: Option<Instant>,
 }
 
 impl Window {
-    /// Tiling compositors (Hyprland, Sway, niri, i3) let a window float when
-    /// it cannot be resized, as Preferences does, and decide that once, when
-    /// it appears. So this one has a fixed size until then and stays
-    /// floating when it gets resizable. Elsewhere it is not needed.
+    /// Whether the window is not there yet, or only just.
     fn opening(&self) -> bool {
-        cfg!(target_os = "linux") && self.shown.is_none_or(|at| at.elapsed() < OPENING)
+        self.flexible.is_none_or(|from| Instant::now() < from)
+    }
+
+    /// The first frame is drawn before the window is there. One that has the
+    /// focus is there for sure.
+    fn appear(&mut self, ctx: &egui::Context) {
+        if !self.opening() {
+            return;
+        }
+        let now = Instant::now();
+        let focused = ctx.input(|i| i.viewport().focused == Some(true));
+        let wait = if focused { FOCUSED } else { UNFOCUSED };
+        let from = self.flexible.map_or(now + wait, |f| f.min(now + wait));
+        self.flexible = Some(from);
+        // The main window lifts the limits, and draws after each frame here.
+        ctx.request_repaint_after(from - now);
     }
 
     fn new(ctx: &egui::Context, source: Option<Source>, manager: Manager) -> Self {
@@ -320,7 +340,7 @@ impl Window {
             focus_back: false,
             link: None,
             closed: false,
-            shown: None,
+            flexible: None,
         };
         window.reload(ctx);
         window
