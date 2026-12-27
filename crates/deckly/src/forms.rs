@@ -8,6 +8,7 @@
 //! reference (see `crate::secrets`). Dynamic choices are asked from the
 //! plugin when they are first shown; a plugin that is slow or gone shows a
 //! loading line, then a failure with a retry, and never holds the form up.
+//! A search field asks while the user types (see `search`).
 
 use crate::actions;
 use crate::secrets;
@@ -28,6 +29,8 @@ const MAX_ANSWERS: usize = 64;
 /// Width of text fields, as in the built-in actions' settings.
 const FIELD_WIDTH: f32 = 320.0;
 const CHOICE_WIDTH: f32 = 220.0;
+
+mod search;
 
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
 
@@ -93,6 +96,23 @@ pub enum Options {
     Failed(String),
 }
 
+impl Options {
+    /// Takes the plugin's answer, or gives up after the timeout.
+    fn poll(&mut self, owner: &str, answers: &mut Answers, now: Instant) {
+        let Options::Loading { request, since } = *self else {
+            return;
+        };
+        *self = match answers.take(request, owner) {
+            Some(Ok(options)) => Options::Ready(options),
+            Some(Err(why)) => Options::Failed(why),
+            None if now.duration_since(since) >= CHOICES_TIMEOUT => {
+                Options::Failed("The plugin did not answer in time.".into())
+            }
+            None => return,
+        };
+    }
+}
+
 /// What a form shows besides the settings: input not saved yet, messages,
 /// options, the hotkey being recorded. Reset when the form shows something
 /// else.
@@ -103,6 +123,12 @@ pub struct FormState {
     errors: HashMap<String, String>,
     secrets: HashMap<String, String>,
     options: HashMap<String, Options>,
+    /// The search field being typed into, if any, by key.
+    searches: HashMap<String, search::Search>,
+    /// The saved value a search field's option was asked for.
+    named: HashMap<String, String>,
+    /// Collapsed sections the user opened or closed, by place in the form.
+    sections: HashMap<usize, bool>,
     recording: Option<String>,
     /// The settings as the last frame left them, to tell which fields
     /// someone else (the plugin, undo) changed since.
@@ -205,6 +231,18 @@ impl FormState {
 
     /// Asks the plugin for a field's options.
     fn ask(&mut self, key: &str, place: &Place<'_>, settings: &Value) {
+        let options = self.request(key, None, place, settings);
+        self.options.insert(key.to_owned(), options);
+    }
+
+    /// Sends a request for options, or for what `query` finds.
+    fn request(
+        &self,
+        key: &str,
+        query: Option<&str>,
+        place: &Place<'_>,
+        settings: &Value,
+    ) -> Options {
         let request = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
         let registered = crate::runtime::lock(place.state).choices.register(
             request,
@@ -213,41 +251,27 @@ impl FormState {
             Instant::now(),
         );
         if !registered {
-            self.options.insert(
-                key.to_owned(),
-                Options::Failed("Too many lists are loading. Try again.".into()),
-            );
-            return;
+            return Options::Failed("Too many lists are loading. Try again.".into());
         }
         let instance = current_instance(place, settings);
         let sent = place
             .host
-            .is_some_and(|h| h.ask_choices(place.plugin, request, key, instance.as_ref()));
-        let options = if sent {
+            .is_some_and(|h| h.ask_choices(place.plugin, request, key, query, instance.as_ref()));
+        if sent {
             Options::Loading {
                 request,
                 since: Instant::now(),
             }
         } else {
             Options::Failed("The plugin is not running.".into())
-        };
-        self.options.insert(key.to_owned(), options);
+        }
     }
 
     /// Takes the plugin's answer, or gives up after the timeout.
     fn poll(&mut self, key: &str, answers: &mut Answers, now: Instant) {
-        let Some(Options::Loading { request, since }) = self.options.get(key).cloned() else {
-            return;
-        };
-        let next = match answers.take(request, &self.owner) {
-            Some(Ok(options)) => Options::Ready(options),
-            Some(Err(why)) => Options::Failed(why),
-            None if now.duration_since(since) >= CHOICES_TIMEOUT => {
-                Options::Failed("The plugin did not answer in time.".into())
-            }
-            None => return,
-        };
-        self.options.insert(key.to_owned(), next);
+        if let Some(options) = self.options.get_mut(key) {
+            options.poll(&self.owner, answers, now);
+        }
     }
 
     /// Draws the form's rows into a two-column grid (label, field) and
@@ -281,14 +305,18 @@ impl FormState {
         // A copy that gets no settings has none to edit. A key's stay
         // editable while the plugin is only starting.
         let locked = withheld.is_some() && (origin.is_some() || place.instance.is_none());
+        let mut folded = false;
         for (index, field) in form.fields.iter().enumerate() {
-            if !form.is_visible(index, settings) {
+            if !form.is_visible(index, settings) || folded && field.kind != FieldKind::Section {
                 continue;
             }
             match field.kind {
                 FieldKind::Unknown => continue,
                 FieldKind::Section => {
-                    ui.label(RichText::new(&field.label).strong());
+                    folded = field.collapsed && !self.section(ui, form, index, settings);
+                    if !field.collapsed {
+                        ui.label(RichText::new(&field.label).strong());
+                    }
                     ui.label("");
                     ui.end_row();
                     continue;
@@ -329,6 +357,29 @@ impl FormState {
         }
         self.seen = Some(settings.clone());
         outcome
+    }
+
+    /// Draws the heading of a collapsed section and says whether its fields
+    /// show. Until the user decides, they do when one needs attention.
+    fn section(&mut self, ui: &mut Ui, form: &Form, index: usize, settings: &Value) -> bool {
+        let open = self.sections.get(&index).copied().unwrap_or_else(|| {
+            let problems = form.problems(settings);
+            form.fields[index + 1..]
+                .iter()
+                .take_while(|f| f.kind != FieldKind::Section)
+                .any(|f| problems.iter().any(|(key, _)| *key == f.key))
+        });
+        let caret = if open {
+            icon::CARET_DOWN
+        } else {
+            icon::CARET_RIGHT
+        };
+        let label = form.fields[index].label.as_str();
+        let heading = RichText::new(format!("{caret}  {label}")).strong();
+        if ui.add(egui::Button::new(heading).frame(false)).clicked() {
+            self.sections.insert(index, !open);
+        }
+        open
     }
 
     /// Drops input not saved yet for fields whose saved value someone else
@@ -494,6 +545,7 @@ impl FormState {
                 }
             }
             FieldKind::Choice => self.choice(ui, field, settings, current.as_ref(), place),
+            FieldKind::Search => self.search(ui, field, settings, current.as_ref(), place),
             FieldKind::Color => {
                 let mut rgb = current
                     .as_ref()

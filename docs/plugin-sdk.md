@@ -134,10 +134,10 @@ Forms in the manifest:
 - A field is a flat object: `kind`, `key` (the settings property), `label`,
   `help`, `placeholder`, `default`, `required`, `min`, `max`, `step`,
   `integer`, `min_length`, `max_length`, `multiline`, `options` (each
-  `{value, label}`), `dynamic`, `extensions` and `visible_when`
+  `{value, label}`), `dynamic`, `extensions`, `collapsed` and `visible_when`
   (`{field, equals}`). Properties that do not apply to the kind are ignored.
-- Kinds: `text`, `secret`, `number`, `slider`, `checkbox`, `choice`, `file`,
-  `folder`, `color`, `hotkey`, `button`, `section`, `note`. An unknown kind
+- Kinds: `text`, `secret`, `number`, `slider`, `checkbox`, `choice`,
+  `search`, `file`, `folder`, `color`, `hotkey`, `button`, `section`, `note`. An unknown kind
   reads as unknown and is not shown; unknown properties are ignored. A known
   property of the wrong type, or a form over a limit, makes the manifest
   invalid, like any other manifest error.
@@ -152,7 +152,7 @@ Forms in the manifest:
   accepts.
 - Checks shared by host and SDK (`Field::check`) give plain messages: "This
   field is required.", "Use at most 12 characters.", "Enter a number from 1
-  to 100.". A dynamic choice accepts any string.
+  to 100.". A dynamic choice and a search accept any string.
 - `visible_when` uses the setting or the field's default. A field whose
   condition names a hidden field is hidden too; a loop of conditions hides
   its fields. A condition on a property no field shows uses the setting
@@ -160,7 +160,7 @@ Forms in the manifest:
 
 Messages (protocol number unchanged, 1; older hosts ignore them):
 
-- Host to plugin: `get_choices {request, field, key?}` and `button {field,
+- Host to plugin: `get_choices {request, field, query?, key?}` and `button {field,
   key?}`. Without `key` they belong to the plugin-wide form. The key need not
   be on a device.
 - Plugin to host: `choices {request, options, error?}`, at most 256 options

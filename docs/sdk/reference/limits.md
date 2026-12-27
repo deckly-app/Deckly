@@ -60,5 +60,5 @@ in the log. Deckly treats anything larger as a protocol error.
 | What | Limit |
 | --- | --- |
 | Answer to `hello` (calling `run()`) | 10 s |
-| Answer to a dynamic choice | 5 s |
+| Answer to a dynamic choice or a search | 5 s |
 | Exit after Deckly closes standard input | 3 s, then the plugin is killed |

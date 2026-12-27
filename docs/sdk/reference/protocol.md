@@ -67,7 +67,7 @@ numbers. The current protocol number is 1.
 | `settings` | `key` | The key's settings changed outside the plugin. |
 | `global_settings` | `settings` | The plugin's global settings. |
 | `system_wake` | | The computer woke from sleep. |
-| `get_choices` | `request`, `field`, `key` (none for the plugin-wide form) | A form with a dynamic choice opened. |
+| `get_choices` | `request`, `field`, `query` (what is typed into a search field; at most 100 characters), `key` (none for the plugin-wide form) | A form with a dynamic choice opened, or the user typed into a search field. Without `query`, a search field asks for the option of its saved value. |
 | `button` | `field`, `key` (none for the plugin-wide form) | A button in a form was pressed. |
 
 A `key` is:

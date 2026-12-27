@@ -132,6 +132,15 @@ impl Form {
         self.add(FieldKind::Choice, key, label)
     }
 
+    /// Something looked up by name, such as a city or a song: results show
+    /// under the field while the user types, from the action's `search`
+    /// handler (or the plugin's, in the plugin-wide form). The settings
+    /// keep the chosen option's value. [`FieldBuilder::length`] says how
+    /// much must and can be typed.
+    pub fn search(&mut self, key: &str, label: &str) -> FieldBuilder<'_> {
+        self.add(FieldKind::Search, key, label)
+    }
+
     /// A file's path; see [`FieldBuilder::extensions`].
     pub fn file(&mut self, key: &str, label: &str) -> FieldBuilder<'_> {
         self.add(FieldKind::File, key, label)
@@ -159,7 +168,8 @@ impl Form {
         self.add(FieldKind::Button, key, label)
     }
 
-    /// A heading over the fields after it.
+    /// A heading over the fields after it; see
+    /// [`FieldBuilder::collapsed`].
     pub fn section(&mut self, label: &str) -> FieldBuilder<'_> {
         self.add(FieldKind::Section, "", label)
     }
@@ -236,7 +246,8 @@ impl FieldBuilder<'_> {
         self
     }
 
-    /// The length of a text, in characters.
+    /// The length of a text, or of what is typed into a search, in
+    /// characters.
     pub fn length(self, range: RangeInclusive<u32>) -> Self {
         let cap = |n: u32| n.min(MAX_TEXT_VALUE_CHARS as u32);
         self.field.min_length = Some(cap(*range.start()));
@@ -262,6 +273,13 @@ impl FieldBuilder<'_> {
     /// the plugin's, in the plugin-wide form) each time the form opens.
     pub fn dynamic(self) -> Self {
         self.field.dynamic = true;
+        self
+    }
+
+    /// Keeps the fields after a section, up to the next one, hidden until
+    /// the user opens it. For settings few people need.
+    pub fn collapsed(self) -> Self {
+        self.field.collapsed = true;
         self
     }
 

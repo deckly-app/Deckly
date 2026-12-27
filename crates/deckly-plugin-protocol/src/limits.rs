@@ -58,6 +58,8 @@ pub const MAX_HELP_CHARS: usize = 500;
 pub const MAX_CHOICES: usize = 256;
 /// The value of one choice option.
 pub const MAX_CHOICE_VALUE_BYTES: usize = 256;
+/// Characters typed into a search field.
+pub const MAX_QUERY_CHARS: usize = 100;
 /// File name extensions a file field accepts.
 pub const MAX_EXTENSIONS: usize = 16;
 /// One file name extension, without the dot.
