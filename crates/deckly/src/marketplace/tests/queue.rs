@@ -317,6 +317,11 @@ fn a_queue_in_which_everything_goes_wrong_changes_only_what_was_agreed_to() {
     // Without a network after a restart: what is revoked stays blocked, and
     // everything else runs.
     rig.market.set_offline();
+    // A version that was put back counts as running before its program has
+    // left its line: at first, and after each of the two tries.
+    for id in started {
+        wait("its last start", || rig.started(id, "0.0.1") == 3);
+    }
     let starts = rig.starts();
     rig.restart();
     rig.is(revoked_while_waiting, "0.0.1", blocked);

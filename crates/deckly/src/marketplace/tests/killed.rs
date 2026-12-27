@@ -146,7 +146,7 @@ impl Deckly {
             found.push((id, copy.version));
         }
         expected.sort();
-        assert_eq!(names(&self.root.join("plugins")), expected);
+        assert_eq!(plugin_folders(&self.root), expected);
         found
     }
 
@@ -195,6 +195,14 @@ fn names(folder: &Path) -> Vec<String> {
         .map(|e| e.file_name().into_string().unwrap())
         .collect();
     names.sort();
+    names
+}
+
+/// What is in the plugins folder. Windows does not delete a program that is
+/// still ending after a kill; Deckly removes such trash at a later start.
+fn plugin_folders(root: &Path) -> Vec<String> {
+    let mut names = names(&root.join("plugins"));
+    names.retain(|name| !(cfg!(windows) && name.starts_with(".trash-")));
     names
 }
 
@@ -330,7 +338,7 @@ impl Deckly {
             });
             self.has_the_files_of(id, id, "0.0.1");
         }
-        assert_eq!(names(&self.root.join("plugins")), here);
+        assert_eq!(plugin_folders(&self.root), here);
         here
     }
 }

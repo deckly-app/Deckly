@@ -2,6 +2,91 @@
 
 All notable changes to Deckly. Newest first.
 
+## 0.0.7 — The Marketplace
+
+Find plugins, install them and keep them up to date inside Deckly. Actions
+can be pinned to every page, and keys can be cut or dragged between pages.
+
+### Marketplace
+
+- **Browse and install.** The new Marketplace window shows reviewed plugins
+  with their pictures, publisher and what they need, with search and
+  categories. It starts with two: Weather, by the Deckly project, and Dice,
+  a Community plugin. What was loaded before can also be browsed offline.
+- **You see what you install.** Before a Community plugin is installed,
+  Deckly shows who made it, where its source is, and that it runs with all
+  the rights of your user account. A review can miss things and is no promise
+  that a plugin is safe. Deckly installs only a package that matches the
+  signed catalog.
+- **Updates when you say so.** Deckly looks for new versions once a day and
+  tells you; nothing is updated on its own. **Update all** asks once, an
+  update that fails keeps the old version, and you can go back to the version
+  before. The daily check, the notice and keeping the old version can be
+  turned off in Preferences > General.
+- **All plugins in one list.** Installed shows every plugin with its version,
+  origin and state. Turn one off and on without a restart, or remove it: its
+  keys stay where they are, and what it saved is deleted only if you choose.
+- **Missing plugins.** When keys use plugins that are not on this computer,
+  such as after importing a profile or a backup, Deckly lists them and
+  installs the ones you select from the Marketplace.
+- **Install links.** An "Install in Deckly" button on a web page opens the
+  plugin's page in Deckly. Nothing is installed until you press Install.
+
+### Safer plugins
+
+- **Withdrawn releases stop.** Deckly checks for revoked plugin releases when
+  it starts and every four hours. A revoked one is stopped and stays stopped
+  offline; its keys and settings stay.
+- **Changed plugins do not start.** Deckly remembers the files of each
+  installed plugin. When they were changed, it asks you to install the plugin
+  again or to keep the copy as it is.
+- **Saved data stays with its plugin.** A copy of a plugin from somewhere else
+  cannot read the settings and credentials that the first one saved. Deckly
+  asks before it passes on the settings of your keys.
+- **A backup asks first.** Restoring a backup names the plugins in it and asks
+  before it installs them.
+
+### Keys and pages
+
+- **Pin an action to every page.** **Pin Action** in a key's menu shows the
+  action at the same place on every page and folder of the profile. A page's
+  own action there wins.
+- **Cut keys** with Ctrl+X (Cmd+X on macOS), also the steps of a Multi Action.
+- **Drag to another page.** Rest a dragged key or action on a page number for
+  half a second to open that page, then drop it there.
+- **Close action.** Closes an application from a key, as its close button
+  would, so it can still ask about unsaved work. On GNOME and KDE with
+  Wayland the program is asked to end instead, and Deckly says so.
+
+### Fixes
+
+- On Windows, a plugin that left a program running can be updated and removed.
+- A plugin that has stopped is no longer shown as running because of a program
+  that it started.
+- On macOS, the Multimedia action says why Stop is unavailable, and imported
+  Stop keys are kept.
+- Updated libraries with known security problems. In one of them, a plugin's
+  message could have crashed Deckly.
+
+### For plugin authors
+
+- **Publish to the Marketplace.** `deckly-cli` 0.0.3 adds `marketplace init`,
+  `validate --marketplace`, `screenshot`, `release`, `publish` and `doctor`.
+  The [Plugin SDK book](https://deckly-app.github.io/Deckly/) explains the way
+  from a finished plugin to a listing.
+- **New in settings forms** with `deckly-sdk` 0.0.3: a search field, for
+  things found by name such as a city, and sections that start closed.
+- **Renamed settings** keep what users saved when the old name is an alias.
+- **Timers.** A key that disappears and appears again no longer gets a tick
+  from its old timer.
+- **Made for AI agents.** New projects come with an `AGENTS.md` and a check
+  workflow, and an agent can make a plugin from a link to the repository.
+
+### For contributors
+
+- Building Deckly now needs a C compiler, for the cryptography that verifies
+  the Marketplace. On Windows, use the MSVC toolchain.
+
 ## 0.0.6 — Keys that ask first
 
 Important keys can now ask for a deliberate gesture before they run, and
