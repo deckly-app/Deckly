@@ -242,6 +242,8 @@ struct Window {
     /// A plugin the user is asked about before it is removed, with how many
     /// keys use it.
     removal: Option<(Copy, Also, usize)>,
+    /// What that plugin saved.
+    saved: view::Saved,
     /// An update that changes what the user has to look at first, and what.
     reviewed: Option<(Arc<Listed>, Copy, Vec<Concern>)>,
     /// A plugin to go back to an earlier version of, and whether its own
@@ -315,6 +317,7 @@ impl Window {
             view: View::Discover,
             consent: None,
             removal: None,
+            saved: Default::default(),
             reviewed: None,
             going_back: None,
             update_all: None,

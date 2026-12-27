@@ -450,6 +450,25 @@ pub fn check_forget(plugin: &str, origin: &Origin) -> Result<(), String> {
     vault().kept(plugin, origin).map(drop)
 }
 
+/// Whether the copy of a plugin from `origin` saved any secret. Asks the
+/// store on the secrets thread and calls `done` once the answer is there. No
+/// answer, and an error, mean that nobody knows.
+pub fn has_any(
+    plugin: &str,
+    origin: &Origin,
+    done: impl FnOnce() + Send + 'static,
+) -> std::sync::mpsc::Receiver<Result<bool, String>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (plugin, origin) = (plugin.to_owned(), origin.clone());
+    // When it cannot run, `tx` is gone, which the receiver sees.
+    let _ = run_later(Box::new(move || {
+        let kept = vault().kept(&plugin, &origin);
+        let _ = tx.send(kept.map(|names| !names.is_empty()));
+        done();
+    }));
+    rx
+}
+
 /// Deletes every secret the copy of a plugin from `origin` saved, and none
 /// of another origin's. Waits for the store, and for what is still being
 /// written to it.

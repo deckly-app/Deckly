@@ -637,6 +637,37 @@ fn removing_keeps_the_keys_and_deletes_only_what_was_chosen() {
 }
 
 #[test]
+fn only_what_a_plugin_saved_is_asked_about() {
+    const SETTINGS: &str = "Also delete its saved settings";
+    const CREDENTIALS: &str = "Also delete its saved credentials";
+    let mut rig = Rig::new();
+    rig.install(COMMUNITY);
+    let own = rig.origin(COMMUNITY).unwrap();
+    let owner = secrets::Owner::new(COMMUNITY, Some(&own));
+    let ask = |rig: &mut Rig| {
+        rig.click("  Remove");
+        let texts = rig.screen.settle();
+        rig.click("Cancel");
+        assert!(texts.contains("1 key uses it."), "{texts}");
+        let title = texts.contains("for the next time");
+        let shown = (texts.contains(SETTINGS), texts.contains(CREDENTIALS));
+        assert_eq!(title, shown.0 || shown.1);
+        shown
+    };
+    // The tests share what is saved for this ID.
+    plugins::forget_global(COMMUNITY, &own).unwrap();
+    secrets::forget(COMMUNITY, &own).unwrap();
+    assert_eq!(ask(&mut rig), (false, false));
+    secrets::allow(owner).unwrap();
+    secrets::vault().set(owner, "token", "hidden").unwrap();
+    assert_eq!(ask(&mut rig), (false, true));
+    plugins::store_global(owner, &serde_json::json!({"a": 1})).unwrap();
+    assert_eq!(ask(&mut rig), (true, true));
+    secrets::forget(COMMUNITY, &own).unwrap();
+    assert_eq!(ask(&mut rig), (true, false));
+}
+
+#[test]
 fn not_answering_the_question_removes_nothing() {
     let mut rig = Rig::new();
     rig.install(COMMUNITY);
