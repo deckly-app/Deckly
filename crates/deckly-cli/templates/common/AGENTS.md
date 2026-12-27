@@ -69,8 +69,10 @@ The rules: https://deckly-app.github.io/Deckly/guide/look.html
 - What the user looks up by name (a city, a song) is a search field,
   `form.search`, never a text field with a list and a refresh button.
 - What all keys share (an address, an account, a home city) goes in the
-  plugin-wide form, `.required()` when nothing works without it: Deckly then
-  asks the user to set the plugin up.
+  plugin-wide form. What only the user knows and the plugin cannot do without
+  (a city, a password) is `.required()` with no default, never a made-up one
+  such as London: Deckly then asks the user to set the plugin up. A plugin
+  that works at once, such as dice, marks nothing.
 - Settings few people need go in a closed section, "Advanced".
 - `README.md` stays one screen: the banner, one sentence, a picture of the
   keys, how to use it, licence. Everything else goes to `docs/`. Make the

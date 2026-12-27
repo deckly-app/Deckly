@@ -61,11 +61,22 @@ fn main() -> deckly_sdk::Result<()> {
 
 ### What the plugin cannot do without
 
-Mark such a field `.required()`, unless it has a default that works. While
-one is empty, Deckly says on the plugin's keys and over their settings that
+Decide this for every plugin: does it work right after it is installed?
+
+- **It needs something only the user knows**, such as the city of a weather
+  plugin or the password of OBS: mark that field `.required()` and give it no
+  default. Do not make a value up. A weather plugin that starts with London
+  looks set up and is wrong for almost everybody.
+- **A default is right for most people**, such as the address
+  `ws://localhost:4455` or degrees Celsius: use `.default(...)`, without
+  `.required()`.
+- **There is nothing to set up**, as with dice: mark nothing, and the user is
+  never asked.
+
+While a required field is empty, Deckly says on the plugin's keys and over their settings that
 the plugin is not set up yet, names what is missing and offers **Set Up…**.
-You write nothing for this. A plugin that works without any setup marks
-nothing, and the user never sees it.
+You write nothing for this. Your keys still have to show something short until
+then, such as `No city`: a Deckly up to 0.0.7 does not ask.
 
 ### The same value for all keys
 
