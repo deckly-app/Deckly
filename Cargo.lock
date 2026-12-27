@@ -1168,7 +1168,7 @@ dependencies = [
 
 [[package]]
 name = "deckly-cli"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "crossterm",
  "deckly-draw",
@@ -1234,7 +1234,7 @@ dependencies = [
 
 [[package]]
 name = "deckly-plugin-protocol"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -1242,7 +1242,7 @@ dependencies = [
 
 [[package]]
 name = "deckly-sdk"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "deckly-plugin-protocol",
  "serde",
