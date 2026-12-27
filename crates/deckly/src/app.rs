@@ -361,6 +361,8 @@ pub struct App {
     /// The plugin-wide settings window: plugin id, its global settings and
     /// the form's own state.
     plugin_settings: Option<PluginSettings>,
+    /// The question before a plugin of the plugin list is removed.
+    removal: Option<crate::marketplace::Removal>,
     app_picker: Option<crate::app_picker::Picker>,
     /// The monitors the Open action's inspector offers.
     open_monitors: crate::open_window::Monitors,
@@ -444,6 +446,7 @@ impl App {
             recording_hotkey: false,
             key_form: Default::default(),
             plugin_settings: None,
+            removal: None,
             app_picker: None,
             open_monitors: Default::default(),
             image_editor: None,
@@ -1305,23 +1308,9 @@ impl App {
                     });
                     ui.close();
                 }
-            } else if ui.button(format!("{}  Uninstall", icon::TRASH)).clicked() {
-                let host = host.clone();
-                let updates = self.background.plugin_manager.updates().clone();
-                let state = self.state.clone();
-                let (id, name) = (p.id.clone(), p.name.clone());
-                std::thread::spawn(move || {
-                    let text = match host.remove(&id) {
-                        Ok(()) => {
-                            // They belong to a version that is gone too.
-                            crate::kept_settings::forget(&id);
-                            updates.forget_left(&id);
-                            format!("{name} was uninstalled")
-                        }
-                        Err(e) => format!("Cannot uninstall {name}: {e}"),
-                    };
-                    runtime::lock(&state).notify(text);
-                });
+            } else if ui.button(format!("{}  Uninstall…", icon::TRASH)).clicked() {
+                let manager = &self.background.plugin_manager;
+                self.removal = crate::marketplace::Removal::ask(ui.ctx(), manager, &p.id);
                 ui.close();
             }
         });
@@ -4711,6 +4700,11 @@ impl eframe::App for App {
         }
 
         self.plugin_settings_window(&ctx);
+        if let Some(removal) = &mut self.removal
+            && !removal.show(ui, &self.background.plugin_manager, true)
+        {
+            self.removal = None;
+        }
         self.rename_window(&ctx);
         self.update_banner(&ctx);
         // News waits for its turn: the same check may have stopped a plugin,
@@ -6508,6 +6502,7 @@ mod clipboard_tests {
             recording_hotkey: false,
             key_form: Default::default(),
             plugin_settings: None,
+            removal: None,
             app_picker: None,
             open_monitors: Default::default(),
             image_editor: None,

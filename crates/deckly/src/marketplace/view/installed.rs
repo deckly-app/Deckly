@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::app::status_text;
+use crate::marketplace::Manager;
 use crate::marketplace::manage::{self, Also, Copy, Step, Task};
 use crate::marketplace::review::{self, Concern};
 use crate::{kept_settings, plugins, secrets};
@@ -91,9 +92,7 @@ impl Window {
             Some(Pressed::Dismiss(id)) => self.manager.dismiss(&id),
             Some(Pressed::Enable(copy, on)) => self.manager.set_enabled(&copy, on),
             Some(Pressed::Remove(copy)) => {
-                let keys = self.manager.keys_of(&copy.id);
-                self.saved = Saved::of(ctx, &copy);
-                self.removal = Some((copy, Also::default(), keys));
+                self.removal = Some(Removal::of(ctx, &self.manager, copy));
             }
         }
     }
@@ -827,18 +826,56 @@ impl Window {
     }
 
     fn removal_question(&mut self, ui: &mut Ui) {
-        let Some((copy, mut also, keys)) = self.removal.take() else {
-            return;
-        };
+        if let Some(mut removal) = self.removal.take()
+            && removal.show(ui, &self.manager, false)
+        {
+            self.removal = Some(removal);
+        }
+    }
+}
+
+/// The question before a plugin is removed, here and in the main window's
+/// plugin list.
+pub struct Removal {
+    copy: Copy,
+    /// How many keys use it.
+    keys: usize,
+    saved: Saved,
+    also: Also,
+}
+
+impl Removal {
+    pub(super) fn of(ctx: &egui::Context, manager: &Manager, copy: Copy) -> Self {
+        Self {
+            keys: manager.keys_of(&copy.id),
+            saved: Saved::of(ctx, &copy),
+            also: Also::default(),
+            copy,
+        }
+    }
+
+    /// The question about the plugin with this ID, if it is installed.
+    pub fn ask(ctx: &egui::Context, manager: &Manager, id: &str) -> Option<Self> {
+        let copy = manager.copies().into_iter().find(|c| c.id == id)?;
+        Some(Self::of(ctx, manager, copy))
+    }
+
+    /// Draws the question, and removes the plugin when the user says so.
+    /// False once it is answered. `tell`: a notice says how it went, where
+    /// no row of the plugin does.
+    pub fn show(&mut self, ui: &Ui, manager: &Manager, tell: bool) -> bool {
         self.saved.poll();
         let (has_settings, has_credentials) = (self.saved.settings, self.saved.credentials);
+        let Self {
+            copy, keys, also, ..
+        } = self;
         let (mut remove, mut cancel) = (false, false);
         let modal = dialog(ui, "marketplace-remove", |ui, scroll| {
             let title = strong(format!("Remove {}?", copy.name), 18.0);
             ui.add(Label::new(title).wrap());
             ui.add_space(6.0);
             scroll.show(ui, |ui| {
-                let stays = match keys {
+                let stays = match *keys {
                     0 => "No key uses it.".to_owned(),
                     1 => "1 key uses it. The key stays where it is with its settings, shows that \
                           the plugin is missing, and works again once it is installed again."
@@ -900,16 +937,25 @@ impl Window {
             });
         });
         if remove {
-            self.manager.remove(&copy, also);
-        } else if !cancel && !modal {
-            self.removal = Some((copy, also, keys));
+            manager.remove(copy, *also, tell);
         }
+        !remove && !cancel && !modal
+    }
+
+    #[cfg(test)]
+    pub fn chosen(&self) -> (Also, usize) {
+        (self.also, self.keys)
+    }
+
+    #[cfg(test)]
+    pub fn asked(&self) -> bool {
+        self.saved.answer.is_some()
     }
 }
 
 /// What an installed plugin saved, for the question before it is removed.
 #[derive(Default)]
-pub struct Saved {
+struct Saved {
     settings: bool,
     credentials: bool,
     /// Open while the system's secret store is asked, which may take a while.
@@ -939,11 +985,6 @@ impl Saved {
             Ok(Err(_)) | Err(TryRecvError::Disconnected) => true,
         };
         self.answer = None;
-    }
-
-    #[cfg(test)]
-    pub fn asked(&self) -> bool {
-        self.answer.is_some()
     }
 }
 

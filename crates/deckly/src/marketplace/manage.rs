@@ -706,13 +706,30 @@ impl Manager {
     }
 
     /// Removes a plugin, and what `also` says of what this copy saved. Its
-    /// keys stay in any case.
-    pub fn remove(&self, copy: &Copy, also: Also) {
+    /// keys stay in any case. `tell`: a notice in the main window says how it
+    /// went.
+    pub fn remove(&self, copy: &Copy, also: Also, tell: bool) {
         let copy = copy.clone();
+        if tell && self.task(&copy.id).is_some_and(|task| task.runs()) {
+            let text = format!("{} is being changed already. Try again soon.", copy.name);
+            runtime::lock(&self.0.state).notify(text);
+            return;
+        }
         self.start(
             &copy.id.clone(),
             change(&copy, "Removing"),
-            move |running| running.remove(&copy, also),
+            move |running| {
+                let result = running.remove(&copy, also);
+                let text = match &result {
+                    Ok(done) => Some(done.clone()),
+                    Err(Stop::Failed(why)) => Some(format!("{}: {why}", copy.name)),
+                    Err(Stop::Cancelled) => None,
+                };
+                if let Some(text) = text.filter(|_| tell) {
+                    runtime::lock(&running.manager.0.state).notify(text);
+                }
+                result
+            },
         );
     }
 }

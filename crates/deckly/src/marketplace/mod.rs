@@ -35,6 +35,7 @@ pub use listing::clean;
 pub use manage::Manager;
 pub use source::Source;
 pub use updates::Updates;
+pub use view::Removal;
 
 use crate::logo;
 use crate::runtime::{Msg, Shared};
@@ -42,7 +43,7 @@ use deckly_catalog::{Badge, Details};
 use deckly_plugin_host::Host;
 use eframe::egui::{self, Color32};
 use listing::{Found, Index, Listed};
-use manage::{Also, Copy};
+use manage::Copy;
 use picture::Picture;
 use review::Concern;
 use source::{Done, Files, Job, Problem, Update};
@@ -266,11 +267,8 @@ struct Window {
     view: View,
     /// A Community plugin waiting for the user's consent.
     consent: Option<Arc<Listed>>,
-    /// A plugin the user is asked about before it is removed, with how many
-    /// keys use it.
-    removal: Option<(Copy, Also, usize)>,
-    /// What that plugin saved.
-    saved: view::Saved,
+    /// A plugin the user is asked about before it is removed.
+    removal: Option<Removal>,
     /// An update that changes what the user has to look at first, and what.
     reviewed: Option<(Arc<Listed>, Copy, Vec<Concern>)>,
     /// A plugin to go back to an earlier version of, and whether its own
@@ -346,7 +344,6 @@ impl Window {
             view: View::Discover,
             consent: None,
             removal: None,
-            saved: Default::default(),
             reviewed: None,
             going_back: None,
             update_all: None,
