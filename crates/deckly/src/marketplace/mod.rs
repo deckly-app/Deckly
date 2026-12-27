@@ -10,6 +10,7 @@
 //! day, without a window; `review` says what one changes that needs the
 //! user's own yes. `update_all` updates many plugins after one question.
 //! `missing` finds what the keys use and nothing here has.
+//! `picture` scales pictures to the size they are shown at.
 //! This module holds the window's state.
 
 #[cfg(all(feature = "test-marketplace", not(debug_assertions)))]
@@ -21,6 +22,7 @@ mod fixtures;
 mod listing;
 mod manage;
 mod missing;
+mod picture;
 mod review;
 mod site;
 mod source;
@@ -37,19 +39,24 @@ use crate::logo;
 use crate::runtime::{Msg, Shared};
 use deckly_catalog::{Badge, Details};
 use deckly_plugin_host::Host;
-use eframe::egui::{self, Color32, TextureHandle, TextureOptions};
+use eframe::egui::{self, Color32};
 use listing::{Found, Index, Listed};
 use manage::{Also, Copy};
+use picture::Picture;
 use review::Concern;
 use source::{Done, Files, Job, Problem, Update};
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use update_all::{Compared, Question};
 
 const SIZE: [f32; 2] = [1180.0, 800.0];
 const MIN_SIZE: [f32; 2] = [760.0, 520.0];
+/// How long the window keeps its fixed size on Linux: after it got the focus,
+/// and after its first frame when it gets none.
+const FOCUSED: Duration = Duration::from_millis(300);
+const UNFOCUSED: Duration = Duration::from_secs(2);
 /// Icons waiting to be loaded. More are asked for as these arrive, so a
 /// quick scroll does not leave a long queue behind.
 const MAX_WAITING_ICONS: usize = 8;
@@ -126,15 +133,28 @@ impl Marketplace {
             return;
         };
         let (state, runtime) = (state.clone(), runtime.clone());
-        let builder = egui::ViewportBuilder::default()
+        let mut builder = egui::ViewportBuilder::default()
             .with_title("Marketplace - Deckly")
             .with_icon(logo::window_icon())
             .with_inner_size(SIZE)
             .with_min_inner_size(MIN_SIZE);
+        // Tiling compositors (Hyprland, Sway, niri, i3) let a window float
+        // when its smallest size is its largest, and decide that when it
+        // appears. So this one has only one size until then, and keeps
+        // floating when it gets others. Not `with_resizable`: winit does not
+        // bring the limits back after it.
+        if cfg!(target_os = "linux") {
+            builder = if lock(&window).opening() {
+                builder.with_min_inner_size(SIZE).with_max_inner_size(SIZE)
+            } else {
+                builder.with_max_inner_size(egui::Vec2::INFINITY)
+            };
+        }
         ctx.show_viewport_deferred(viewport_id(), builder, move |ui, _class| {
             let ctx = ui.ctx().clone();
             let mut window = lock(&window);
-            window.poll(&ctx);
+            window.appear(&ctx);
+            window.poll();
             window.contents(ui);
             if let Some(url) = window.link.take()
                 && let Err(e) = crate::os::open_url(&url)
@@ -196,7 +216,7 @@ enum Slot<T> {
 
 struct IconSlot {
     /// `None` while it loads, and when it cannot be shown.
-    texture: Option<(TextureHandle, Color32)>,
+    picture: Option<(Picture, Color32)>,
     /// The frame that last drew it.
     used: u64,
 }
@@ -232,7 +252,7 @@ struct Window {
     /// What is missing on the keys, and what the user does about it.
     restore: view::Restore,
     /// Icons of installed plugins, by picture.
-    copy_icons: HashMap<u64, TextureHandle>,
+    copy_icons: HashMap<u64, Picture>,
 
     source: Option<Source>,
     index: Option<Arc<Index>>,
@@ -252,7 +272,7 @@ struct Window {
     /// The selected plugin's details, by the hash that names them.
     details: Option<(String, Slot<Box<Details>>)>,
     /// Its screenshots and banner.
-    pictures: HashMap<String, Slot<TextureHandle>>,
+    pictures: HashMap<String, Slot<Picture>>,
     enlarged: Option<String>,
     icons: HashMap<String, IconSlot>,
     waiting_icons: HashSet<String>,
@@ -263,9 +283,31 @@ struct Window {
     link: Option<String>,
     /// The user closed the window.
     closed: bool,
+    /// From when on it may have any size.
+    flexible: Option<Instant>,
 }
 
 impl Window {
+    /// Whether the window is not there yet, or only just.
+    fn opening(&self) -> bool {
+        self.flexible.is_none_or(|from| Instant::now() < from)
+    }
+
+    /// The first frame is drawn before the window is there. One that has the
+    /// focus is there for sure.
+    fn appear(&mut self, ctx: &egui::Context) {
+        if !self.opening() {
+            return;
+        }
+        let now = Instant::now();
+        let focused = ctx.input(|i| i.viewport().focused == Some(true));
+        let wait = if focused { FOCUSED } else { UNFOCUSED };
+        let from = self.flexible.map_or(now + wait, |f| f.min(now + wait));
+        self.flexible = Some(from);
+        // The main window lifts the limits, and draws after each frame here.
+        ctx.request_repaint_after(from - now);
+    }
+
     fn new(ctx: &egui::Context, source: Option<Source>, manager: Manager) -> Self {
         let mut window = Self {
             manager,
@@ -298,6 +340,7 @@ impl Window {
             focus_back: false,
             link: None,
             closed: false,
+            flexible: None,
         };
         window.reload(ctx);
         window
@@ -326,13 +369,13 @@ impl Window {
         self.pictures.retain(|_, p| !matches!(p, Slot::Failed(_)));
         let waiting = &self.waiting_icons;
         self.icons
-            .retain(|hash, icon| icon.texture.is_some() || waiting.contains(hash));
+            .retain(|hash, icon| icon.picture.is_some() || waiting.contains(hash));
         if matches!(self.details, Some((_, Slot::Failed(_)))) {
             self.details = None;
         }
     }
 
-    fn poll(&mut self, ctx: &egui::Context) {
+    fn poll(&mut self) {
         self.compare_updates();
         while let Some(updates) = &self.updates {
             match updates.try_recv() {
@@ -347,7 +390,7 @@ impl Window {
         }
         while let Some(files) = &self.files {
             match files.results.try_recv() {
-                Ok(done) => self.done(ctx, done),
+                Ok(done) => self.done(done),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     self.files_stopped();
@@ -428,7 +471,7 @@ impl Window {
         self.found = None;
     }
 
-    fn done(&mut self, ctx: &egui::Context, done: Done) {
+    fn done(&mut self, done: Done) {
         match done {
             Done::Details(hash, result) => {
                 // The user may have gone on to another plugin.
@@ -444,9 +487,7 @@ impl Window {
             Done::Picture(hash, result) => {
                 if let Some(slot) = self.pictures.get_mut(&hash) {
                     *slot = match result {
-                        Ok(image) => {
-                            Slot::Ready(ctx.load_texture(hash, image, TextureOptions::LINEAR))
-                        }
+                        Ok(image) => Slot::Ready(Picture::new(hash, image)),
                         Err(problem) => Slot::Failed(problem),
                     };
                 }
@@ -454,8 +495,7 @@ impl Window {
             Done::Icon(hash, result) => {
                 self.waiting_icons.remove(&hash);
                 if let (Some(slot), Some(icon)) = (self.icons.get_mut(&hash), result) {
-                    let texture = ctx.load_texture(hash, icon.image, TextureOptions::LINEAR);
-                    slot.texture = Some((texture, icon.ground));
+                    slot.picture = Some((Picture::new(hash, icon.image), icon.ground));
                 }
             }
         }
@@ -681,14 +721,10 @@ impl Window {
 
     /// The icon if it is loaded, else asks for it. Drops the icons that were
     /// not drawn for the longest time when there are many.
-    fn icon(
-        &mut self,
-        frame: u64,
-        image: &deckly_catalog::Image,
-    ) -> Option<(egui::TextureId, Color32)> {
+    fn icon(&mut self, frame: u64, image: &deckly_catalog::Image) -> Option<(Picture, Color32)> {
         if let Some(slot) = self.icons.get_mut(&image.sha256) {
             slot.used = frame;
-            return slot.texture.as_ref().map(|(t, ground)| (t.id(), *ground));
+            return slot.picture.clone();
         }
         if self.waiting_icons.len() >= MAX_WAITING_ICONS {
             return None;
@@ -705,7 +741,7 @@ impl Window {
             self.waiting_icons.insert(image.sha256.clone());
         }
         let slot = IconSlot {
-            texture: None,
+            picture: None,
             used: frame,
         };
         self.icons.insert(image.sha256.clone(), slot);
