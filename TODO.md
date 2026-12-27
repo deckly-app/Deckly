@@ -50,7 +50,8 @@ Planned features, chosen by the project owner on 2026-11-02.
 - [ ] Publish the SDK, protocol, draw and cli crates, then let Weather use the
       SDK from crates.io again; it builds from a pinned commit of this
       repository now.
-- [ ] A plugin's banner is cut at the top and bottom on its Marketplace page.
+- [x] A plugin's banner is cut at the top and bottom on its Marketplace page.
+      Done: the page shows the whole banner, up to 320 points high.
 - [x] Shorten and restyle the warning that another copy of a plugin may not
       use the saved settings. Chosen by the project owner on 2026-12-27.
       Done: the plugin's settings window asks one question instead, with

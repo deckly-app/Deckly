@@ -42,6 +42,10 @@ const CARD_WIDTH: f32 = 236.0;
 const CARD_HEIGHT: f32 = 226.0;
 const CARD_ART: f32 = 76.0;
 const GAP: f32 = 16.0;
+/// The most height a plugin's banner takes on its page.
+const BANNER_HEIGHT: f32 = 320.0;
+/// The banner `deckly-cli screenshot` makes; its room is kept while one loads.
+const BANNER_SHAPE: Vec2 = vec2(1600.0, 560.0);
 const MAX_QUERY_CHARS: usize = 200;
 /// Where the registry takes reports. The page also leads to the private way
 /// for security problems.
@@ -703,9 +707,14 @@ impl Window {
         // Without a banner there is nothing to see there but the icon again.
         if let Some(banner) = &banner {
             let radius = CornerRadius::same(12);
-            let size = vec2(ui.available_width(), 150.0);
+            let loaded = self.pictures.get(&banner.sha256);
+            let shape = match loaded {
+                Some(Slot::Ready(image)) => image.size(),
+                _ => BANNER_SHAPE,
+            };
+            let size = whole(shape, vec2(ui.available_width(), BANNER_HEIGHT));
             let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-            match self.pictures.get(&banner.sha256) {
+            match loaded {
                 Some(Slot::Ready(image)) => {
                     let uv = cover(image.size(), rect.size());
                     paint_picture(ui, rect, image, radius, uv);
@@ -1115,6 +1124,12 @@ fn paint_picture(ui: &Ui, rect: Rect, picture: &Picture, radius: CornerRadius, u
     ui.painter().add(shape.with_texture(texture, uv));
 }
 
+/// The largest size in `room` that shows all of an image without distortion.
+fn whole(image: Vec2, room: Vec2) -> Vec2 {
+    let image = image.max(Vec2::splat(1.0));
+    image * (room.x / image.x).min(room.y / image.y)
+}
+
 /// The middle part of an image that fills `room` without distortion.
 fn cover(image: Vec2, room: Vec2) -> Rect {
     let scale = (room.x / image.x).max(room.y / image.y);
@@ -1396,4 +1411,27 @@ fn placeholder(
         ui.add_space(12.0);
         actions(ui);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_banner_is_shown_whole() {
+        let near = |a: Vec2, b: Vec2| assert!((a - b).length() < 0.01, "{a:?} {b:?}");
+        let narrow = whole(BANNER_SHAPE, vec2(600.0, BANNER_HEIGHT));
+        near(narrow, vec2(600.0, 210.0));
+        near(
+            whole(BANNER_SHAPE, vec2(1600.0, BANNER_HEIGHT)),
+            vec2(914.286, 320.0),
+        );
+        near(
+            whole(vec2(10.0, 1000.0), vec2(600.0, 280.0)),
+            vec2(2.8, 280.0),
+        );
+        assert!(whole(Vec2::ZERO, vec2(600.0, 280.0)).is_finite());
+        let uv = cover(BANNER_SHAPE, narrow);
+        near(uv.size(), Vec2::splat(1.0));
+    }
 }
