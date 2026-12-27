@@ -1,6 +1,7 @@
 //! The window's states, drawn without a screen.
 
 mod changes;
+mod links;
 
 use super::source::tests::TestHost;
 use super::*;

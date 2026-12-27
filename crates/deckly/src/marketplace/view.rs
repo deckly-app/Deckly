@@ -23,6 +23,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 mod installed;
+mod linked;
 mod missing;
 mod update_all;
 
@@ -65,6 +66,7 @@ impl Window {
             .frame(Frame::new().fill(LIST))
             .show(ui, |ui| match self.selected.clone() {
                 Some(plugin) => self.page(ui, &plugin),
+                None if self.linked.is_some() => self.not_found(ui),
                 None if self.view == View::Installed => self.installed(ui),
                 None if self.view == View::Updates => self.updates(ui),
                 None if self.view == View::Missing => self.missing(ui),

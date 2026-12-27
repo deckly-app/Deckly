@@ -11,7 +11,10 @@
 //! user asks for the window. macOS needs the event loop for its tray, so
 //! there the first window starts hidden.
 
-use crate::os::instance::Instance;
+#[cfg(target_os = "macos")]
+use crate::link::Link;
+use crate::os::activation::Raiser;
+use crate::os::instance::{Instance, Start};
 use crate::os::main_thread;
 use crate::os::tray::{self, Command};
 use crate::runtime::{self, Msg, Shared};
@@ -54,6 +57,7 @@ struct Wake {
     window: Arc<Mutex<Option<egui::Context>>>,
     /// With no window open, `main` waits on the main thread.
     main: main_thread::Waker,
+    raiser: Raiser,
 }
 
 impl Wake {
@@ -73,6 +77,13 @@ impl Wake {
             Some(window) => crate::marketplace::wake(&window),
             None => self.main.wake(),
         }
+    }
+
+    /// The program was started again, or this is the first start and it
+    /// brought a link.
+    fn started(&self, start: Start) {
+        self.raiser.raise(start.activation);
+        self.send(start.link.map_or(Command::Show, Command::Link));
     }
 
     fn repaint(&self) {
@@ -154,6 +165,7 @@ impl Background {
             commands: commands_tx,
             window: Arc::default(),
             main: main_thread::Waker::for_this_thread(),
+            raiser: Raiser::default(),
         };
         let state: Shared = Arc::new(Mutex::new(state));
         // What the runtime reports can change the tray menu, so it reaches a
@@ -182,7 +194,7 @@ impl Background {
             let wake = wake.clone();
             let host = host.clone();
             instance.listen(
-                move || wake.send(Command::Show),
+                move |start| wake.started(start),
                 move |control| {
                     let host = host.as_ref().ok_or("plugins could not be started")?;
                     match control {
@@ -241,8 +253,9 @@ impl Background {
 
     /// Connects a new window. Returns whether a tray can keep Deckly running
     /// once that window is closed.
-    pub fn attach(&self, ctx: &egui::Context) -> bool {
-        self.wake.set_window(Some(ctx.clone()));
+    pub fn attach(&self, cc: &eframe::CreationContext<'_>) -> bool {
+        self.wake.set_window(Some(cc.egui_ctx.clone()));
+        self.wake.raiser.attach(cc);
         self.start_tray()
     }
 
@@ -311,8 +324,33 @@ impl Background {
         }
     }
 
+    /// Call before the window is gone.
     pub fn detach(&self) {
+        self.wake.raiser.detach();
         self.wake.set_window(None);
+    }
+
+    /// What this process was started with.
+    pub fn started(&self, start: Start) {
+        if start.link.is_some() {
+            self.wake.started(start);
+        } else {
+            self.wake.raiser.raise(start.activation);
+        }
+    }
+
+    /// Opens a link that the system brings while Deckly runs.
+    #[cfg(target_os = "macos")]
+    pub fn link_opener(&self) -> impl Fn(Link) + Send + Sync + 'static {
+        let wake = Mutex::new(self.wake.clone());
+        move |link| {
+            let wake = wake.lock().unwrap_or_else(|p| p.into_inner());
+            wake.send(Command::Link(link));
+        }
+    }
+
+    pub fn raiser(&self) -> &Raiser {
+        &self.wake.raiser
     }
 
     pub fn send(&self, command: Command) {
@@ -374,8 +412,8 @@ impl Background {
             self.refresh_tray();
             match main_thread::recv(&self.commands) {
                 Ok(Command::Show) => return true,
-                Ok(Command::Preferences) => {
-                    self.send(Command::Preferences);
+                Ok(command @ (Command::Preferences | Command::Link(_))) => {
+                    self.send(command);
                     return true;
                 }
                 Ok(Command::Profile { serial, id }) => self.switch_profile(&serial, id),
@@ -421,6 +459,7 @@ impl Background {
                 commands: commands_tx,
                 window: Arc::default(),
                 main: main_thread::Waker::for_this_thread(),
+                raiser: Raiser::default(),
             },
             commands,
             tray: OnceCell::new(),
@@ -534,6 +573,32 @@ mod tests {
         background.send(Command::Preferences);
         assert!(background.wait_for_window());
         assert_eq!(background.next_command(), Some(Command::Preferences));
+    }
+
+    #[test]
+    fn a_link_waits_for_the_new_window() {
+        let background = Background::idle(true);
+        background.set_closing_to_tray(true);
+        let link = crate::link::Link::Plugin("com.example.a".into());
+        background.wake.started(Start {
+            link: Some(link.clone()),
+            ..Default::default()
+        });
+        assert!(background.wait_for_window());
+        assert_eq!(background.next_command(), Some(Command::Link(link)));
+    }
+
+    #[test]
+    fn only_a_link_is_a_command_at_the_first_start() {
+        let background = Background::idle(true);
+        background.started(Start::default());
+        assert_eq!(background.next_command(), None);
+        background.started(Start {
+            link: Some(crate::link::Link::Bad),
+            ..Default::default()
+        });
+        let bad = Command::Link(crate::link::Link::Bad);
+        assert_eq!(background.next_command(), Some(bad));
     }
 
     #[test]

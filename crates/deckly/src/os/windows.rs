@@ -12,7 +12,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, SendInput, VIRTUAL_KEY,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow, SW_SHOWNORMAL};
 use windows::core::{HSTRING, PCWSTR, w};
 
 const VK_BACK: u16 = 0x08;
@@ -318,6 +318,14 @@ pub fn open(target: &str) -> Result<(), String> {
     } else {
         Err(format!("cannot open \"{target}\""))
     }
+}
+
+/// Lets the Deckly that runs already take the foreground. Windows allows
+/// that to the process the user just started, and to those it names.
+pub fn allow_foreground() {
+    // SAFETY: takes a plain number and touches no memory of this process.
+    // It fails when this process has no such right; then nothing changes.
+    let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
 }
 
 #[cfg(test)]

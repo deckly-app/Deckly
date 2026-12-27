@@ -20,6 +20,8 @@ const ICON_SIZE: u32 = 32;
 pub enum Command {
     /// Bring the window back.
     Show,
+    /// A link was opened.
+    Link(crate::link::Link),
     Preferences,
     /// Show this profile on this device.
     Profile {

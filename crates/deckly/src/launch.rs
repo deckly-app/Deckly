@@ -19,9 +19,12 @@ pub enum Launch {
 }
 
 impl Launch {
-    /// Reads the program's arguments, without the program name.
+    /// Reads the program's arguments, without the program name. Who clicked
+    /// a link wants the window.
     pub fn from_args(args: &[OsString]) -> Self {
-        if args.iter().any(|a| a == START_IN_TRAY_ARG) {
+        if crate::link::Link::from_args(args).is_some() {
+            Self::Manual
+        } else if args.iter().any(|a| a == START_IN_TRAY_ARG) {
             Self::LoginToTray
         } else {
             Self::Manual
@@ -74,6 +77,15 @@ mod tests {
                 "{other}"
             );
         }
+    }
+
+    #[test]
+    fn a_link_opens_the_window() {
+        let link = "deckly://install/com.example.a";
+        assert_eq!(
+            Launch::from_args(&args(&[link, "--start-in-tray"])),
+            Launch::Manual
+        );
     }
 
     #[cfg(unix)]
