@@ -33,7 +33,7 @@ deckly-cli pack
 
 Makes one `.decklyPlugin` file in `target/deckly` for this system. Install
 it in Deckly with **Add File…** in the Plugins tab, or drop it on the
-window.
+window (not on Linux with Wayland).
 
 ## Writing it with an AI agent
 

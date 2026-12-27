@@ -134,6 +134,9 @@ Tell the user, in their language and without jargon:
   makes one `.decklyPlugin` file, which **Add File…** in the Plugins tab
   installs. A packed file works only on the system it was packed on, until
   files from several systems are merged;
+- if they released it on GitHub: the README starts with the button **Download
+  for Deckly**, which is ready in a comment there. **Install in Deckly** is only
+  for a plugin that is in the Marketplace;
 - what you checked and what you did not. You did not see the key on the
   device unless the user told you so.
 

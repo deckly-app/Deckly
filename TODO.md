@@ -198,7 +198,13 @@ A static registry, with no server or accounts. Built together with the SDK
       checked by CI; a signed index is published on GitHub Pages.
 - [ ] Browse, search, install and update from the Plugins tab, using the
       existing install path.
-- [ ] `deckly://install/<id>` links for one-click install from a website.
+- [x] `deckly://install/<id>` links: a README's "Install in Deckly" button leads
+      to the plugin's web page, which opens it in Deckly. Install is pressed
+      there, never by the link.
+- [ ] Take files dropped on the window on Wayland. winit 0.30 does not, and
+      compositors such as Hyprland tell only a program's first data device about
+      them, which is the clipboard's (smithay-clipboard). So both have to come
+      from one place, or from a newer winit.
 - [ ] An install dialog showing the plugin's author and source. Plugins run with
       the user's rights, so "verified" means reviewed, not safe.
 - [ ] Deckly's own plugins in Rust, so the catalog does not start empty: audio

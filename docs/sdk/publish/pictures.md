@@ -72,9 +72,45 @@ At most **one screen**, in this order:
 1. The banner.
 2. One sentence: what a key does.
 3. The deck picture.
-4. How to install and use it, in three steps or fewer.
-5. Licence, sources and credits.
+4. The [button](#the-button).
+5. How to install and use it, in three steps or fewer.
+6. Licence, sources and credits.
 
 Everything else, such as all settings, privacy, limits and how to build it,
 goes to `docs/` with a link. No badges, no list of features with icons, no
 table of contents.
+
+## The button
+
+There are two, and a plugin has one of them:
+
+| Button | For | Leads to |
+| --- | --- | --- |
+| **Download for Deckly** | A plugin that is not in the Marketplace | The `.decklyPlugin` file of your GitHub release |
+| **Install in Deckly** | A plugin that is in the Marketplace | The plugin's web page, which opens it in Deckly |
+
+Start with **Download for Deckly**, once the first release is there. Copy
+the file's address from the Releases page. Its name has the version in it, so
+change the link with each release:
+
+```html
+<a href="https://github.com/OWNER/REPO/releases/download/v0.0.1/PLUGIN-ID-0.0.1.decklyPlugin"><picture><source media="(prefers-color-scheme: dark)" srcset="https://deckly-app.github.io/marketplace/buttons/download-for-deckly-dark.svg"><img src="https://deckly-app.github.io/marketplace/buttons/download-for-deckly.svg" alt="Download for Deckly"></picture></a>
+```
+
+Say below it how to go on: "In Deckly, open the **Plugins** tab, press
+**Add File…** and choose the file." Dropping the file on Deckly's window works
+too, but not on Linux with Wayland.
+
+When the plugin is in the Marketplace, put this in its place. It never changes
+again:
+
+```markdown
+[![Install in Deckly](https://deckly-app.github.io/marketplace/buttons/install-in-deckly.svg)](https://deckly-app.github.io/marketplace/plugins/PLUGIN-ID/)
+```
+
+You make no web page: every listed plugin gets one, and it has this line ready
+to copy. The page opens the plugin in Deckly, where the user presses Install.
+Never use this button for a plugin that is not listed; its page does not exist.
+
+> The pictures and pages are not online yet, and Deckly 0.0.6 does not open
+> such links.

@@ -88,7 +88,9 @@ Nothing here is public.
 5. README and pictures. Make them yourself: write
    `marketplace/pictures.json`, run `deckly-cli screenshot`, open each picture
    and look at it. The README is one screen: banner, one sentence, the picture,
-   how to use it, licence and sources. Everything else goes to `docs/`. The
+   the button, how to use it, licence and sources. The button is **Download for
+   Deckly** and links to the file of the release that comes next; never **Install
+   in Deckly** before the plugin is listed. Everything else goes to `docs/`. The
    page <https://deckly-app.github.io/Deckly/publish/pictures.html> has the
    file and the order. Show the user the pictures and the icon before you go on.
 6. `deckly-cli validate --marketplace`. Report errors, warnings and what was
@@ -137,6 +139,10 @@ finished.
 
 If it is interrupted, run the same command again. Do not also push to the
 registry or open a pull request by hand.
+
+7. When a maintainer has merged it and the plugin is in Deckly's Marketplace,
+   offer to replace the README's button with **Install in Deckly**. The line is
+   on the same page about pictures.
 
 For a newer version while one waits: release it (stop **B** again), then
 submit it (stop **C** again). It takes the place of the old one in the same
