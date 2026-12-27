@@ -330,9 +330,6 @@ pub fn check(project: &Path, manifest: &Manifest) -> Result<Listing, String> {
     report.targets(&listing.packages);
     report.media(&dir.join("media"), &listing.media);
     report.record_size(&listing, manifest)?;
-    if listing.media.screenshots.is_empty() {
-        eprintln!("warning: consider adding screenshots to show how the plugin works");
-    }
     if listing.description.trim().is_empty() {
         eprintln!("warning: consider adding a description");
     }
@@ -603,6 +600,9 @@ impl Report {
             return;
         }
         self.image(dir, "icon", &media.icon, 512_000);
+        if media.screenshots.is_empty() {
+            self.error("screenshots: add at least one picture of the plugin's keys; `deckly-cli screenshot` makes it");
+        }
         for image in &media.screenshots {
             self.image(dir, "screenshot", image, 3_000_000);
         }

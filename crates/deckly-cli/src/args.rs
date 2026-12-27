@@ -19,6 +19,7 @@ Commands:
   list            List the linked plugins
   marketplace init  Prepare an optional local Marketplace listing
   validate        Check the plugin folder and start the plugin once
+  screenshot [file]  Make pictures of the plugin's keys for its README and listing
   pack            Validate, then make target/deckly/<id>-<version>-<target>.decklyPlugin
   release [bump]  Preview a new version, then release it on your GitHub repository
   publish         Preview a finished release, then submit it to the Marketplace
@@ -327,6 +328,10 @@ pub enum Command {
         start: bool,
         marketplace: bool,
     },
+    Screenshot {
+        common: Common,
+        file: Option<PathBuf>,
+    },
     Pack {
         common: Common,
         merge: Vec<PathBuf>,
@@ -387,6 +392,7 @@ fn help_for(command: &str) -> Result<String, String> {
              as Deckly does: it must answer hello, and exit when its input closes.\n",
             "  --no-start              Skip the smoke start\n  --marketplace           Also check local Marketplace listing and PNGs\n",
         ),
+        "screenshot" => (crate::screenshot::HELP, ""),
         "pack" => (
             "deckly-cli pack [options]\n       deckly-cli pack --merge <file>... [-o <file>]\n\n\
              Builds with optimizations, validates, and makes one .decklyPlugin file in\n\
@@ -461,7 +467,9 @@ fn parse_inner(mut p: Parser) -> Result<Command, lexopt::Error> {
             ("pack", Arg::Long("merge")) => merging = true,
             ("pack", Arg::Short('o') | Arg::Long("output")) => out = Some(p.value()?.into()),
             ("pack", Arg::Value(v)) if merging => merge.push(PathBuf::from(v)),
-            ("unlink" | "log" | "marketplace", Arg::Value(v)) if positional.is_none() => {
+            ("unlink" | "log" | "marketplace" | "screenshot", Arg::Value(v))
+                if positional.is_none() =>
+            {
                 positional = Some(string(v)?);
             }
             (_, other) => return Err(other.unexpected()),
@@ -486,6 +494,10 @@ fn parse_inner(mut p: Parser) -> Result<Command, lexopt::Error> {
             common,
             start,
             marketplace,
+        },
+        "screenshot" => Command::Screenshot {
+            common,
+            file: positional.map(PathBuf::from),
         },
         "pack" => Command::Pack { common, merge, out },
         _ => Command::Log {

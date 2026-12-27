@@ -2,9 +2,10 @@
 //! folder, run it in a running Deckly while you edit it, check it, and pack
 //! it into one `.decklyPlugin` file.
 //!
-//! It depends on `deckly-plugin-protocol` only: the manifest, its checks
-//! and the development link file are the same code Deckly uses, so a plugin
-//! that passes here installs there. It never links the SDK, the plugin host
+//! It depends on `deckly-plugin-protocol` and `deckly-draw` only: the
+//! manifest, its checks, the development link file and the drawing of keys
+//! are the same code Deckly uses, so a plugin that passes here installs
+//! there and looks the same. It never links the SDK, the plugin host
 //! or the app. `cargo`, `git` and, for `release` and `publish`,
 //! `gh` are run as commands.
 //!
@@ -47,6 +48,7 @@ mod publish;
 mod registry;
 mod release;
 mod repo;
+mod screenshot;
 mod secrets;
 mod templates;
 mod term;
@@ -109,6 +111,7 @@ fn run(command: Command) -> Result<(), String> {
             start,
             marketplace,
         } => validate::command(&common, start, marketplace),
+        Command::Screenshot { common, file } => screenshot::command(&common, file),
         Command::Pack { common, merge, out } => pack::command(&common, merge, out),
         Command::Release(a) => release::command(&a),
         Command::Publish(a) => publish::command(&a),

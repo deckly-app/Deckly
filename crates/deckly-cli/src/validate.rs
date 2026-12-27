@@ -241,13 +241,13 @@ pub fn smoke(dir: &Path, m: &Manifest) -> Result<(), String> {
     Ok(())
 }
 
-fn stop(mut child: Child) {
+pub fn stop(mut child: Child) {
     let _ = child.kill();
     let _ = child.wait();
 }
 
 /// The `hello` a smoke start sends: one test device, no services.
-fn hello() -> Hello {
+pub fn hello() -> Hello {
     let platform = match std::env::consts::OS {
         "macos" => "mac",
         "windows" => "windows",

@@ -1123,6 +1123,7 @@ dependencies = [
  "deckly-catalog",
  "deckly-core",
  "deckly-device",
+ "deckly-draw",
  "deckly-plugin-host",
  "deckly-trust",
  "eframe",
@@ -1169,6 +1170,7 @@ name = "deckly-cli"
 version = "0.0.2"
 dependencies = [
  "crossterm",
+ "deckly-draw",
  "deckly-plugin-protocol",
  "flate2",
  "lexopt",
@@ -1201,6 +1203,17 @@ dependencies = [
  "async-hid",
  "deckly-core",
  "futures-lite",
+]
+
+[[package]]
+name = "deckly-draw"
+version = "0.0.1"
+dependencies = [
+ "ab_glyph",
+ "deckly-plugin-protocol",
+ "epaint_default_fonts",
+ "image",
+ "resvg",
 ]
 
 [[package]]

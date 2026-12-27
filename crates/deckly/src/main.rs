@@ -13,7 +13,6 @@ mod backup;
 mod clipboard;
 mod cropper;
 mod ffmpeg;
-mod fonts;
 mod forms;
 mod history;
 mod image_editor;

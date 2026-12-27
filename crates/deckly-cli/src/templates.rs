@@ -48,6 +48,10 @@ pub fn files(a: &Answers, year: i32) -> Vec<File> {
             text: render(include_str!("../templates/common/README.md")),
         },
         File {
+            path: "docs/development.md",
+            text: render(include_str!("../templates/common/development.md")),
+        },
+        File {
             path: "AGENTS.md",
             text: render(include_str!("../templates/common/AGENTS.md")),
         },

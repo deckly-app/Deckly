@@ -82,7 +82,7 @@ The whole file, and the final record made from it, may each have 256 KiB.
 | Image | At most | Needed |
 | --- | --- | --- |
 | Icon | 512,000 bytes | Yes |
-| Screenshots | 5, each 3,000,000 bytes | No, but they help most |
+| Screenshots | 5, each 3,000,000 bytes | Yes, at least one |
 | Banner | 5,000,000 bytes | No |
 
 - Still PNG files, 1 to 4,096 pixels wide and high, directly in
@@ -91,10 +91,16 @@ The whole file, and the final record made from it, may each have 256 KiB.
   Letters, digits, `.`, `-` and `_` only.
 - Set `redistributable` to `true` only if you made the image or have
   permission: the Marketplace copies it and shows it to everybody.
-- Show your plugin's keys. Leave out names, messages and other private things
+- Show your plugin's real keys. [README and pictures](pictures.md) makes the
+  screenshot and the banner for you. Leave out names, messages and other private things
   that are on your screen.
 - A banner is written as
   `"banner": { "file": "banner.png", "redistributable": true }`.
+
+**What reviewers look at.** A plugin can be sent back when the icon does not
+say what it is, when keys hide the wallpaper for no reason, or when a picture
+is unreadable or shows what the plugin cannot do. The rules are on
+[How keys and icons should look](../guide/look.md).
 
 **Names and logos.** Your plugin may say what it works with ("for OBS").
 Do not use a logo, a name or a look that makes people think the company or

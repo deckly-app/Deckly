@@ -15,6 +15,7 @@ test-marketplace = ["deckly-trust/test-trust"]
 deckly-catalog.workspace = true
 deckly-core.workspace = true
 deckly-device.workspace = true
+deckly-draw.workspace = true
 deckly-plugin-host.workspace = true
 deckly-trust.workspace = true
 serde.workspace = true

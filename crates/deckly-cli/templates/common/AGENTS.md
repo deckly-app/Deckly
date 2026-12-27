@@ -55,6 +55,24 @@ Wayland from the first version, without waiting to be asked.
   use "unsupported" when the system lacks the feature, not because the code
   for it is more work.
 
+## How it looks
+
+The rules: https://deckly-app.github.io/Deckly/guide/look.html
+
+- Keys are transparent, also for errors and results. Fill the background
+  only when the colour says something or the user chose it.
+- One value or picture, large, and at most one short line with it.
+- Icons are SVGs of one object that is clear at 32 pixels without the
+  plugin's name: two to four colours, no stars, glows or tiny details. Draw
+  two or three variants, look at each small and large, and let the user
+  choose.
+- What the user looks up by name (a city, a song) is a search field,
+  `form.search`, never a text field with a list and a refresh button.
+- Settings few people need go in a closed section, "Advanced".
+- `README.md` stays one screen: the banner, one sentence, a picture of the
+  keys, how to use it, licence. Everything else goes to `docs/`. Make the
+  pictures yourself with `deckly-cli screenshot` and look at them.
+
 ## Writing actions
 
 - All key events of the plugin run one after another on one thread. Never

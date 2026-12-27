@@ -85,9 +85,15 @@ Nothing here is public.
    yourself: on which systems it was tried, what it costs, and whether they
    may give others each image. Find the declared access in the code and
    dependencies, and show it to them.
-5. `deckly-cli validate --marketplace`. Report errors, warnings and what was
+5. README and pictures. Make them yourself: write
+   `marketplace/pictures.json`, run `deckly-cli screenshot`, open each picture
+   and look at it. The README is one screen: banner, one sentence, the picture,
+   how to use it, licence and sources. Everything else goes to `docs/`. The
+   page <https://deckly-app.github.io/Deckly/publish/pictures.html> has the
+   file and the order. Show the user the pictures and the icon before you go on.
+6. `deckly-cli validate --marketplace`. Report errors, warnings and what was
    not checked separately.
-6. Commit locally.
+7. Commit locally.
 
 ## 3. Release: stops A and B
 

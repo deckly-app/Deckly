@@ -86,6 +86,7 @@ fn create_yes_makes_a_project_that_tests_builds_validates_and_packs() {
         "assets/plugin.svg",
         "assets/counter.svg",
         "README.md",
+        "docs/development.md",
         "LICENSE",
         ".gitignore",
         "AGENTS.md",
@@ -292,7 +293,8 @@ fn listing() -> serde_json::Value {
         "deckly":{"min":"0.0.4"},"changelog":"","paid_services":[],"access":[],
         "support_url":"https://example.org/help",
         "packages":[{"targets":[target]}],
-        "media":{"icon":{"file":"icon.png","redistributable":true}}
+        "media":{"icon":{"file":"icon.png","redistributable":true},
+            "screenshots":[{"file":"icon.png","redistributable":true}]}
     })
 }
 
@@ -352,13 +354,16 @@ fn marketplace_checks_media_before_reporting_local_success() {
     std::fs::write(&icon, &bytes).unwrap();
     let report = preflight(&project, &config, 0);
     for expected in [
-        "warning:",
-        "screenshots",
         "requires a published release",
         "Local Marketplace checks passed",
     ] {
         assert!(report.contains(expected), "{report}");
     }
+    let mut unseen = listing();
+    unseen["media"]["screenshots"] = serde_json::json!([]);
+    std::fs::write(&file, unseen.to_string()).unwrap();
+    let report = preflight(&project, &config, 1);
+    assert!(report.contains("deckly-cli screenshot"), "{report}");
     let mut foreign = listing();
     let host = deckly_plugin_protocol::current_target();
     let other = if host == "aarch64-apple-darwin" {

@@ -266,7 +266,7 @@ fn small(image: &RgbaImage) -> RgbaImage {
     if out == side {
         return square;
     }
-    crate::render::premultiply(&mut square);
+    deckly_draw::premultiply(&mut square);
     let mut resized = imageops::resize(&square, out, out, imageops::FilterType::Triangle);
     for px in resized.pixels_mut() {
         let a = u32::from(px.0[3]);

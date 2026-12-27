@@ -9,7 +9,6 @@ use crate::actions;
 use crate::app_picker::{self, Picker};
 use crate::backup;
 use crate::cropper::{Cropper, Purpose};
-use crate::fonts;
 use crate::image_editor::{self, Editor, ImageChoice, Mode, Selection};
 use crate::logo;
 use crate::marketplace::{Updates, clean, last_checked, missing_plugins};
@@ -3206,7 +3205,7 @@ impl TypeAhead {
 /// stays chosen and says so.
 fn font_menu(ui: &mut Ui, rect: Rect, family: &mut String) {
     let ctx = ui.ctx().clone();
-    let families = fonts::families(move || ctx.request_repaint());
+    let families = deckly_draw::fonts::families(move || ctx.request_repaint());
     let missing = !family.is_empty()
         && families
             .as_ref()
