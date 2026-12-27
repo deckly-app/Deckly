@@ -45,6 +45,16 @@ Planned features, chosen by the project owner on 2026-11-02.
 - [ ] Play Audio
 - [ ] Soundboard
 
+## Plugins
+
+- [ ] Shorten and restyle the warning that another copy of a plugin may not
+      use the saved settings. Today it is a wall of text above the form.
+      Chosen by the project owner on 2026-12-27; the look is still to be
+      decided together. Starting point:
+      "This is a different copy of Weather. Allow it to use your saved key
+      settings?" with **Allow** and **More…**, which holds the details about
+      logins, secrets and shared settings. The protection itself stays.
+
 ## Input and editing
 
 Chosen by the project owner on 2026-11-14.
