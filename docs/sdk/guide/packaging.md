@@ -98,7 +98,8 @@ The result lists every program:
 The files must be the same plugin and version, built from the same code.
 The workflow that `deckly-cli create` writes,
 `.github/workflows/release.yml`, does all of this when a `v*` tag is
-pushed and attaches the joined file to the GitHub release.
+pushed and attaches the joined file to the GitHub release. That is public:
+see [Make a release](../publish/release.md).
 
 Deckly starts the program for its own target. When the exact target is
 missing, it takes one for the same processor and system, so a `musl` build
@@ -119,14 +120,20 @@ from the project (its `.git`, `.env` or logs) can end up in it.
 - **Add File…** in the Plugins tab installs a `.decklyPlugin` file (or a
   Stream Deck plugin file), and so does dropping the file on the window.
   Deckly unpacks it into its [plugins folder](../reference/folders.md) and
-  starts it. A newer file replaces the installed copy and restarts the
-  plugin.
+  starts it. When replacing a plugin, Deckly keeps the previous copy until
+  the new one answers the startup message (the SDK does this automatically).
+  If startup fails or Deckly quits before then, Deckly restores the previous
+  copy without rewriting key assignments or settings. If it cannot restore
+  the files, the plugin stays stopped. Fix the file permissions or free up
+  space, then choose **Restart** to retry. A linked development plugin keeps
+  running instead of starting the installed copy.
 - **Add Folder…** installs a plugin folder the same way.
 - **Restart** in a plugin's right-click menu restarts it, and **Uninstall**
   removes it.
 
-A plugin catalog inside Deckly is planned. Until then, share the
-`.decklyPlugin` file, for example attached to a GitHub release.
+A Marketplace inside Deckly is being built and is not open yet. Until then,
+share the `.decklyPlugin` file, for example attached to a GitHub release. See
+[Publish a plugin](../publish/overview.md).
 
 ## While developing
 

@@ -76,6 +76,9 @@ pub mod prelude {
 /// Lists the options of a dynamic choice in the plugin-wide form.
 pub type ChoicesHandler =
     Arc<dyn Fn(&str, &Globals) -> std::result::Result<Vec<Choice>, String> + Send + Sync>;
+/// Finds the results of a search field in the plugin-wide form.
+pub type SearchHandler =
+    Arc<dyn Fn(&str, &str, &Globals) -> std::result::Result<Vec<Choice>, String> + Send + Sync>;
 /// Answers a button of the plugin-wide form.
 pub type ButtonHandler = Arc<dyn Fn(&str, &Globals) + Send + Sync>;
 /// Hears that the global settings changed.
@@ -168,12 +171,29 @@ pub trait Action: Default + Send + 'static {
     /// asked each time a key's form opens. Runs on a thread of its own, so
     /// a slow answer does not hold up key presses; Deckly stops waiting
     /// after a few seconds and offers a retry. An error is shown to the user.
+    ///
+    /// A [`search`](form::Form::search) field asks this too, to show the
+    /// label of its saved value: answer with that one option. Without an
+    /// answer Deckly shows the value itself.
     fn choices(
         field: &str,
         _settings: &Self::Settings,
         _globals: &Globals,
     ) -> std::result::Result<Vec<Choice>, String> {
         Err(format!("no options for {field}"))
+    }
+
+    /// What a [`search`](form::Form::search) field finds for `query`, best
+    /// first, asked while the user types. Runs where
+    /// [`choices`](Self::choices) does. An empty list shows as "Nothing
+    /// found"; an error is shown to the user.
+    fn search(
+        field: &str,
+        _query: &str,
+        _settings: &Self::Settings,
+        _globals: &Globals,
+    ) -> std::result::Result<Vec<Choice>, String> {
+        Err(format!("no search for {field}"))
     }
 
     /// The user pressed a button in the key's form. The key may be in the
@@ -245,6 +265,7 @@ pub struct Plugin {
     /// Mistakes found while adding actions, reported by [`Plugin::check`].
     problems: Vec<String>,
     pub(crate) on_choices: Option<ChoicesHandler>,
+    pub(crate) on_search: Option<SearchHandler>,
     pub(crate) on_button: Option<ButtonHandler>,
     pub(crate) on_globals: Option<GlobalsHandler>,
     pub(crate) on_start: Option<StartHandler>,
@@ -266,6 +287,7 @@ impl Plugin {
             makers: Vec::new(),
             problems: Vec::new(),
             on_choices: None,
+            on_search: None,
             on_button: None,
             on_globals: None,
             on_start: None,
@@ -350,6 +372,19 @@ impl Plugin {
         + 'static,
     ) -> Self {
         self.on_choices = Some(Arc::new(handler));
+        self
+    }
+
+    /// Finds the results of a search field in the plugin-wide form, given
+    /// the field and what is typed, like [`Action::search`].
+    pub fn on_search(
+        mut self,
+        handler: impl Fn(&str, &str, &Globals) -> std::result::Result<Vec<Choice>, String>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.on_search = Some(Arc::new(handler));
         self
     }
 
@@ -487,6 +522,7 @@ mod book {
         GettingStarted = "getting-started.md",
         Actions = "guide/actions.md",
         Drawing = "guide/drawing.md",
+        Look = "guide/look.md",
         Timers = "guide/timers.md",
         SharedState = "guide/shared-state.md",
         Settings = "guide/settings.md",
@@ -495,11 +531,21 @@ mod book {
         Testing = "guide/testing.md",
         Packaging = "guide/packaging.md",
         Troubleshooting = "guide/troubleshooting.md",
+        PublishOverview = "publish/overview.md",
+        PublishPictures = "publish/pictures.md",
+        PublishListing = "publish/listing.md",
+        PublishRelease = "publish/release.md",
+        PublishSubmit = "publish/submit.md",
+        PublishAfter = "publish/after.md",
+        PublishMigrate = "publish/migrate.md",
+        PublishExamples = "publish/examples.md",
+        PublishProblems = "publish/problems.md",
         Manifest = "reference/manifest.md",
         FormFields = "reference/form-fields.md",
         Limits = "reference/limits.md",
         Folders = "reference/folders.md",
         Cli = "reference/cli.md",
+        CliUnreleased = "reference/cli-unreleased.md",
         Protocol = "reference/protocol.md",
         Api = "reference/api.md",
         StreamDeckPlugins = "stream-deck-plugins.md",

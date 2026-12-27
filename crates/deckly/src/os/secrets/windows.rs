@@ -9,7 +9,7 @@ use super::Name;
 use windows::Win32::Foundation::ERROR_NOT_FOUND;
 use windows::Win32::Security::Credentials::{
     CRED_FLAGS, CRED_MAX_CREDENTIAL_BLOB_SIZE, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC,
-    CREDENTIALW, CredDeleteW, CredFree, CredReadW, CredWriteW,
+    CREDENTIALW, CredDeleteW, CredEnumerateW, CredFree, CredReadW, CredWriteW,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 
@@ -96,4 +96,35 @@ pub fn delete(name: Name<'_>) -> Result<(), String> {
         Err(e) if not_found(&e) => Ok(()),
         Err(e) => Err(format!("Credential Manager failed: {e}")),
     }
+}
+
+pub fn list(plugin: &str) -> Result<Vec<String>, String> {
+    let prefix = Name { plugin, id: "" }.target();
+    let filter = HSTRING::from(format!("{prefix}*"));
+    let mut count = 0u32;
+    let mut found: *mut *mut CREDENTIALW = std::ptr::null_mut();
+    // SAFETY: `filter` is a NUL-terminated wide string that outlives the
+    // call; `count` and `found` are valid places for what is returned.
+    match unsafe { CredEnumerateW(&filter, None, &mut count, &mut found) } {
+        Ok(()) => {}
+        Err(e) if not_found(&e) => return Ok(Vec::new()),
+        Err(e) => return Err(format!("Credential Manager failed: {e}")),
+    }
+    if found.is_null() {
+        return Ok(Vec::new());
+    }
+    // SAFETY: CredEnumerateW succeeded, so `found` points to `count` pointers
+    // to credentials that stay valid until the one CredFree for all of them;
+    // each name is a NUL-terminated wide string, copied before that.
+    let names: Vec<String> = unsafe {
+        let names = std::slice::from_raw_parts(found, count as usize)
+            .iter()
+            .filter(|c| !c.is_null() && !(***c).TargetName.is_null())
+            .filter_map(|c| (**c).TargetName.to_string().ok())
+            .collect();
+        CredFree(found.cast());
+        names
+    };
+    let ids = names.iter().filter_map(|n| n.strip_prefix(&prefix));
+    Ok(ids.map(str::to_owned).collect())
 }

@@ -23,7 +23,7 @@ pub struct Form {
 ///
 /// | Kind | Value |
 /// | --- | --- |
-/// | `text`, `secret`, `choice`, `file`, `folder` | a string |
+/// | `text`, `secret`, `choice`, `search`, `file`, `folder` | a string |
 /// | `number`, `slider` | a number |
 /// | `checkbox` | `true` or `false` |
 /// | `color` | `"#rrggbb"` |
@@ -42,6 +42,9 @@ pub enum FieldKind {
     Slider,
     Checkbox,
     Choice,
+    /// One option of a list too long to show, found by typing: the plugin
+    /// answers what is typed (`get_choices` with a `query`).
+    Search,
     File,
     Folder,
     Color,
@@ -104,7 +107,8 @@ pub struct Field {
     /// Whole numbers only.
     #[serde(default, skip_serializing_if = "is_false")]
     pub integer: bool,
-    /// Text and secret length, in characters.
+    /// Text and secret length, in characters; for a search, how much must
+    /// and can be typed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_length: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -119,6 +123,9 @@ pub struct Field {
     /// (`get_choices`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub dynamic: bool,
+    /// A section whose fields stay hidden until the user opens it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub collapsed: bool,
     /// File name extensions a file field offers, without the dot.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extensions: Vec<String>,
@@ -279,6 +286,7 @@ impl Field {
                 }
                 Ok(())
             }
+            FieldKind::Search => value.as_str().map(drop).ok_or("Choose a result.".into()),
             FieldKind::Color => {
                 let s = value.as_str().ok_or("Choose a colour.")?;
                 Color::try_from(s.to_owned())

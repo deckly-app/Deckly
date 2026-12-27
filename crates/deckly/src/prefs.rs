@@ -9,9 +9,9 @@ use crate::actions;
 use crate::app_picker::{self, Picker};
 use crate::backup;
 use crate::cropper::{Cropper, Purpose};
-use crate::fonts;
 use crate::image_editor::{self, Editor, ImageChoice, Mode, Selection};
 use crate::logo;
+use crate::marketplace::{Updates, clean, last_checked, missing_plugins};
 use crate::os::autostart;
 use crate::plugins;
 use crate::render::{self, Live, Renderer};
@@ -43,7 +43,12 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 
-const SIZE: Vec2 = vec2(740.0, 489.0);
+const SIZE: Vec2 = vec2(740.0, 541.0);
+/// The rows about plugin updates, which the official app does not have; what
+/// is below them has the measured places, moved down by this much.
+const PLUGIN_ROWS: f32 = 52.0;
+/// One more of them, and as much more height, where there is a Marketplace.
+const MARKETPLACE_ROW: f32 = 25.0;
 const ADVANCED_SIZE: Vec2 = vec2(400.0, 200.0);
 const STRIP_HEIGHT: f32 = 35.0;
 const APP_ICON_SIZE: f32 = 18.0;
@@ -83,10 +88,13 @@ pub struct Env<'a> {
     pub kind: DeviceKind,
     pub host: Option<&'a Host>,
     pub updater: &'a Updater,
+    pub plugin_updates: &'a Updates,
     pub video_setup: &'a mut crate::video_setup::VideoSetup,
 }
 
 pub struct Preferences {
+    /// The user wants to see which plugins an import or restore lacks.
+    pub find_missing: bool,
     open: bool,
     tab: Tab,
     /// Device shown on the Devices tab.
@@ -315,6 +323,7 @@ impl Preferences {
             style: None,
             autostart: None,
             official: None,
+            find_missing: false,
             job: SharedJob::default(),
             import_profiles: true,
             import_plugins: true,
@@ -376,11 +385,12 @@ impl Preferences {
             self.job_dialog(ctx, env);
             return;
         }
+        let size = SIZE + vec2(0.0, marketplace_row(env.plugin_updates));
         let builder = egui::ViewportBuilder::default()
             .with_title("Preferences - Deckly")
             .with_icon(logo::window_icon())
-            .with_inner_size(SIZE)
-            .with_min_inner_size(SIZE)
+            .with_inner_size(size)
+            .with_min_inner_size(size)
             .with_resizable(false)
             .with_maximize_button(false)
             .with_minimize_button(false);
@@ -588,6 +598,8 @@ impl Preferences {
         label(ui, o, 61.0, 30.0, "Version:");
         value(ui, o, VALUE_X, 61.0, 30.0, env!("CARGO_PKG_VERSION"));
         self.updates(ui, o, env);
+        plugin_updates(ui, o, env.plugin_updates);
+        let o = o + vec2(0.0, PLUGIN_ROWS + marketplace_row(env.plugin_updates));
 
         label(ui, o, 91.0, 22.0, "Startup:");
         self.startup(ui, o, env);
@@ -934,9 +946,15 @@ impl Preferences {
         };
         let (state, host) = (env.state.clone(), env.host.cloned());
         let runtime = env.runtime.clone();
-        transfer::start(&self.job, ctx, "Restoring the backup", move |progress| {
-            let done = backup::restore(&path, &state, host.as_ref(), &runtime, progress);
-            finished("Restore failed", done)
+        transfer::start(&self.job, ctx, "Reading the backup", move |progress| {
+            match backup::open(&path) {
+                // Without plugins there is nothing to ask.
+                Ok(backup) if backup.plugins.is_empty() || host.is_none() => {
+                    restore(backup, true, &state, host.as_ref(), &runtime, progress)
+                }
+                Ok(backup) => Job::Restore(Box::new(backup)),
+                Err(e) => finished("Restore failed", Err(e)),
+            }
         });
     }
 
@@ -966,6 +984,8 @@ impl Preferences {
     fn job_dialog(&mut self, ctx: &egui::Context, env: &Env<'_>) {
         let mut close = false;
         let mut import = false;
+        let mut find = false;
+        let mut with_plugins = None;
         let job = self.job.clone();
         let mut job = match job.lock() {
             Ok(job) => job,
@@ -1015,6 +1035,11 @@ impl Preferences {
                     if ready > 0 {
                         let text = transfer::count(ready, "plugin");
                         ui.checkbox(&mut self.import_plugins, text);
+                        let ready = scan.plugins.iter().filter(|p| p.kind == PluginKind::Ready);
+                        let names: Vec<String> = ready.map(|p| clean(&p.name)).collect();
+                        egui::ScrollArea::vertical()
+                            .max_height(80.0)
+                            .show(ui, |ui| ui.small(names.join(", ")));
                     }
                     let installed = scan.count(PluginKind::Installed);
                     if installed > 0 {
@@ -1040,6 +1065,12 @@ impl Preferences {
                     });
                 });
             }
+            Job::Restore(backup) => match restore_question(ctx, &backup.plugins, env.host) {
+                Some(Restore::Cancel) => close = true,
+                Some(Restore::All) => with_plugins = Some(true),
+                Some(Restore::WithoutPlugins) => with_plugins = Some(false),
+                None => {}
+            },
             Job::Done(summary) => {
                 egui::Modal::new(egui::Id::new("job-done")).show(ctx, |ui| {
                     ui.set_width(520.0);
@@ -1053,14 +1084,36 @@ impl Preferences {
                                 ui.add_space(4.0);
                             }
                         });
+                    let missing = missing_plugins(env.state, env.host, &summary.profiles);
+                    if missing > 0 {
+                        ui.add_space(4.0);
+                        ui.label(missing_text(missing));
+                    }
                     ui.add_space(12.0);
-                    close = ui.button("OK").clicked();
+                    ui.horizontal(|ui| {
+                        close = ui.button("OK").clicked();
+                        find = missing > 0 && ui.button(FIND_MISSING).clicked();
+                    });
                 });
             }
-            Job::Imported(outcome) => close = import_result(ctx, outcome),
+            Job::Imported(outcome) => {
+                let missing = missing_plugins(env.state, env.host, &outcome.profiles);
+                (close, find) = import_result(ctx, outcome, missing);
+            }
         }
-        if close {
+        self.find_missing |= find;
+        if close || find {
             *job = Job::Idle;
+        } else if let Some(plugins) = with_plugins {
+            let taken = std::mem::take(&mut *job);
+            drop(job);
+            if let Job::Restore(backup) = taken {
+                let (state, host) = (env.state.clone(), env.host.cloned());
+                let runtime = env.runtime.clone();
+                transfer::start(&self.job, ctx, "Restoring the backup", move |progress| {
+                    restore(*backup, plugins, &state, host.as_ref(), &runtime, progress)
+                });
+            }
         } else if import {
             let taken = std::mem::take(&mut *job);
             drop(job);
@@ -1987,6 +2040,7 @@ impl Preferences {
                         Summary {
                             title: "Profile duplicated".into(),
                             lines: vec![format!("Created \"{name}\".")],
+                            ..Summary::default()
                         }
                     });
                     finished("Duplicate failed", result)
@@ -2363,10 +2417,89 @@ fn set_global_wallpaper(env: &mut Env<'_>, wallpaper: Option<Wallpaper>, save: b
     let _ = env.runtime.send(Msg::Settings);
 }
 
+fn restore(
+    backup: backup::Backup,
+    plugins: bool,
+    state: &Shared,
+    host: Option<&Host>,
+    runtime: &Sender<Msg>,
+    progress: &transfer::Progress,
+) -> Job {
+    let done = backup::restore(backup, plugins, state, host, runtime, progress);
+    finished("Restore failed", done)
+}
+
+/// What the user wants of a backup that has plugins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Restore {
+    Cancel,
+    WithoutPlugins,
+    All,
+}
+
+/// Names the plugins in a backup before any of them is installed.
+fn restore_question(
+    ctx: &egui::Context,
+    plugins: &[backup::Packed],
+    host: Option<&Host>,
+) -> Option<Restore> {
+    let installed = host.map(Host::plugins).unwrap_or_default();
+    let mut answer = None;
+    egui::Modal::new(egui::Id::new("job-restore")).show(ctx, |ui| {
+        ui.set_width(460.0);
+        ui.heading(format!(
+            "Install {} from the backup?",
+            transfer::count(plugins.len(), "plugin")
+        ));
+        ui.add_space(8.0);
+        ui.label(
+            "Plugins are programs and run with all the rights of your user account. Install \
+             these only if you trust the file and where it comes from.",
+        );
+        ui.add_space(8.0);
+        egui::ScrollArea::vertical()
+            .max_height(220.0)
+            .show(ui, |ui| {
+                for plugin in plugins {
+                    ui.label(format!("{} {}", plugin.name, plugin.version).trim_end());
+                    let here = installed.iter().find(|p| p.id == plugin.id);
+                    ui.small(match here.map(|p| &p.manifest) {
+                        Some(Some(m)) => {
+                            format!("{}, replaces version {}", plugin.id, clean(&m.version))
+                        }
+                        Some(None) => format!("{}, replaces the installed copy", plugin.id),
+                        None => plugin.id.clone(),
+                    });
+                    ui.add_space(4.0);
+                }
+            });
+        ui.add_space(8.0);
+        ui.label(
+            "Profiles, key pictures and settings are restored either way. Keys of a plugin \
+             that is not installed stay as they are.",
+        );
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            let buttons = [
+                ("Cancel", Restore::Cancel),
+                ("Restore Without Plugins", Restore::WithoutPlugins),
+                ("Restore and Install Plugins", Restore::All),
+            ];
+            for (label, choice) in buttons {
+                if ui.button(label).clicked() {
+                    answer = Some(choice);
+                }
+            }
+        });
+    });
+    answer
+}
+
 fn finished(failed: &str, result: Result<Summary, String>) -> Job {
     Job::Done(result.unwrap_or_else(|e| Summary {
         title: failed.to_owned(),
         lines: vec![e],
+        ..Summary::default()
     }))
 }
 
@@ -2445,7 +2578,16 @@ fn welcome(ctx: &egui::Context, logo: &TextureHandle, totals: &[(String, String)
 
 /// The window after an import: how much came across, then what did not and
 /// what to do about it. Returns whether the user closed it.
-fn import_result(ctx: &egui::Context, outcome: &Outcome) -> bool {
+const FIND_MISSING: &str = "Find missing plugins…";
+
+fn missing_text(missing: usize) -> String {
+    let plugins = transfer::count(missing, "plugin");
+    format!("The keys use {plugins} that this computer does not have. They stay as they are.")
+}
+
+/// `missing`: how many plugins its keys wait for. Returns whether the window
+/// was closed, and whether the user wants to look for those.
+fn import_result(ctx: &egui::Context, outcome: &Outcome, missing: usize) -> (bool, bool) {
     let (glyph, color, title, lead) = match outcome.sections.iter().map(|s| s.tone).min() {
         Some(Tone::Problem) => (
             icon::WARNING_CIRCLE,
@@ -2459,6 +2601,12 @@ fn import_result(ctx: &egui::Context, outcome: &Outcome) -> bool {
             "Import finished",
             "Almost there, a few things still need you.",
         ),
+        _ if missing > 0 => (
+            icon::CHECK_CIRCLE,
+            SUCCESS,
+            "Import finished",
+            "Almost there, some keys wait for their plugins.",
+        ),
         _ => (
             icon::CHECK_CIRCLE,
             SUCCESS,
@@ -2466,7 +2614,7 @@ fn import_result(ctx: &egui::Context, outcome: &Outcome) -> bool {
             "Everything came across and is ready to use.",
         ),
     };
-    let mut close = false;
+    let (mut close, mut find) = (false, false);
     egui::Modal::new(egui::Id::new("job-imported"))
         .frame(card())
         .show(ctx, |ui| {
@@ -2483,7 +2631,8 @@ fn import_result(ctx: &egui::Context, outcome: &Outcome) -> bool {
             if !outcome.sections.is_empty() {
                 ui.add_space(12.0);
                 // Room for the rest of the window, however it is resized.
-                let height = (ui.ctx().content_rect().height() - 262.0).max(120.0);
+                let below = if missing > 0 { 292.0 } else { 262.0 };
+                let height = (ui.ctx().content_rect().height() - below).max(120.0);
                 egui::ScrollArea::vertical()
                     .max_height(height)
                     .show(ui, |ui| {
@@ -2493,14 +2642,19 @@ fn import_result(ctx: &egui::Context, outcome: &Outcome) -> bool {
                         }
                     });
             }
+            if missing > 0 {
+                ui.add_space(12.0);
+                ui.label(RichText::new(missing_text(missing)).color(TEXT_DIM));
+            }
             ui.add_space(14.0);
             let row = vec2(ui.available_width(), 32.0);
             let right = egui::Layout::right_to_left(egui::Align::Center);
             ui.allocate_ui_with_layout(row, right, |ui| {
                 close = ui.add(primary("Done", 96.0)).clicked();
+                find = missing > 0 && ui.button(FIND_MISSING).clicked();
             });
         });
-    close
+    (close, find)
 }
 
 fn import_totals(ui: &mut Ui, totals: &[(String, String)]) {
@@ -2548,8 +2702,12 @@ fn import_section(ui: &mut Ui, section: &Section) {
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                        for (name, keys) in &section.names {
+                        for (name, keys) in section.names.iter().take(MAX_NAMES) {
                             name_chip(ui, name, *keys);
+                        }
+                        let more = section.names.len().saturating_sub(MAX_NAMES);
+                        if more > 0 {
+                            ui.label(format!("and {more} more"));
                         }
                     });
                 }
@@ -2558,10 +2716,13 @@ fn import_section(ui: &mut Ui, section: &Section) {
     });
 }
 
+/// Names shown of one kind; a profile can hold any number.
+const MAX_NAMES: usize = 200;
+
 /// A plugin or action name, with the keys it concerns when there are any.
 fn name_chip(ui: &mut Ui, name: &str, keys: usize) {
     // Names come from plugin manifests and can be any length.
-    let name: String = name.chars().take(48).collect();
+    let name = clean(&name.chars().take(48).collect::<String>()).replace(char::is_control, " ");
     let painter = ui.painter();
     let name = painter.layout_no_wrap(name, font(13.0), TEXT);
     let keys = (keys > 0)
@@ -3044,7 +3205,7 @@ impl TypeAhead {
 /// stays chosen and says so.
 fn font_menu(ui: &mut Ui, rect: Rect, family: &mut String) {
     let ctx = ui.ctx().clone();
-    let families = fonts::families(move || ctx.request_repaint());
+    let families = deckly_draw::fonts::families(move || ctx.request_repaint());
     let missing = !family.is_empty()
         && families
             .as_ref()
@@ -3178,6 +3339,86 @@ fn at(o: Pos2, x: f32, y: f32, w: f32, h: f32) -> Rect {
 }
 
 /// A form label, right-aligned in the label column.
+fn marketplace_row(updates: &Updates) -> f32 {
+    updates.source().map_or(0.0, |_| MARKETPLACE_ROW)
+}
+
+/// Check now, what happens by itself, the cache of the Marketplace, and when
+/// updates were last looked for.
+pub(crate) fn plugin_updates(ui: &mut Ui, o: Pos2, updates: &Updates) {
+    label(ui, o, 91.0, 30.0, "Plugin Updates:");
+    if updates.source().is_none() {
+        let text = "This version of Deckly has no Marketplace to get them from.";
+        value_dim(ui, o, VALUE_X, 98.0, 470.0, text);
+        return;
+    }
+    let checking = updates.checking();
+    let text = if checking { "Checking…" } else { "Check Now" };
+    let rect = at(o, VALUE_X, 95.0, 100.0, 22.0);
+    if ui
+        .add_enabled_ui(!checking, |ui| button(ui, rect, text))
+        .inner
+        .on_hover_text("Read the Marketplace's catalog and count the newer versions")
+        .clicked()
+    {
+        updates.check_now();
+    }
+    let mut on = updates.enabled();
+    let r = at(o, VALUE_X + 116.0, 96.0, 250.0, 20.0);
+    if checkbox(ui, r, &mut on, "Look for plugin updates once a day")
+        .on_hover_text(
+            "Even when this is off, Deckly checks every few hours whether a plugin was revoked, \
+             to stop harmful ones",
+        )
+        .changed()
+    {
+        updates.set_enabled(on);
+    }
+    let rect = at(o, VALUE_X + 380.0, 95.0, 100.0, 22.0);
+    if button(ui, rect, "Clear Cache")
+        .on_hover_text(
+            "Delete the descriptions and pictures saved from the Marketplace. They are loaded \
+             again when they are shown. Your plugins, their settings and the list of revoked \
+             versions stay.",
+        )
+        .clicked()
+    {
+        updates.clear_cache();
+    }
+    let mut on = updates.notifies();
+    let r = at(o, VALUE_X, 121.0, 180.0, 20.0);
+    if checkbox(ui, r, &mut on, "Notify me about updates")
+        .on_hover_text(
+            "Shows a notice in Deckly's window once for each new version. The Plugins panel \
+             counts them in any case, and you always hear of a plugin that was revoked.",
+        )
+        .changed()
+    {
+        updates.set_notifies(on);
+    }
+    let mut on = updates.keeps_previous();
+    let r = at(o, VALUE_X + 200.0, 121.0, 250.0, 20.0);
+    if checkbox(ui, r, &mut on, "Keep the previous version")
+        .on_hover_text(
+            "After an update you can go back to the version before. When this is off, the next \
+             update of a plugin deletes that version once the new one works. If an update \
+             fails, the version before comes back in any case.",
+        )
+        .changed()
+    {
+        updates.set_keeps_previous(on);
+    }
+    let last = last_checked(updates);
+    let (text, color) = match updates.failed() {
+        true => (
+            format!("The Marketplace could not be read. {last}."),
+            WARNING,
+        ),
+        false => (format!("{last}. Deckly installs none by itself."), TEXT_DIM),
+    };
+    wrapped(ui, o, VALUE_X, 121.0 + MARKETPLACE_ROW, 500.0, &text, color);
+}
+
 fn label(ui: &Ui, o: Pos2, y: f32, h: f32, text: &str) {
     let r = at(o, LABEL_X, y, LABEL_WIDTH, h);
     ui.painter().text(
@@ -3355,6 +3596,10 @@ fn combo(ui: &mut Ui, rect: Rect, id: &str, selected: &str, items: impl FnOnce(&
 mod tests {
     use super::*;
 
+    fn no_updates(state: &Shared) -> Updates {
+        Updates::new(None, state.clone(), std::sync::Arc::new(|| {}))
+    }
+
     #[test]
     fn typing_jumps_to_font_names() {
         let names: Vec<String> = ["Adwaita Sans", "Arial", "Cantarell", "Inter", "Iosevka"]
@@ -3515,6 +3760,7 @@ mod tests {
                                     kind: DeviceKind::Mk2,
                                     host: None,
                                     updater: &Updater::new(None, std::sync::Arc::new(|| {})),
+                                    plugin_updates: &no_updates(&state),
                                     video_setup: &mut Default::default(),
                                 },
                             );
@@ -3595,6 +3841,7 @@ mod tests {
                         kind: DeviceKind::Mk2,
                         host: None,
                         updater: &Updater::new(None, std::sync::Arc::new(|| {})),
+                        plugin_updates: &no_updates(state),
                         video_setup: &mut Default::default(),
                     };
                     match tab {
@@ -3615,6 +3862,61 @@ mod tests {
     }
 
     #[test]
+    fn a_backup_names_its_plugins_before_it_installs_them() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let plugins: Vec<backup::Packed> = (0..3)
+            .map(|n| backup::Packed {
+                id: format!("com.example.p{n}"),
+                name: format!("Plugin {n}"),
+                version: "1.0".into(),
+            })
+            .collect();
+        let pass = |events| {
+            let mut answer = None;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SIZE)),
+                    events,
+                    ..Default::default()
+                },
+                |ui| answer = restore_question(ui.ctx(), &plugins, None),
+            );
+            output.textures_delta.clear();
+            (output.shapes, answer)
+        };
+        for (label, wanted) in [
+            ("Cancel", Restore::Cancel),
+            ("Restore Without Plugins", Restore::WithoutPlugins),
+            ("Restore and Install Plugins", Restore::All),
+        ] {
+            for _ in 0..3 {
+                assert_eq!(pass(vec![]).1, None);
+            }
+            let (shapes, _) = pass(vec![]);
+            for text in [
+                "Install 3 plugins from the backup?",
+                "Plugin 0 1.0",
+                "com.example.p2",
+                "all the rights of your user account",
+                "stay as they are",
+            ] {
+                assert!(says(&shapes, text), "{text}");
+            }
+            let at = text_rect(&shapes, label).center();
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            pass(vec![egui::Event::PointerMoved(at)]);
+            pass(vec![button(true)]);
+            assert_eq!(pass(vec![button(false)]).1, Some(wanted));
+        }
+    }
+
+    #[test]
     fn the_import_result_shows_what_came_across_and_what_is_left() {
         let ctx = egui::Context::default();
         crate::theme::apply(&ctx);
@@ -3627,6 +3929,7 @@ mod tests {
                 names: vec![("Discord".into(), 12)],
                 lines: vec!["Default Profile: not supported".into()],
             }],
+            ..Default::default()
         };
         let mut shapes = Vec::new();
         for _ in 0..3 {
@@ -3635,7 +3938,7 @@ mod tests {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SIZE)),
                     ..Default::default()
                 },
-                |ui| assert!(!import_result(ui.ctx(), &outcome)),
+                |ui| assert_eq!(import_result(ui.ctx(), &outcome, 2), (false, false)),
             );
             output.textures_delta.clear();
             shapes = output.shapes;
@@ -3649,6 +3952,8 @@ mod tests {
             "Default Profile: not supported",
             "Discord",
             "12 keys",
+            "use 2 plugins that this computer does not have",
+            "Find missing plugins",
             "Done",
         ] {
             assert!(says(&shapes, text), "{text}");

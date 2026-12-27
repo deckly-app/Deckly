@@ -18,6 +18,7 @@ const WAIT: Duration = Duration::from_secs(10);
 #[serde(default)]
 struct Light {
     room: String,
+    song: String,
     level: u8,
     presses: u32,
 }
@@ -44,6 +45,8 @@ impl Action for Lamp {
         form.section("Lamp");
         form.choice("room", "Room").dynamic().required();
         form.slider("level", "Level", 0..=100).default(50);
+        form.section("More").collapsed();
+        form.search("song", "Song").length(2..=40);
         form.button("blink", "Blink");
         form.button("count", "Count");
     }
@@ -69,8 +72,24 @@ impl Action for Lamp {
                 .collect()),
             "broken" => panic!("the handler broke"),
             "wordy" => Err("x".repeat(MAX_ERROR_CHARS * 2)),
+            "song" => Ok(vec![Choice::new(&settings.song, "The saved song")]),
             _ => Err(format!("no options for {field}")),
         }
+    }
+
+    fn search(
+        _field: &str,
+        query: &str,
+        settings: &Light,
+        _globals: &Globals,
+    ) -> Result<Vec<Choice>, String> {
+        if query == "slow" {
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        Ok(vec![Choice::new(
+            query,
+            format!("{query} in {}", settings.room),
+        )])
     }
 
     fn key_down(&mut self, key: &Key<Self>) {
@@ -104,12 +123,14 @@ fn plugin() -> Plugin {
                 .required();
             form.secret("token", "Token");
             form.choice("bridge", "Bridge").dynamic();
+            form.search("city", "City");
             form.button("pair", "Pair");
         })
         .on_choices(|field, _| match field {
             "bridge" => Ok(vec![Choice::new("b1", "Bridge 1")]),
             _ => Err("unknown".into()),
         })
+        .on_search(|field, query, _| Err(format!("{field}: no {query}")))
         .on_button(|button, globals| {
             if button == "pair" {
                 globals.update::<Bridge>(|b| b.token = "paired".into());
@@ -132,6 +153,8 @@ fn forms_go_into_the_manifest() {
             FieldKind::Section,
             FieldKind::Choice,
             FieldKind::Slider,
+            FieldKind::Section,
+            FieldKind::Search,
             FieldKind::Button,
             FieldKind::Button
         ]
@@ -230,6 +253,7 @@ fn a_slow_choice_does_not_hold_up_key_presses() {
     deck.send(&deckly_sdk::protocol::HostMessage::GetChoices {
         request: 99,
         field: "slow".into(),
+        query: None,
         key: Some(deckly_sdk::protocol::KeyInfo {
             context: "k1".into(),
             action: Lamp::ID.into(),
@@ -257,6 +281,34 @@ fn a_slow_choice_does_not_hold_up_key_presses() {
 }
 
 #[test]
+fn searches_answer_what_is_typed_and_skip_what_was_replaced() {
+    let mut deck = Harness::start(plugin());
+    deck.appear("k1", Lamp::ID, json!({"room": "hall", "song": "s1"}));
+    // Without a query: the saved value's label.
+    assert_eq!(
+        deck.choices("k1", "song", WAIT),
+        Ok(vec![Choice::new("s1", "The saved song")])
+    );
+    assert_eq!(
+        deck.search("k1", "song", "abba", WAIT),
+        Ok(vec![Choice::new("abba", "abba in hall")])
+    );
+    assert_eq!(
+        deck.plugin_search("city", "oslo", WAIT),
+        Err("city: no oslo".into())
+    );
+    for (request, query) in [(101, "slow"), (102, "ab"), (103, "abb"), (104, "abba")] {
+        deck.send(&deckly_sdk::protocol::HostMessage::GetChoices {
+            request,
+            field: "city".into(),
+            query: Some(query.into()),
+            key: None,
+        });
+    }
+    deck.finish().unwrap();
+}
+
+#[test]
 fn buttons_reach_shown_keys_editor_keys_and_the_plugin() {
     let mut deck = Harness::start(plugin());
     deck.appear("shown", Lamp::ID, json!({}));
@@ -273,7 +325,7 @@ fn buttons_reach_shown_keys_editor_keys_and_the_plugin() {
     deck.button("editor", "count");
     assert_eq!(
         deck.settings("editor", WAIT),
-        Some(json!({"room": "hall", "level": 0, "presses": 5}))
+        Some(json!({"room": "hall", "song": "", "level": 0, "presses": 5}))
     );
     // The editor-only key drew nothing.
     while let Some(m) = deck.recv(Duration::from_millis(300)) {
@@ -298,7 +350,12 @@ fn keys_hear_of_new_global_settings() {
     deck.appear("k1", Lamp::ID, json!({}));
     let before = GLOBALS_SEEN.load(Ordering::Relaxed);
     deck.set_globals(json!({"address": "bridge.local"}));
-    assert_eq!(deck.title("k1", WAIT).as_deref(), Some("bridge.local"));
+    // The answer to the plugin's first question, still empty, may come
+    // after the key did.
+    let first = deck.title("k1", WAIT);
+    let title = first.filter(|t| !t.is_empty());
+    let title = title.or_else(|| deck.title("k1", WAIT));
+    assert_eq!(title.as_deref(), Some("bridge.local"));
     assert!(GLOBALS_SEEN.load(Ordering::Relaxed) > before);
     deck.finish().unwrap();
 }

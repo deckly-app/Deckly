@@ -162,7 +162,9 @@ sits at the bottom. Registry value names `auto_launch_enabled` and
   (see [2026-11-04-title-fonts.md](2026-11-04-title-fonts.md)).
   The inspector gets a button that makes a key follow the global style again.
 - The General tab shows Deckly's version, the open-at-login switch, the
-  configuration folder and the unofficial notice.
+  configuration folder and the unofficial notice. Two rows below the version
+  are about updates of plugins from Deckly's Marketplace; the rows after them
+  keep their measured distances, 52 px further down.
 - "Start in tray at login" sits next to the open-at-login switch and is
   disabled while that is off; turning open-at-login off turns it off too. It
   adds `--start-in-tray` to the login entry: the `Run` value on Windows, a

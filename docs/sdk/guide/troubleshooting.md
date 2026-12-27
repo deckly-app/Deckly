@@ -36,6 +36,16 @@ them with `key.show_alert()` and a line in the log.
 Run `deckly-cli log -f` in the project to follow the log in a terminal;
 `deckly-cli dev` prints it as it grows.
 
+## Programs your plugin starts
+
+A program that your plugin starts can go on after the plugin has stopped.
+Windows does not let go of a folder that a program uses, and one that you
+start uses the plugin's folder at least as its working directory. So on
+Windows, Deckly ends what the plugin left running before it updates, rolls
+back or removes the plugin, or copies a linked one again. Start a program
+that has to go on with another working directory and the creation flag
+`CREATE_BREAKAWAY_FROM_JOB`.
+
 ## Check before Deckly
 
 `deckly-cli validate` builds the plugin, checks its folder as Deckly will,
@@ -43,6 +53,9 @@ and starts it once as Deckly does. Most of the problems below show up there
 first, with a plain explanation: a `println!`, slow work before the plugin
 answers, a plugin that does not stop when its input closes, a missing icon,
 an action id outside the plugin id.
+
+For problems with a release or a submission, see
+[When something fails](../publish/problems.md).
 
 ## Common problems
 
@@ -98,3 +111,33 @@ to see its manifest, and test it with the [harness](testing.md).
 **Keys are slow to react.**
 A handler is blocking the plugin's one event thread. Move slow work to a
 thread of its own; see [Timers and threads](timers.md#slow-work-on-another-thread).
+
+**A plugin runs, but its keys have no settings, and Deckly says that this is a
+different copy of the plugin.**
+Deckly gives what a plugin saved only to copies from where it was saved: a
+development link, a copy installed by hand, a changed copy you kept, or one
+Marketplace publisher. After you link a plugin you also installed (or the
+other way round), the new copy waits for you: choose **Allow**
+in the key's settings or in the plugin's settings, or **Allow Saved
+Settings** in its menu in the plugin list. It then gets the settings of its keys, and starts
+without secrets and global settings, which you enter again. The other copy's
+are kept for its return, except that a changed copy you kept never comes
+back: what it saved stays on disk, unused. Rebuilding a linked plugin, or
+installing a newer version by hand over one installed by hand, does not ask.
+
+**An installed plugin does not start: "its files changed since Deckly
+installed it".**
+Before each start, Deckly checks an installed plugin's manifest, program,
+settings pages and other code, and for a Marketplace plugin every file it
+came with. Logs, caches and data files a plugin writes do not matter, unless
+a Marketplace plugin overwrites a file it was shipped with: write to new
+files instead. Install the plugin again, or choose **Keep Changed Copy** in
+its menu; Deckly then asks before that copy gets the keys' settings. While
+you work on a plugin, link it with `deckly-cli dev` instead of editing the
+installed copy.
+
+**Every plugin is without its settings, and Deckly says `secret-access.json`
+cannot be used.**
+That file, in Deckly's data folder, says which copy of each plugin may use
+what the plugin saved. Close Deckly and delete the file; the copies that
+start next are allowed again.

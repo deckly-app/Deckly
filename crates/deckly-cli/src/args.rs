@@ -17,8 +17,12 @@ Commands:
   link            Show this plugin's folder to the local Deckly
   unlink [id]     Remove the link (this plugin's, or the plugin with that id)
   list            List the linked plugins
+  marketplace init  Prepare an optional local Marketplace listing
   validate        Check the plugin folder and start the plugin once
+  screenshot [file]  Make pictures of the plugin's keys for its README and listing
   pack            Validate, then make target/deckly/<id>-<version>-<target>.decklyPlugin
+  release [bump]  Preview a new version, then release it on your GitHub repository
+  publish         Preview a finished release, then submit it to the Marketplace
   log             Print the plugin's log (-f to follow it)
   doctor          Say what this computer has and lacks for making plugins
   help [command]  Show this, or a command's options
@@ -52,6 +56,64 @@ default. Without a terminal, missing answers are an error, never a prompt.
   --sdk-git <url>         Use deckly-sdk from a git repository (also DECKLY_SDK_GIT)
   --sdk-branch <branch>   The branch for --sdk-git
   --config-dir <folder>   Deckly's settings folder (also DECKLY_CONFIG_DIR)
+";
+
+const RELEASE_HELP: &str = "\
+deckly-cli release [patch|minor|major|current] [options]
+
+Prepares a version of your plugin and starts its GitHub release. It first
+checks the project, scans what would become public for likely secrets, and
+runs the tests and a build in a temporary checkout. Then it shows the new
+version, the file changes, and the files and history that become public.
+Until you approve, no project file, commit, tag or remote changes.
+
+After approval it commits the version and the release workflow, tags
+v<version> and pushes both. GitHub then builds the package for Linux, Windows
+and macOS and attaches it to the release. Nothing is submitted to the Deckly
+Marketplace.
+
+It uses your own git and gh logins (gh auth login) and never asks for a
+token. `current` releases the version that Cargo.toml has now, finishes an
+interrupted release, or says how a started one is doing.
+
+Without a terminal it asks nothing and changes nothing, unless a flag gives
+each approval that is needed.
+
+  --dry-run                       Check and preview, then stop
+  --repository <owner/name>       The name of the public repository to create
+                                  when there is none (default: <you>/<package>)
+  --approve-repository <owner/name>
+                                  Create this public repository and publish the
+                                  files and history in the preview
+  --approve-release <version>     Commit, tag and push this version
+  -p, --package <name>            The plugin's package, in a workspace with several
+";
+
+const PUBLISH_HELP: &str = "\
+deckly-cli publish [options]
+
+Proposes a release that is finished on GitHub to the Deckly Marketplace. Run
+`deckly-cli release` first; approving a release is not approving this.
+
+It takes the version in Cargo.toml, downloads its package from the GitHub
+release, checks it, and reads the listing (marketplace/) at the released
+commit. Files that are not in that commit are never used. Then it shows the
+exact record and images, the change since the last published version, and
+where they go. Until you approve, nothing changes on GitHub.
+
+After approval it pushes to one branch of your own fork of the registry and
+opens a pull request, or updates the one you have open for this plugin. All
+of that is public. A maintainer reviews it before anything is listed.
+
+It uses your gh login (gh auth login) and never asks for a token. If it is
+interrupted, run it again: it looks at what is there and continues.
+
+Without a terminal it asks nothing and changes nothing, unless the flag
+gives the approval.
+
+  --dry-run                       Check and preview, then stop
+  --approve-submission <version>  Submit this version, as in the preview
+  -p, --package <name>            The plugin's package, in a workspace with several
 ";
 
 const COMMON_HELP: &str = "
@@ -193,6 +255,54 @@ impl Default for CreateArgs {
     }
 }
 
+/// Which version `release` makes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bump {
+    Patch,
+    Minor,
+    Major,
+    /// The version `Cargo.toml` has now.
+    Current,
+}
+
+impl Bump {
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "patch" => Some(Bump::Patch),
+            "minor" => Some(Bump::Minor),
+            "major" => Some(Bump::Major),
+            "current" => Some(Bump::Current),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Bump::Patch => "patch",
+            Bump::Minor => "minor",
+            Bump::Major => "major",
+            Bump::Current => "current",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ReleaseArgs {
+    pub package: Option<String>,
+    pub bump: Option<Bump>,
+    pub repository: Option<String>,
+    pub approve_repository: Option<String>,
+    pub approve_release: Option<semver::Version>,
+    pub dry_run: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PublishArgs {
+    pub package: Option<String>,
+    pub approve_submission: Option<semver::Version>,
+    pub dry_run: bool,
+}
+
 #[derive(Debug)]
 pub enum Command {
     Help(String),
@@ -210,9 +320,17 @@ pub enum Command {
     },
     List(Common),
     Doctor(Common),
+    MarketplaceInit(Common),
+    Release(ReleaseArgs),
+    Publish(PublishArgs),
     Validate {
         common: Common,
         start: bool,
+        marketplace: bool,
+    },
+    Screenshot {
+        common: Common,
+        file: Option<PathBuf>,
     },
     Pack {
         common: Common,
@@ -229,6 +347,8 @@ pub enum Command {
 fn help_for(command: &str) -> Result<String, String> {
     let (usage, extra) = match command {
         "create" | "new" => return Ok(CREATE_HELP.to_owned()),
+        "release" => return Ok(RELEASE_HELP.to_owned()),
+        "publish" => return Ok(PUBLISH_HELP.to_owned()),
         "dev" => (
             "deckly-cli dev [options]\n\nBuilds the plugin, links it into Deckly and restarts it there; then\n\
              rebuilds and restarts it on every save of src/, assets/ or Cargo.toml,\n\
@@ -262,11 +382,17 @@ fn help_for(command: &str) -> Result<String, String> {
                     .to_owned(),
             );
         }
+        "marketplace" => {
+            return Ok("deckly-cli marketplace init [-p <package>]\n\n\
+                Create marketplace/listing.json and marketplace/media/ without replacing local work.\n\
+                Fill in the draft and run `deckly-cli validate --marketplace`. Nothing is published.\n".into());
+        }
         "validate" => (
             "deckly-cli validate [options]\n\nBuilds the plugin, checks its folder as Deckly will, then starts it once\n\
              as Deckly does: it must answer hello, and exit when its input closes.\n",
-            "  --no-start              Check the folder only\n",
+            "  --no-start              Skip the smoke start\n  --marketplace           Also check local Marketplace listing and PNGs\n",
         ),
+        "screenshot" => (crate::screenshot::HELP, ""),
         "pack" => (
             "deckly-cli pack [options]\n       deckly-cli pack --merge <file>... [-o <file>]\n\n\
              Builds with optimizations, validates, and makes one .decklyPlugin file in\n\
@@ -308,11 +434,18 @@ fn parse_inner(mut p: Parser) -> Result<Command, lexopt::Error> {
     if command == "create" || command == "new" {
         return parse_create(p);
     }
+    if command == "release" {
+        return parse_release(p);
+    }
+    if command == "publish" {
+        return parse_publish(p);
+    }
     help_for(&command).map_err(lexopt::Error::from)?;
     let mut common = Common::default();
     let mut positional: Option<String> = None;
     let (mut log, mut start, mut follow) = (true, true, false);
     let mut merge = Vec::new();
+    let mut marketplace = false;
     let mut merging = false;
     let mut out = None;
     while let Some(arg) = p.next()? {
@@ -326,14 +459,17 @@ fn parse_inner(mut p: Parser) -> Result<Command, lexopt::Error> {
             (_, Arg::Short('p') | Arg::Long("package")) => {
                 common.package = Some(string(p.value()?)?);
             }
-            (_, Arg::Long("release")) => common.release = true,
+            (_, Arg::Long("release")) if command != "marketplace" => common.release = true,
             ("dev", Arg::Long("no-log")) => log = false,
+            ("validate", Arg::Long("marketplace")) => marketplace = true,
             ("validate", Arg::Long("no-start")) => start = false,
             ("log", Arg::Short('f') | Arg::Long("follow")) => follow = true,
             ("pack", Arg::Long("merge")) => merging = true,
             ("pack", Arg::Short('o') | Arg::Long("output")) => out = Some(p.value()?.into()),
             ("pack", Arg::Value(v)) if merging => merge.push(PathBuf::from(v)),
-            ("unlink" | "log", Arg::Value(v)) if positional.is_none() => {
+            ("unlink" | "log" | "marketplace" | "screenshot", Arg::Value(v))
+                if positional.is_none() =>
+            {
                 positional = Some(string(v)?);
             }
             (_, other) => return Err(other.unexpected()),
@@ -343,6 +479,8 @@ fn parse_inner(mut p: Parser) -> Result<Command, lexopt::Error> {
         return Err("--merge needs two or more .decklyPlugin files".into());
     }
     Ok(match command.as_str() {
+        "marketplace" if positional.as_deref() == Some("init") => Command::MarketplaceInit(common),
+        "marketplace" => return Err("use `deckly-cli marketplace init`".into()),
         "dev" => Command::Dev { common, log },
         "build" => Command::Build(common),
         "link" => Command::Link(common),
@@ -352,7 +490,15 @@ fn parse_inner(mut p: Parser) -> Result<Command, lexopt::Error> {
         },
         "list" => Command::List(common),
         "doctor" => Command::Doctor(common),
-        "validate" => Command::Validate { common, start },
+        "validate" => Command::Validate {
+            common,
+            start,
+            marketplace,
+        },
+        "screenshot" => Command::Screenshot {
+            common,
+            file: positional.map(PathBuf::from),
+        },
         "pack" => Command::Pack { common, merge, out },
         _ => Command::Log {
             common,
@@ -360,6 +506,73 @@ fn parse_inner(mut p: Parser) -> Result<Command, lexopt::Error> {
             id: positional,
         },
     })
+}
+
+fn parse_release(mut p: Parser) -> Result<Command, lexopt::Error> {
+    let mut a = ReleaseArgs::default();
+    let repository = |v: OsString| {
+        let v = string(v)?;
+        if crate::repo::Slug::parse(&v).is_none() {
+            return Err(lexopt::Error::from(format!(
+                "a repository is given as <owner>/<name>, not {v:?}"
+            )));
+        }
+        Ok(v)
+    };
+    while let Some(arg) = p.next()? {
+        match arg {
+            Arg::Short('h') | Arg::Long("help") => {
+                return Ok(Command::Help(RELEASE_HELP.to_owned()));
+            }
+            Arg::Short('p') | Arg::Long("package") => a.package = Some(string(p.value()?)?),
+            Arg::Long("dry-run") => a.dry_run = true,
+            Arg::Long("repository") => a.repository = Some(repository(p.value()?)?),
+            Arg::Long("approve-repository") => {
+                a.approve_repository = Some(repository(p.value()?)?);
+            }
+            Arg::Long("approve-release") => {
+                a.approve_release = Some(approved("--approve-release", p.value()?)?);
+            }
+            Arg::Value(v) if a.bump.is_none() => {
+                let v = string(v)?;
+                a.bump = Some(Bump::parse(&v).ok_or_else(|| {
+                    lexopt::Error::from(format!(
+                        "release takes patch, minor, major or current, not {v:?}"
+                    ))
+                })?);
+            }
+            other => return Err(other.unexpected()),
+        }
+    }
+    Ok(Command::Release(a))
+}
+
+/// The version that an approval is for.
+fn approved(flag: &str, value: OsString) -> Result<semver::Version, lexopt::Error> {
+    let v = string(value)?;
+    semver::Version::parse(&v).map_err(|_| {
+        lexopt::Error::from(format!(
+            "{flag} takes the version in the preview, such as 0.0.2, not {v:?}"
+        ))
+    })
+}
+
+fn parse_publish(mut p: Parser) -> Result<Command, lexopt::Error> {
+    let mut a = PublishArgs::default();
+    while let Some(arg) = p.next()? {
+        match arg {
+            Arg::Short('h') | Arg::Long("help") => {
+                return Ok(Command::Help(PUBLISH_HELP.to_owned()));
+            }
+            Arg::Short('p') | Arg::Long("package") => a.package = Some(string(p.value()?)?),
+            Arg::Long("dry-run") => a.dry_run = true,
+            Arg::Long("approve-submission") => {
+                a.approve_submission = Some(approved("--approve-submission", p.value()?)?);
+            }
+            other => return Err(other.unexpected()),
+        }
+    }
+    Ok(Command::Publish(a))
 }
 
 fn parse_create(mut p: Parser) -> Result<Command, lexopt::Error> {
@@ -464,6 +677,51 @@ mod tests {
         assert!(
             matches!(parse_str(&["help", "dev"]), Ok(Command::Help(t)) if t.contains("--no-log"))
         );
+    }
+
+    #[test]
+    fn release_approvals_name_what_they_approve() {
+        let Ok(Command::Release(a)) = parse_str(&[
+            "release",
+            "minor",
+            "--approve-repository",
+            "ada/clock",
+            "--approve-release",
+            "0.1.0",
+        ]) else {
+            panic!("release");
+        };
+        assert_eq!(a.bump, Some(Bump::Minor));
+        assert_eq!(a.approve_repository.as_deref(), Some("ada/clock"));
+        assert_eq!(a.approve_release, Some(semver::Version::new(0, 1, 0)));
+        for wrong in [
+            &["release", "huge"][..],
+            &["release", "--yes"],
+            &["release", "--approve-release"],
+            &["release", "--approve-release", "patch"],
+            &["release", "--approve-repository", "clock"],
+            &["release", "patch", "minor"],
+        ] {
+            assert!(parse_str(wrong).is_err(), "{wrong:?}");
+        }
+    }
+
+    #[test]
+    fn a_submission_has_an_approval_of_its_own() {
+        let Ok(Command::Publish(a)) = parse_str(&["publish", "--approve-submission", "0.0.2"])
+        else {
+            panic!("publish");
+        };
+        assert_eq!(a.approve_submission, Some(semver::Version::new(0, 0, 2)));
+        for wrong in [
+            &["publish", "--approve-release", "0.0.2"][..],
+            &["publish", "--yes"],
+            &["publish", "0.0.2"],
+            &["publish", "--approve-submission", "latest"],
+            &["release", "patch", "--approve-submission", "0.0.2"],
+        ] {
+            assert!(parse_str(wrong).is_err(), "{wrong:?}");
+        }
     }
 
     #[test]

@@ -116,6 +116,12 @@ without administrator rights; remove Deckly in Settings > Apps. The builds
 are not code-signed, so Windows SmartScreen ("More info" > "Run anyway") and
 macOS Gatekeeper may warn before the first start.
 
+Links that start with `deckly:` open Deckly: a plugin's **Install in Deckly**
+button shows that plugin in the Marketplace, and nothing is installed until you
+press Install there. The installers set this up. A copy that you only unpacked
+does it at its first start, for your user, unless another program has these
+links already.
+
 Deckly asks GitHub once a day whether a new version is out (Preferences >
 General, next to the version; it can be turned off there). A new version is
 only offered: choose Update Now to download, install and restart in one
@@ -382,8 +388,8 @@ Deckly runs plugins written for the Stream Deck SDK unchanged, each as its
 own process. Install one from the Plugins tab ("Add File…" for a
 `.streamDeckPlugin` file or a `.zip` download that holds one or a
 `<plugin id>.sdPlugin` folder, "Add Folder…" for a `.sdPlugin` folder or
-a folder holding one) or drop the file or folder on the window. Plugin actions then appear in the
-Keys tab under the plugin's name.
+a folder holding one) or drop the file or folder on the window (not on
+Wayland). Plugin actions then appear in the Keys tab under the plugin's name.
 
 - Node.js plugins run on the Node.js major their manifest asks for: a
   matching `node` on `PATH`, else Deckly downloads the official build from

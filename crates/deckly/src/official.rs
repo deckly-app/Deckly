@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
 /// The official app's own actions start with this.
-const BUILT_IN: &str = "com.elgato.streamdeck.";
+pub const BUILT_IN: &str = "com.elgato.streamdeck.";
 /// The key code Qt uses for "no key"; it fills unused hotkey slots.
 const QT_NO_KEY: i64 = 0x01FF_FFFF;
 /// Letters of the 5-bit alphabet of folder names; the name ends in `Z`.

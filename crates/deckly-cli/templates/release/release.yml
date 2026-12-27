@@ -1,0 +1,62 @@
+# Written by `deckly-cli release`, which replaces this file when it prepares a
+# version. Keep steps of your own in another workflow.
+#
+# On a tag such as v0.0.1, Deckly's shared build tests and packs the plugin on
+# Linux, Windows and macOS and has GitHub sign where the package came from. It
+# is pinned to a full commit, as the Deckly Marketplace asks. Then the package
+# is attached to the GitHub release of that tag. Nothing is submitted to the
+# Marketplace.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  # To start it again for a tag: gh workflow run release.yml --ref v0.0.1
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  build:
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    uses: %%builder%%
+%%with%%
+  release:
+    name: Attach the package to the GitHub release
+    needs: build
+    if: needs.build.outputs.artifact-id != ''
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact-id }}
+          path: package
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Attach it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          ID: %%id%%
+        run: |
+          version=$(unzip -p package/plugin.decklyPlugin "$ID/deckly-plugin.json" | jq -r .version)
+          if [ "v$version" != "$TAG" ]; then
+            echo "::error::The package is version $version, but the tag is $TAG"
+            exit 1
+          fi
+          file="$ID-$version.decklyPlugin"
+          mv package/plugin.decklyPlugin "$file"
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            # Never replaces a package that is already there.
+            gh release upload "$TAG" "$file"
+          else
+            gh release create "$TAG" "$file" --verify-tag --title "$TAG" --generate-notes
+          fi

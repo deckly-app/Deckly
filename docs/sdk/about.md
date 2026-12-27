@@ -45,4 +45,9 @@ The Rust examples on these pages are tested:
   links between pages work, that every page is tested, that every code
   block names its language, and that copied examples match their source.
 
+- `cargo test -p deckly-cli` checks that every `deckly-cli` command and flag
+  on these pages exists, and that a page which names one that is not in the
+  published version links to [Not released yet](reference/cli-unreleased.md).
+  It also puts the example listing, record and workflow through the tool.
+
 Write short pages, code first, and keep one topic per page.
