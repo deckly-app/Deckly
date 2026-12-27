@@ -129,7 +129,7 @@ jobs:
       contents: read
       id-token: write
       attestations: write
-    uses: deckly-app/plugin-workflows/.github/workflows/build-plugin.yml@5b10a54fe1ebcda03845b64735ae68c61dfc2562
+    uses: deckly-app/plugin-workflows/.github/workflows/build-plugin.yml@830784795fbf551e7c955969f3111cc8a3aa4835
 
   release:
     name: Attach the package to the GitHub release
