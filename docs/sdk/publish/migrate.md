@@ -94,8 +94,8 @@ replace it. Put this in your release notes:
 
 1. Remove the plugin, **without** deleting its saved settings. The keys stay.
 2. Install it from the Marketplace.
-3. If the keys are without their settings, choose **Let This Copy Use the
-   Keys' Settings**.
+3. If the keys are without their settings, choose **Allow** in the
+   key's settings.
 4. Enter passwords and the plugin's own global settings again. They are not
    passed from one copy to the other.
 

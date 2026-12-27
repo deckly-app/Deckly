@@ -47,13 +47,10 @@ Planned features, chosen by the project owner on 2026-11-02.
 
 ## Plugins
 
-- [ ] Shorten and restyle the warning that another copy of a plugin may not
-      use the saved settings. Today it is a wall of text above the form.
-      Chosen by the project owner on 2026-12-27; the look is still to be
-      decided together. Starting point:
-      "This is a different copy of Weather. Allow it to use your saved key
-      settings?" with **Allow** and **More…**, which holds the details about
-      logins, secrets and shared settings. The protection itself stays.
+- [x] Shorten and restyle the warning that another copy of a plugin may not
+      use the saved settings. Chosen by the project owner on 2026-12-27.
+      Done: the plugin's settings window asks one question instead, with
+      **Allow** and **Not Now**; the details are under **More**.
 
 ## Input and editing
 

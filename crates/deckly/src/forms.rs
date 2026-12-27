@@ -12,7 +12,7 @@
 
 use crate::actions;
 use crate::secrets;
-use crate::theme::{TEXT_DIM, TEXT_FAINT, WARNING};
+use crate::theme::{ACCENT, TEXT_DIM, TEXT_FAINT, WARNING};
 use deckly_plugin_host::proto::{Choice, Color, Field, FieldKind, Form};
 use deckly_plugin_host::{Host, Instance};
 use eframe::egui::{self, RichText, Ui};
@@ -127,8 +127,8 @@ pub struct FormState {
     options: HashMap<String, Options>,
     /// The search field being typed into, if any, by key.
     searches: HashMap<String, search::Search>,
-    /// The saved value a search field's option was asked for.
-    named: HashMap<String, String>,
+    /// The saved value a search field's option was asked for, and when.
+    named: HashMap<String, (String, Instant)>,
     /// Collapsed sections the user opened or closed, by place in the form.
     sections: HashMap<usize, bool>,
     recording: Option<String>,
@@ -162,9 +162,9 @@ pub struct Outcome {
     pub secret_changed: bool,
 }
 
-/// Says why this copy of a plugin gets nothing the plugin saved, with a
-/// button that passes the keys' settings on to it; true once pressed. The
-/// plugin starts again, so it hears of its keys anew.
+/// Asks whether this copy of a plugin may use the settings another copy
+/// saved, or says why it gets none; true once allowed. The plugin starts
+/// again, so it hears of its keys anew.
 pub fn withheld_row(
     ui: &mut Ui,
     why: &str,
@@ -174,21 +174,85 @@ pub fn withheld_row(
 ) -> bool {
     let mut allowed = false;
     ui.vertical(|ui| {
-        ui.horizontal_top(|ui| {
-            ui.label(RichText::new(icon::LOCK_KEY).color(WARNING));
-            ui.add(egui::Label::new(RichText::new(why).color(WARNING)).wrap());
-        });
-        if owner.origin.is_some() {
-            ui.add(egui::Label::new(RichText::new(secrets::ALLOW_WHY).color(TEXT_DIM)).wrap());
-            if ui
-                .button(format!("{}  {}", icon::KEY, secrets::ALLOW))
-                .clicked()
-            {
-                allowed = allow(owner, host, state);
-            }
+        let Some(whose) = secrets::other_copy(owner) else {
+            ui.horizontal_top(|ui| {
+                ui.label(RichText::new(icon::LOCK_KEY).color(WARNING));
+                ui.add(egui::Label::new(RichText::new(why).color(WARNING)).wrap());
+            });
+            return;
+        };
+        ui.add(egui::Label::new(RichText::new(OTHER_COPY).strong()).wrap());
+        ui.add(egui::Label::new(MAY_USE).wrap());
+        ui.add_space(4.0);
+        if ui.add(allow_button()).clicked() {
+            allowed = allow(owner, host, state);
         }
+        more(ui, owner.plugin, &whose);
     });
     allowed
+}
+
+/// Fills a plugin's settings window with the question [`withheld_row`] asks,
+/// instead of settings nobody can edit; true for "Not Now". `whose` is from
+/// [`secrets::other_copy`].
+pub fn ask_window(
+    ui: &mut Ui,
+    name: &str,
+    picture: Option<egui::TextureId>,
+    whose: &str,
+    owner: secrets::Owner<'_>,
+    host: Option<&Host>,
+    state: &crate::runtime::Shared,
+) -> bool {
+    let mut not_now = false;
+    ui.vertical_centered(|ui| {
+        ui.add_space(18.0);
+        if let Some(picture) = picture {
+            ui.image((picture, egui::Vec2::splat(56.0)));
+            ui.add_space(10.0);
+        }
+        let title = format!("This is a different copy of {name}");
+        ui.add(egui::Label::new(RichText::new(title).strong().size(15.0)).wrap());
+        ui.add_space(2.0);
+        ui.add(egui::Label::new(RichText::new(MAY_USE).color(TEXT_DIM)).wrap());
+        ui.add_space(14.0);
+        let size = egui::vec2(104.0, 28.0);
+        let gap = ui.spacing().item_spacing.x;
+        ui.allocate_ui_with_layout(
+            egui::vec2(size.x * 2.0 + gap, size.y),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                if ui.add(allow_button().min_size(size)).clicked() {
+                    allow(owner, host, state);
+                }
+                not_now = ui
+                    .add(egui::Button::new("Not Now").min_size(size))
+                    .clicked();
+            },
+        );
+        ui.add_space(10.0);
+    });
+    more(ui, owner.plugin, whose);
+    ui.add_space(6.0);
+    not_now
+}
+
+const OTHER_COPY: &str = "This is a different copy of the plugin";
+const MAY_USE: &str = "Allow it to use your saved key settings?";
+
+fn allow_button() -> egui::Button<'static> {
+    egui::Button::new(RichText::new("Allow").color(egui::Color32::WHITE)).fill(ACCENT)
+}
+
+/// What allowing does, folded away.
+fn more(ui: &mut Ui, plugin: &str, whose: &str) {
+    egui::CollapsingHeader::new(RichText::new("More").color(TEXT_DIM))
+        .id_salt(("other-copy", plugin))
+        .show(ui, |ui| {
+            for text in [secrets::ALLOW_WHY, whose] {
+                ui.add(egui::Label::new(RichText::new(text).color(TEXT_DIM)).wrap());
+            }
+        });
 }
 
 /// Lets a copy use the settings of the plugin's keys and starts it again;
@@ -303,6 +367,9 @@ impl FormState {
                 outcome.secret_changed = true;
             }
             ui.end_row();
+        }
+        if secrets::other_copy(owner).is_some() {
+            return outcome;
         }
         // A copy that gets no settings has none to edit. A key's stay
         // editable while the plugin is only starting.
