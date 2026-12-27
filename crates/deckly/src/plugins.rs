@@ -25,8 +25,8 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::{Duration, Instant};
 
 /// Plugin images are decoded at the largest key size used today.
 const MAX_IMAGE_DATA: usize = 4 * 1024 * 1024;
@@ -1385,10 +1385,30 @@ pub fn store_global(owner: secrets::Owner<'_>, settings: &Value) -> Result<(), S
             // The form saves on every edit. Write the entire temporary
             // file before the atomic rename, without an fsync per keystroke.
             std::io::Write::write_all(&mut file, text.as_bytes())?;
-            file.persist(&path).map_err(|e| e.error)
+            swap_in(file, &path)
         })
-        .map(drop)
         .map_err(|e| e.to_string())
+}
+
+/// Held while a file with global settings is read or swapped: Windows does
+/// not replace a file that is open.
+static GLOBAL_FILES: RwLock<()> = RwLock::new(());
+
+/// Puts the written file in the place of the old one. Another program, such
+/// as a virus scanner, may have that open for a moment.
+fn swap_in(mut file: tempfile::NamedTempFile, path: &Path) -> std::io::Result<()> {
+    const TRIES: u32 = 20;
+    let _swapping = GLOBAL_FILES.write().unwrap_or_else(PoisonError::into_inner);
+    for _ in 1..TRIES {
+        match file.persist(path) {
+            Err(e) if cfg!(windows) && e.error.kind() == std::io::ErrorKind::PermissionDenied => {
+                file = e.file;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            done => return done.map(drop).map_err(|e| e.error),
+        }
+    }
+    file.persist(path).map(drop).map_err(|e| e.error)
 }
 
 /// The folder in the configuration folder that holds global settings.
@@ -1468,8 +1488,9 @@ pub fn has_older_global(plugin: &str) -> bool {
 /// The global settings of a plugin's copy; none for one that may not use
 /// what the plugin saved.
 pub fn load_global(owner: secrets::Owner<'_>) -> Value {
-    global_settings_file(owner)
-        .ok()
+    let path = global_settings_file(owner);
+    let _reading = GLOBAL_FILES.read().unwrap_or_else(PoisonError::into_inner);
+    path.ok()
         .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.len() <= MAX_GLOBAL_SETTINGS_BYTES as u64))
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
@@ -1648,6 +1669,28 @@ mod tests {
         let large = json!({"city": "x".repeat(64 * 1024)});
         store_global(plugin, &large).unwrap_err();
         assert_eq!(load_global(plugin), old);
+    }
+
+    /// Regression: on Windows, settings that something else in Deckly was
+    /// reading at that moment could not be replaced.
+    #[test]
+    fn settings_are_saved_while_they_are_read() {
+        let plugin = secrets::Owner::new("com.example.busy", Some(&Origin::Manual));
+        store_global(plugin, &json!({"n": 0})).unwrap();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| {
+                    while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                        assert!(load_global(plugin)["n"].is_number());
+                    }
+                });
+            }
+            let saved = (1..=200).try_for_each(|n| store_global(plugin, &json!({"n": n})));
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            saved.unwrap();
+        });
+        assert_eq!(load_global(plugin), json!({"n": 200}));
     }
 
     /// Regression: global settings were kept by plugin id alone, so a copy
