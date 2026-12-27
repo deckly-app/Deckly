@@ -5,10 +5,11 @@
 
 use super::*;
 use crate::app::status_text;
-use crate::kept_settings;
 use crate::marketplace::manage::{self, Also, Copy, Step, Task};
 use crate::marketplace::review::{self, Concern};
+use crate::{kept_settings, plugins, secrets};
 use deckly_plugin_host::{Origin, Status};
+use std::sync::mpsc::{Receiver, TryRecvError};
 
 /// What the user pressed, done after everything is drawn.
 pub(super) enum Pressed {
@@ -91,6 +92,7 @@ impl Window {
             Some(Pressed::Enable(copy, on)) => self.manager.set_enabled(&copy, on),
             Some(Pressed::Remove(copy)) => {
                 let keys = self.manager.keys_of(&copy.id);
+                self.saved = Saved::of(ctx, &copy);
                 self.removal = Some((copy, Also::default(), keys));
             }
         }
@@ -828,6 +830,8 @@ impl Window {
         let Some((copy, mut also, keys)) = self.removal.take() else {
             return;
         };
+        self.saved.poll();
+        let (has_settings, has_credentials) = (self.saved.settings, self.saved.credentials);
         let (mut remove, mut cancel) = (false, false);
         let modal = dialog(ui, "marketplace-remove", |ui, scroll| {
             let title = strong(format!("Remove {}?", copy.name), 18.0);
@@ -856,6 +860,10 @@ impl Window {
                     );
                     return;
                 }
+                // A plugin that saved nothing leaves nothing to ask about.
+                if !has_settings && !has_credentials {
+                    return;
+                }
                 para(
                     ui,
                     "What it saved stays for the next time, unless you choose otherwise:",
@@ -863,18 +871,22 @@ impl Window {
                     TEXT_DIM,
                 );
                 ui.add_space(4.0);
-                choice(
-                    ui,
-                    &mut also.settings,
-                    "Also delete its saved settings",
-                    "What it keeps for the whole plugin. Each key keeps its own settings.",
-                );
-                choice(
-                    ui,
-                    &mut also.credentials,
-                    "Also delete its saved credentials",
-                    "Passwords and tokens that this copy saved on this computer.",
-                );
+                if has_settings {
+                    choice(
+                        ui,
+                        &mut also.settings,
+                        "Also delete its saved settings",
+                        "What it keeps for the whole plugin. Each key keeps its own settings.",
+                    );
+                }
+                if has_credentials {
+                    choice(
+                        ui,
+                        &mut also.credentials,
+                        "Also delete its saved credentials",
+                        "Passwords and tokens that this copy saved on this computer.",
+                    );
+                }
             });
             ui.add_space(10.0);
             ui.horizontal(|ui| {
@@ -892,6 +904,46 @@ impl Window {
         } else if !cancel && !modal {
             self.removal = Some((copy, also, keys));
         }
+    }
+}
+
+/// What an installed plugin saved, for the question before it is removed.
+#[derive(Default)]
+pub struct Saved {
+    settings: bool,
+    credentials: bool,
+    /// Open while the system's secret store is asked, which may take a while.
+    answer: Option<Receiver<Result<bool, String>>>,
+}
+
+impl Saved {
+    fn of(ctx: &egui::Context, copy: &Copy) -> Self {
+        let Some(origin) = &copy.origin else {
+            return Self::default();
+        };
+        let ctx = ctx.clone();
+        let done = move || crate::marketplace::wake(&ctx);
+        Self {
+            settings: plugins::has_global(&copy.id, origin),
+            credentials: false,
+            answer: Some(secrets::has_any(&copy.id, origin, done)),
+        }
+    }
+
+    fn poll(&mut self) {
+        let Some(answer) = &self.answer else { return };
+        self.credentials = match answer.try_recv() {
+            Err(TryRecvError::Empty) => return,
+            Ok(Ok(any)) => any,
+            // It may have some, so the user can still ask to delete them.
+            Ok(Err(_)) | Err(TryRecvError::Disconnected) => true,
+        };
+        self.answer = None;
+    }
+
+    #[cfg(test)]
+    pub fn asked(&self) -> bool {
+        self.answer.is_some()
     }
 }
 

@@ -26,6 +26,7 @@ mod installed;
 mod missing;
 mod update_all;
 
+pub(super) use installed::Saved;
 pub(super) use missing::Restore;
 
 const SIDE: f32 = 208.0;

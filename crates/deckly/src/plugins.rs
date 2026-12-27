@@ -1319,6 +1319,14 @@ fn global_settings_path(plugin: &str, scope: Option<String>) -> Result<PathBuf, 
     })
 }
 
+/// Whether the plugin's copy from `origin` has global settings. If that
+/// cannot be told, it may have some.
+pub fn has_global(plugin: &str, origin: &Origin) -> bool {
+    secrets::kept_under(plugin, origin)
+        .and_then(|scope| global_settings_path(plugin, scope))
+        .map_or(true, |path| path.try_exists().unwrap_or(true))
+}
+
 /// Deletes the global settings of the plugin's copy from `origin`; those of
 /// other copies and the settings of its keys stay.
 pub fn forget_global(plugin: &str, origin: &Origin) -> Result<(), String> {
