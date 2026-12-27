@@ -1121,8 +1121,9 @@ impl App {
         let color = if withheld.is_some() { WARNING } else { color };
         // Alone, since the row has no room for "Running" as well.
         if withheld.is_some() && p.status == Status::Running {
-            status = "Without its settings".to_owned();
+            status = "Needs permission".to_owned();
         }
+        let may_allow = withheld.is_some() && crate::secrets::other_copy(owner).is_some();
         if p.dev_source.is_some() {
             status = format!("Development · {status}");
         }
@@ -1169,6 +1170,19 @@ impl App {
                 .put(button, egui::Button::new(icon::GEAR_SIX).frame(false))
                 .on_hover_text("Settings")
                 .clicked();
+        }
+        if may_allow {
+            let right = rect.right() - if p.form.is_some() { 48.0 } else { 14.0 };
+            let button = Rect::from_min_max(
+                pos2(right - 54.0, rect.center().y - 12.0),
+                pos2(right, rect.center().y + 12.0),
+            );
+            let allow = ui
+                .put(button, crate::forms::allow_button())
+                .on_hover_text(crate::secrets::ALLOW_WHY);
+            if allow.clicked() {
+                crate::forms::allow(owner, Some(host), &self.state);
+            }
         }
         resp.context_menu(|ui| {
             if p.form.is_some()
@@ -2925,6 +2939,8 @@ impl App {
                 .map(|(p, a)| PluginView {
                     id: p.id.clone(),
                     form: a.form.clone(),
+                    own_settings: p.form.is_some(),
+                    missing: s.missing_settings(p, a, key),
                     name: p.name.clone(),
                     action: a.name.clone(),
                     tooltip: a.tooltip.clone(),
@@ -2940,6 +2956,7 @@ impl App {
         let mut remove = false;
         let mut reset_folder_exit = false;
         let mut find_plugin = false;
+        let mut open_settings = false;
         // The header, preview and form sit centred in the panel. Their width
         // is known only once drawn, so this frame uses the last frame's.
         let width_id = egui::Id::new("inspector-body-width");
@@ -2975,7 +2992,8 @@ impl App {
                 }
             }
             let protectable = top_level && Protection::allowed(&key.action);
-            if group.is_some() || protectable {
+            let own_settings = plugin.as_ref().filter(|p| p.own_settings);
+            if group.is_some() || protectable || own_settings.is_some() {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add_space(16.0);
                     if group.is_some() {
@@ -2987,6 +3005,10 @@ impl App {
                     }
                     if in_sequence && key.action != actions::DELAY {
                         delays_button(ui, &mut key.delays);
+                    }
+                    if let Some(p) = own_settings {
+                        ui.add_space(8.0);
+                        open_settings |= own_settings_button(ui, &p.name);
                     }
                 });
             }
@@ -3076,6 +3098,10 @@ impl App {
                     egui::ScrollArea::vertical()
                         .id_salt("key-form-scroll")
                         .show(ui, |ui| {
+                            if let Some(p) = plugin.as_ref().filter(|p| !p.missing.is_empty()) {
+                                open_settings |= setup_notice(ui, &p.name, &p.missing);
+                                ui.add_space(10.0);
+                            }
                             egui::Grid::new("key-form")
                                 .num_columns(2)
                                 .spacing(vec2(14.0, 10.0))
@@ -3117,7 +3143,7 @@ impl App {
                                     }
                                     match &plugin {
                                         Some(p) if p.form.is_some() => {
-                                            self.deckly_form(ui, key, p, &context);
+                                            open_settings |= self.deckly_form(ui, key, p, &context);
                                             if in_sequence {
                                                 desired_state_row(ui, key, p.states);
                                             }
@@ -3167,6 +3193,9 @@ impl App {
             self.plugin_page(ui, area, p);
         }
         let mut changed = *key != before;
+        if let Some(p) = plugin.as_ref().filter(|_| open_settings) {
+            self.open_plugin_settings(&p.id);
+        }
         if reset_folder_exit && let Some(folder) = view.path.last() {
             changed |= self.request_folder_exit_reset(ui.ctx(), profile, folder);
         }
@@ -3253,10 +3282,17 @@ impl App {
 
     /// The settings form of a Deckly plugin action, drawn by Deckly in the
     /// rows of the key form. Edits go into the key's settings, and with them
-    /// into the undo history; the plugin hears of each change.
-    fn deckly_form(&mut self, ui: &mut Ui, key: &mut KeyConfig, p: &PluginView, context: &str) {
+    /// into the undo history; the plugin hears of each change. True when the
+    /// user asked for the plugin's own settings.
+    fn deckly_form(
+        &mut self,
+        ui: &mut Ui,
+        key: &mut KeyConfig,
+        p: &PluginView,
+        context: &str,
+    ) -> bool {
         let Some(form) = p.form.clone() else {
-            return;
+            return false;
         };
         self.key_form
             .follow(&format!("{}\n{}\n{context}", p.id, p.instance.action));
@@ -3283,6 +3319,7 @@ impl App {
             ui.label(RichText::new(status).color(color));
             ui.end_row();
         }
+        outcome.open_settings
     }
 
     /// The window with a Deckly plugin's own settings form.
@@ -3381,6 +3418,9 @@ impl App {
                             &open.settings,
                         );
                         host.send(&open.plugin, msg);
+                        if plugins::refresh_shared(host, &self.state, Some(&open.plugin)) {
+                            let _ = self.runtime.send(Msg::Redraw);
+                        }
                     }
                 }
                 Err(e) => {
@@ -4845,6 +4885,10 @@ struct PluginView {
     id: String,
     /// A Deckly plugin action's settings form.
     form: Option<Arc<deckly_plugin_host::proto::Form>>,
+    /// Whether the plugin has settings of its own that Deckly draws.
+    own_settings: bool,
+    /// The labels of those this key waits for.
+    missing: Vec<String>,
     states: usize,
     name: String,
     action: String,
@@ -5098,6 +5142,72 @@ fn protect_mode(setting: Option<Protection>) -> usize {
         Some(Protection::Confirm { .. }) => 2,
         None => 3,
     }
+}
+
+/// The most of a plugin's name shown on a button or in a notice.
+const MAX_SHOWN_NAME: usize = 24;
+
+fn short_name(name: &str) -> String {
+    if name.chars().count() <= MAX_SHOWN_NAME {
+        return name.to_owned();
+    }
+    let start: String = name.chars().take(MAX_SHOWN_NAME - 1).collect();
+    format!("{}…", start.trim_end())
+}
+
+/// Opens the settings all keys of a plugin share. Only the gear where the
+/// header has no room for the name.
+fn own_settings_button(ui: &mut Ui, plugin: &str) -> bool {
+    let full = format!("{}  {} Settings", icon::GEAR_SIX, short_name(plugin));
+    let wide = ui
+        .painter()
+        .layout_no_wrap(full.clone(), font(13.0), TEXT)
+        .size()
+        .x;
+    let text = if ui.available_width() >= wide + 24.0 {
+        full
+    } else {
+        icon::GEAR_SIX.to_owned()
+    };
+    ui.button(text)
+        .on_hover_text(format!(
+            "The settings all keys of {} share",
+            short_name(plugin)
+        ))
+        .clicked()
+}
+
+/// Says over a key's form that its plugin still needs settings of its own,
+/// and which; true when the user wants to enter them.
+fn setup_notice(ui: &mut Ui, plugin: &str, missing: &[String]) -> bool {
+    const NAMED: usize = 3;
+    let mut needs = missing
+        .iter()
+        .take(NAMED)
+        .map(|label| short_name(label))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if missing.len() > NAMED {
+        needs.push_str(&format!(" and {} more", missing.len() - NAMED));
+    }
+    egui::Frame::new()
+        .fill(WARNING.gamma_multiply(0.12))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    let title = format!("{} is not set up yet", short_name(plugin));
+                    ui.label(RichText::new(title).strong().color(WARNING));
+                    ui.label(format!("Still needed: {needs}"));
+                });
+                ui.add_space(20.0);
+                let set_up = RichText::new("Set Up…").color(Color32::WHITE);
+                ui.add(egui::Button::new(set_up).fill(ACCENT)).clicked()
+            })
+            .inner
+        })
+        .inner
 }
 
 /// The quiet shield of the key form. Off it is a dim icon; on, an amber
