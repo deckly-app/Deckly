@@ -33,6 +33,8 @@ const FIELD_MARGIN: egui::Margin = egui::Margin::symmetric(10, 5);
 const CHOICE_WIDTH: f32 = 220.0;
 /// The most of a shared value shown next to a key's field.
 const MAX_SHARED_CHARS: usize = 28;
+/// The room the longest shared value and its link need beside the field.
+const SHARED_WIDTH: f32 = 290.0;
 
 mod search;
 
@@ -892,6 +894,9 @@ impl FormState {
                     selected.clone()
                 }
             });
+        let mut shared = options
+            .iter()
+            .find(|o| o.value == selected && !o.shared.is_empty());
         ui.horizontal(|ui| {
             egui::ComboBox::from_id_salt(("plugin-form-choice", &self.owner, key))
                 .selected_text(text)
@@ -904,10 +909,11 @@ impl FormState {
                         }
                     }
                 });
-            if let Some(option) = options.iter().find(|o| o.value == selected)
-                && !option.shared.is_empty()
+            if let Some(option) = shared
+                && ui.clip_rect().right() - ui.cursor().left() >= SHARED_WIDTH
             {
                 open_settings = self.shared_value(ui, option, place);
+                shared = None;
             }
             if field.dynamic
                 && ui
@@ -918,6 +924,10 @@ impl FormState {
                 self.ask(key, place, settings);
             }
         });
+        // Under the field where the window has no room beside it.
+        if let Some(option) = shared {
+            ui.horizontal(|ui| open_settings = self.shared_value(ui, option, place));
+        }
         open_settings
     }
 }

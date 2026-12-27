@@ -41,6 +41,7 @@ does not apply to the field's kind is ignored.
 | `.length(a..=b)` | `min_length`, `max_length` | text, secret, search | Length in characters; for a search, of what is typed. |
 | `.multiline()` | `multiline` | text | Several lines. |
 | `.option(value, label)` | `options` | choice | Adds a fixed option. |
+| `.shared(value, fields)` | `options[].shared` | choice in an action's form | Adds the option "Same for all keys", which stands for a field of the plugin-wide form; see [Global settings](../guide/global-settings.md#the-same-value-for-all-keys). At most 8 fields. |
 | `.dynamic()` | `dynamic` | choice | Options come from the plugin's `choices` handler each time the form opens. |
 | `.collapsed()` | `collapsed` | section | Hides its fields until the user opens it. |
 | `.extensions(&["wav", "ogg"])` | `extensions` | file | The file types offered, without the dot. |

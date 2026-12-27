@@ -1124,7 +1124,8 @@ impl App {
             status = "Needs permission".to_owned();
         }
         let may_allow = withheld.is_some() && crate::secrets::other_copy(owner).is_some();
-        if p.dev_source.is_some() {
+        // The Allow button takes the room of the longer text.
+        if p.dev_source.is_some() && !may_allow {
             status = format!("Development · {status}");
         }
         ui.painter().text(
@@ -1174,11 +1175,14 @@ impl App {
         if may_allow {
             let right = rect.right() - if p.form.is_some() { 48.0 } else { 14.0 };
             let button = Rect::from_min_max(
-                pos2(right - 54.0, rect.center().y - 12.0),
+                pos2(right - 62.0, rect.center().y - 12.0),
                 pos2(right, rect.center().y + 12.0),
             );
             let allow = ui
-                .put(button, crate::forms::allow_button())
+                .put(
+                    button,
+                    crate::forms::allow_button().wrap_mode(egui::TextWrapMode::Extend),
+                )
                 .on_hover_text(crate::secrets::ALLOW_WHY);
             if allow.clicked() {
                 crate::forms::allow(owner, Some(host), &self.state);
