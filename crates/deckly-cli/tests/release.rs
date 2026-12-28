@@ -84,7 +84,7 @@ fn a_new_repository_and_the_release_need_an_approval_each() {
     let workflow = w.read(".github/workflows/release.yml");
     assert!(workflow.contains(
         "uses: deckly-app/plugin-workflows/.github/workflows/build-plugin.yml@\
-         5b10a54fe1ebcda03845b64735ae68c61dfc2562"
+         830784795fbf551e7c955969f3111cc8a3aa4835"
     ));
     // One repository was created; nothing was proposed to the registry.
     let writes: Vec<String> = w

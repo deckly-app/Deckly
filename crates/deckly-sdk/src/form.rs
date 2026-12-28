@@ -21,11 +21,14 @@
 use deckly_plugin_protocol::form::cut_bytes;
 use deckly_plugin_protocol::limits::{
     MAX_CHOICES, MAX_EXTENSIONS, MAX_FIELD_KEY_BYTES, MAX_FORM_FIELDS, MAX_HELP_CHARS,
-    MAX_LABEL_CHARS, MAX_TEXT_VALUE_CHARS,
+    MAX_LABEL_CHARS, MAX_SHARED_FIELDS, MAX_TEXT_VALUE_CHARS,
 };
 use deckly_plugin_protocol::{Choice, Condition, Field, FieldKind, truncate};
 use serde::Serialize;
 use std::ops::RangeInclusive;
+
+/// What [`FieldBuilder::shared`] calls its option, the same in every plugin.
+const SAME_FOR_ALL: &str = "Same for all keys";
 
 /// A form being described. Each method adds a field and returns a builder
 /// for its details.
@@ -265,6 +268,34 @@ impl FieldBuilder<'_> {
     pub fn option(self, value: &str, label: &str) -> Self {
         if self.field.options.len() < MAX_CHOICES {
             self.field.options.push(Choice::new(value, label));
+        }
+        self
+    }
+
+    /// Adds the option "Same for all keys" to a choice of an action's form,
+    /// for a value the plugin-wide form holds. `fields` are the keys of the
+    /// fields there; with several, such as a city or coordinates, the one
+    /// that form shows counts. Deckly shows the value next to the choice,
+    /// with a link to the plugin's settings. Add it first and make it the
+    /// default; the settings then hold `value`.
+    ///
+    /// ```
+    /// # let mut form = deckly_sdk::Form::default();
+    /// form.choice("units", "Units")
+    ///     .shared("inherit", &["units"])
+    ///     .option("c", "Celsius")
+    ///     .option("f", "Fahrenheit")
+    ///     .default("inherit");
+    /// ```
+    pub fn shared(self, value: &str, fields: &[&str]) -> Self {
+        if self.field.options.len() < MAX_CHOICES {
+            let mut option = Choice::new(value, SAME_FOR_ALL);
+            option.shared = fields
+                .iter()
+                .take(MAX_SHARED_FIELDS)
+                .map(|key| cut_bytes(key, MAX_FIELD_KEY_BYTES).to_owned())
+                .collect();
+            self.field.options.push(option);
         }
         self
     }

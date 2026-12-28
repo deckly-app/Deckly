@@ -134,7 +134,7 @@ Forms in the manifest:
 - A field is a flat object: `kind`, `key` (the settings property), `label`,
   `help`, `placeholder`, `default`, `required`, `min`, `max`, `step`,
   `integer`, `min_length`, `max_length`, `multiline`, `options` (each
-  `{value, label}`), `dynamic`, `extensions`, `collapsed` and `visible_when`
+  `{value, label}` and, for "Same for all keys", `shared`), `dynamic`, `extensions`, `collapsed` and `visible_when`
   (`{field, equals}`). Properties that do not apply to the kind are ignored.
 - Kinds: `text`, `secret`, `number`, `slider`, `checkbox`, `choice`,
   `search`, `file`, `folder`, `color`, `hotkey`, `button`, `section`, `note`. An unknown kind
@@ -223,6 +223,16 @@ App:
   (and "Settings…" in its menu), which opens a window with the form. It
   edits the plugin's global settings file and sends them to the plugin; it
   reads the file again when the plugin stores global settings itself.
+- The key editor opens the same window from a button in its header, for
+  every plugin with such a form. A choice option with `shared` (keys of
+  fields in the plugin-wide form) shows the value of the first of them that
+  form shows, with a "Change…" link. Secrets, colours and hotkeys show the
+  link alone. Decided by the project owner on 2026-12-28.
+- A visible `required` field of the plugin-wide form that is empty means the
+  plugin is not set up: a notice over the key's form with "Set Up…" and a
+  yellow badge on the key. A key whose own choice replaces the shared value
+  does not wait for it. A copy that may not use the saved settings asks for
+  permission instead.
 
 Secrets:
 

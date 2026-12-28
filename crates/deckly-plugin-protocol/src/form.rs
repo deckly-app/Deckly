@@ -142,6 +142,11 @@ pub struct Choice {
     /// What the user sees; the value when empty.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub label: String,
+    /// Set on the option of a key's field that means "as in the plugin-wide
+    /// form": the keys of the fields there that hold the value. The host
+    /// shows the first of them that is visible, with a way to change it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared: Vec<String>,
 }
 
 impl Choice {
@@ -151,6 +156,7 @@ impl Choice {
         Self {
             value: cut_bytes(value.as_ref(), MAX_CHOICE_VALUE_BYTES).to_owned(),
             label: truncate(label.as_ref(), MAX_LABEL_CHARS).to_owned(),
+            shared: Vec::new(),
         }
     }
 
@@ -374,6 +380,34 @@ impl Form {
             .collect()
     }
 
+    /// The required fields shown with these settings that are not filled in:
+    /// what the user still has to enter. A secret counts as filled in when
+    /// the settings hold anything for it, such as the host's reference.
+    pub fn missing(&self, settings: &Value) -> Vec<&Field> {
+        self.fields
+            .iter()
+            .enumerate()
+            .filter(|(i, f)| f.required && f.kind.has_value() && self.is_visible(*i, settings))
+            .filter(|(_, f)| match self.value(settings, &f.key) {
+                Some(Value::Object(_)) if f.kind == FieldKind::Secret => false,
+                value => is_empty(value),
+            })
+            .map(|(_, f)| f)
+            .collect()
+    }
+
+    /// The plugin-wide field an option stands for ([`Choice::shared`]): the
+    /// first of them this form shows with these settings.
+    pub fn shared_field(&self, option: &Choice, settings: &Value) -> Option<&Field> {
+        option.shared.iter().find_map(|key| {
+            let at = self
+                .fields
+                .iter()
+                .position(|f| f.kind.has_value() && f.key == *key)?;
+            self.is_visible(at, settings).then(|| &self.fields[at])
+        })
+    }
+
     /// The keys of the secret fields.
     pub fn secrets(&self) -> impl Iterator<Item = &str> {
         self.fields
@@ -479,7 +513,12 @@ impl Validate for Field {
 impl Validate for Choice {
     fn validate(&self) -> Result<(), String> {
         check_bytes("a choice value", &self.value, MAX_CHOICE_VALUE_BYTES)?;
-        check_chars("a choice label", &self.label, MAX_LABEL_CHARS)
+        check_chars("a choice label", &self.label, MAX_LABEL_CHARS)?;
+        check_count("shared fields", self.shared.len(), MAX_SHARED_FIELDS)?;
+        match self.shared.iter().find(|key| !valid_field_key(key)) {
+            Some(key) => Err(format!("bad shared field key {:?}", truncate(key, 32))),
+            None => Ok(()),
+        }
     }
 }
 

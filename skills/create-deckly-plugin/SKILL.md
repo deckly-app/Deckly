@@ -89,6 +89,11 @@ The plugin id must never change once people use the plugin.
      only when the colour says something or the user chose it.
    - What the user looks up by name (a city, a song, a channel) is a search
      field, `form.search`, never a text field with a list and a refresh button.
+   - What all keys share (an address, an account, a home city) goes in the
+     plugin-wide form. What only the user knows and the plugin cannot do
+     without (a city, a password) is `.required()` with no default, never a
+     made-up one such as London: Deckly then asks the user to set the plugin
+     up. A plugin that works at once, such as dice, marks nothing.
      If the SDK in `Cargo.toml` does not have it yet, say so to the user.
    - Settings few people need go in a closed section, "Advanced".
 4. Replace the icons in `assets/` with SVGs of your own: one object that is

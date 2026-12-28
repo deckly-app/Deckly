@@ -262,6 +262,9 @@ impl Renderer {
         if let Some(percent) = self.shown_exit(key, live) {
             draw_ring(&mut img, percent, &self.marks.folder_exit);
         }
+        if overlay.is_some_and(|o| o.setup) {
+            draw_setup_badge(&mut img);
+        }
         // A picture that cannot be read keeps the fixed warning: it reports
         // a broken file, not how an action went.
         let broken_mark = MarkStyle::failure();
@@ -782,6 +785,37 @@ fn draw_mark(img: &mut RgbaImage, font: &FontArc, style: &MarkStyle) {
     let percent = style.size.clamp(MarkStyle::MIN_SIZE, MarkStyle::MAX_SIZE);
     let size = img.width() as f32 * f32::from(percent) / 100.0;
     draw_icon_colored(img, font, mark_glyph(&style.icon), size, style.color);
+}
+
+/// A small yellow badge with an exclamation mark in the top right corner:
+/// the key's plugin waits to be set up.
+fn draw_setup_badge(img: &mut RgbaImage) {
+    const YELLOW: [u8; 3] = [255, 196, 46];
+    const DARK: [u8; 3] = [38, 30, 8];
+    let size = img.width() as f32;
+    let radius = size * 0.13;
+    let (cx, cy) = (size - radius * 1.45, radius * 1.45);
+    let from = (cx - radius * 1.3).max(0.0) as u32;
+    let to = (cy + radius * 1.3).ceil() as u32;
+    for y in 0..to.min(img.height()) {
+        for x in from..img.width() {
+            let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
+            let away = (dx * dx + dy * dy).sqrt();
+            // How much of the pixel a shape covers, from its signed distance.
+            let cover = |distance: f32| (0.5 - distance).clamp(0.0, 1.0);
+            let bar = (dx.abs() - radius * 0.15).max((dy + radius * 0.2).abs() - radius * 0.38);
+            let dot = (dx * dx + (dy - radius * 0.5).powi(2)).sqrt() - radius * 0.18;
+            for (color, covered) in [
+                (DARK, cover(away - radius * 1.18)),
+                (YELLOW, cover(away - radius)),
+                (DARK, cover(bar.min(dot))),
+            ] {
+                if covered > 0.0 {
+                    blend(img, x as i32, y as i32, color, covered);
+                }
+            }
+        }
+    }
 }
 
 /// The glyph of a mark icon named in the settings; unknown names show the
@@ -2045,6 +2079,33 @@ mod tests {
         r.marks.failure.visible = false;
         assert!(r.shown_mark(Some(&marked(Mark::Alert))).is_none());
         assert!(r.shown_mark(Some(&marked(Mark::Ok))).is_some());
+    }
+
+    #[test]
+    fn a_key_whose_plugin_is_not_set_up_shows_a_badge() {
+        let mut r = Renderer::new();
+        let key = KeyConfig::new(actions::HOTKEY, json!({}));
+        let live = Live::default();
+        let (plain, waiting) = (
+            Overlay::default(),
+            Overlay {
+                setup: true,
+                ..Overlay::default()
+            },
+        );
+        let hash = |r: &Renderer, o| r.key_hash(Some(&key), live, Some(o));
+        assert_ne!(hash(&r, &plain), hash(&r, &waiting));
+        for size in [8, 72, 96, 144] {
+            let before = r.render(Some(&key), size, live, Some(&plain));
+            let after = r.render(Some(&key), size, live, Some(&waiting));
+            assert_ne!(before, after);
+            // Only the corner changes.
+            for (x, y, px) in after.enumerate_pixels() {
+                if x < size / 2 || y > size / 2 {
+                    assert_eq!(px, before.get_pixel(x, y));
+                }
+            }
+        }
     }
 
     #[test]

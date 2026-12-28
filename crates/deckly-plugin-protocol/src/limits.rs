@@ -56,6 +56,8 @@ pub const MAX_LABEL_CHARS: usize = 100;
 pub const MAX_HELP_CHARS: usize = 500;
 /// Options of one choice, fixed or answered by the plugin.
 pub const MAX_CHOICES: usize = 256;
+/// Fields of the plugin-wide form that one choice option can stand for.
+pub const MAX_SHARED_FIELDS: usize = 8;
 /// The value of one choice option.
 pub const MAX_CHOICE_VALUE_BYTES: usize = 256;
 /// Characters typed into a search field.

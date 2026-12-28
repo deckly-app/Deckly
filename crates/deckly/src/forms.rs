@@ -31,6 +31,10 @@ const FIELD_WIDTH: f32 = 320.0;
 /// Makes a text box as high as the lists and buttons beside it.
 const FIELD_MARGIN: egui::Margin = egui::Margin::symmetric(10, 5);
 const CHOICE_WIDTH: f32 = 220.0;
+/// The most of a shared value shown next to a key's field.
+const MAX_SHARED_CHARS: usize = 28;
+/// The room the longest shared value and its link need beside the field.
+const SHARED_WIDTH: f32 = 290.0;
 
 mod search;
 
@@ -160,6 +164,8 @@ pub struct Outcome {
     /// A secret changed: the settings look the same, but the plugin must
     /// hear of it.
     pub secret_changed: bool,
+    /// The user asked for the plugin's own settings.
+    pub open_settings: bool,
 }
 
 /// Asks whether this copy of a plugin may use the settings another copy
@@ -240,7 +246,7 @@ pub fn ask_window(
 const OTHER_COPY: &str = "This is a different copy of the plugin";
 const MAY_USE: &str = "Allow it to use your saved key settings?";
 
-fn allow_button() -> egui::Button<'static> {
+pub fn allow_button() -> egui::Button<'static> {
     egui::Button::new(RichText::new("Allow").color(egui::Color32::WHITE)).fill(ACCENT)
 }
 
@@ -615,7 +621,9 @@ impl FormState {
                     set(settings, key, json!(on));
                 }
             }
-            FieldKind::Choice => self.choice(ui, field, settings, current.as_ref(), place),
+            FieldKind::Choice => {
+                outcome.open_settings |= self.choice(ui, field, settings, current.as_ref(), place);
+            }
             FieldKind::Search => self.search(ui, field, settings, current.as_ref(), place),
             FieldKind::Color => {
                 let mut rgb = current
@@ -782,6 +790,51 @@ impl FormState {
         }
     }
 
+    /// The value of the plugin's own settings an option stands for, and the
+    /// link to change it there; true when that was clicked.
+    fn shared_value(&mut self, ui: &mut Ui, option: &Choice, place: &Place<'_>) -> bool {
+        let Some(form) = crate::plugins::global_form(place.state, place.plugin) else {
+            return false;
+        };
+        let shared = crate::runtime::lock(place.state)
+            .shared
+            .get(place.plugin)
+            .cloned();
+        let shared = shared.unwrap_or_default();
+        if let Some(field) = form.shared_field(option, &shared.settings) {
+            let value = form.value(&shared.settings, &field.key);
+            let named = field.kind == FieldKind::Search || field.dynamic;
+            let text = match value
+                .and_then(Value::as_str)
+                .filter(|v| named && !v.is_empty())
+            {
+                // Only the plugin knows what the value is called.
+                Some(value) => {
+                    let place = Place {
+                        instance: None,
+                        ..*place
+                    };
+                    // No field's key has a colon.
+                    let slot = format!("shared:{}", field.key);
+                    let now = Instant::now();
+                    let label =
+                        self.saved_label(&slot, &field.key, value, &place, &shared.settings, now);
+                    if matches!(self.options.get(&slot), Some(Options::Failed(_))) {
+                        ui.ctx().request_repaint_after(search::ASK_AGAIN);
+                    }
+                    Some(shorten(&label))
+                }
+                None => plain_text(field, value),
+            };
+            if let Some(text) = text {
+                ui.label(RichText::new(text).color(TEXT_DIM));
+            }
+        }
+        ui.link("Change…")
+            .on_hover_text("Opens the plugin's settings, which all its keys share")
+            .clicked()
+    }
+
     fn choice(
         &mut self,
         ui: &mut Ui,
@@ -789,8 +842,9 @@ impl FormState {
         settings: &mut Value,
         current: Option<&Value>,
         place: &Place<'_>,
-    ) {
+    ) -> bool {
         let key = field.key.as_str();
+        let mut open_settings = false;
         let selected = current
             .and_then(Value::as_str)
             .unwrap_or_default()
@@ -810,7 +864,7 @@ impl FormState {
                         ui.spinner();
                         ui.label(RichText::new("Loading options…").color(TEXT_DIM));
                     });
-                    return;
+                    return false;
                 }
                 Some(Options::Failed(why)) => {
                     ui.horizontal(|ui| {
@@ -823,7 +877,7 @@ impl FormState {
                             self.ask(key, place, settings);
                         }
                     });
-                    return;
+                    return false;
                 }
             }
         } else {
@@ -840,6 +894,9 @@ impl FormState {
                     selected.clone()
                 }
             });
+        let mut shared = options
+            .iter()
+            .find(|o| o.value == selected && !o.shared.is_empty());
         ui.horizontal(|ui| {
             egui::ComboBox::from_id_salt(("plugin-form-choice", &self.owner, key))
                 .selected_text(text)
@@ -852,6 +909,12 @@ impl FormState {
                         }
                     }
                 });
+            if let Some(option) = shared
+                && ui.clip_rect().right() - ui.cursor().left() >= SHARED_WIDTH
+            {
+                open_settings = self.shared_value(ui, option, place);
+                shared = None;
+            }
             if field.dynamic
                 && ui
                     .button(icon::ARROW_CLOCKWISE)
@@ -861,6 +924,11 @@ impl FormState {
                 self.ask(key, place, settings);
             }
         });
+        // Under the field where the window has no room beside it.
+        if let Some(option) = shared {
+            ui.horizontal(|ui| open_settings = self.shared_value(ui, option, place));
+        }
+        open_settings
     }
 }
 
@@ -875,6 +943,35 @@ fn number(field: &Field, n: f64) -> Value {
 
 /// The key as the plugin should see it now: with the settings as edited so
 /// far this frame, not as they were when the frame began.
+/// What a value of the plugin's own settings reads as next to a key's field;
+/// none for a kind with nothing short or fit to show.
+fn plain_text(field: &Field, value: Option<&Value>) -> Option<String> {
+    let text = match (field.kind, value) {
+        (FieldKind::Secret | FieldKind::Hotkey | FieldKind::Color, _) => return None,
+        (FieldKind::Checkbox, value) => {
+            let on = value.and_then(Value::as_bool).unwrap_or(false);
+            if on { "On" } else { "Off" }.to_owned()
+        }
+        (_, Some(Value::Number(n))) => n.to_string(),
+        (_, Some(Value::String(s))) if !s.is_empty() => {
+            let option = field.options.iter().find(|o| o.value == *s);
+            option.map_or(s.as_str(), Choice::text).to_owned()
+        }
+        _ => "Not set".to_owned(),
+    };
+    Some(shorten(&text))
+}
+
+/// One short line of a text of any length.
+fn shorten(text: &str) -> String {
+    let line = text.lines().next().unwrap_or_default();
+    if line.chars().count() <= MAX_SHARED_CHARS {
+        return line.to_owned();
+    }
+    let start: String = line.chars().take(MAX_SHARED_CHARS - 1).collect();
+    format!("{}…", start.trim_end())
+}
+
 fn current_instance(place: &Place<'_>, settings: &Value) -> Option<Instance> {
     place.instance.map(|i| Instance {
         settings: settings.clone(),
@@ -918,6 +1015,24 @@ mod tests {
         state.typed(field, &mut settings, "abc".into());
         assert_eq!(settings["name"], "abc");
         assert!(state.edits.is_empty() && state.errors.is_empty());
+    }
+
+    #[test]
+    fn shared_values_read_short_and_never_show_a_secret() {
+        let field = |v: Value| serde_json::from_value::<Field>(v).unwrap();
+        let text = |f: &Field, v: Value| plain_text(f, Some(&v));
+        let units = field(json!({"kind": "choice", "key": "u",
+            "options": [{"value": "c", "label": "Celsius"}]}));
+        assert_eq!(text(&units, json!("c")).as_deref(), Some("Celsius"));
+        let address = field(json!({"kind": "text", "key": "a"}));
+        assert_eq!(plain_text(&address, None).as_deref(), Some("Not set"));
+        let long = text(&address, json!("ж".repeat(200))).unwrap();
+        assert_eq!(long.chars().count(), MAX_SHARED_CHARS);
+        assert_eq!(text(&address, json!("a\nb")).as_deref(), Some("a"));
+        let sound = field(json!({"kind": "checkbox", "key": "s"}));
+        assert_eq!(text(&sound, json!(true)).as_deref(), Some("On"));
+        let password = field(json!({"kind": "secret", "key": "p"}));
+        assert_eq!(text(&password, json!("hunter2")), None);
     }
 
     #[test]

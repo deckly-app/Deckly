@@ -70,7 +70,7 @@ impl Screen {
             let window = &self.window;
             let loading = window.updates.is_some()
                 || !window.waiting_icons.is_empty()
-                || window.saved.asked()
+                || window.removal.as_ref().is_some_and(Removal::asked)
                 || matches!(window.details, Some((_, Slot::Waiting)))
                 || window.pictures.values().any(|p| matches!(p, Slot::Waiting));
             if !loading {

@@ -99,7 +99,8 @@ reference.
 
 ## Checking input
 
-- `.required()`: an empty value is refused.
+- `.required()`: an empty value is refused. In the plugin-wide form, Deckly
+  also [asks the user to set the plugin up](global-settings.md#what-the-plugin-cannot-do-without).
 - `.range(a..=b)`, `.min(a)`, `.max(b)`, `.step(s)`: number bounds. An
   integer range (`1..=100`) also makes the field whole numbers only, so it
   never stores `2.5` in a `u32`.

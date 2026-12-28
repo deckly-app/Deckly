@@ -2,7 +2,7 @@
 name = "deckly-draw"
 description = "How Deckly draws what a plugin shows on a key"
 # Versioned on its own, with the plugin crates: `deckly-cli` needs it.
-version = "0.0.1"
+version = "0.0.2"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true

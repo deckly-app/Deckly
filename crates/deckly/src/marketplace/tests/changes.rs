@@ -2,7 +2,7 @@
 //! host, with plugins that do nothing but leave a line in `started.txt`.
 
 use super::super::fixtures::Serve;
-use super::super::manage::Step;
+use super::super::manage::{Also, Step};
 use super::*;
 use crate::runtime::{self, State};
 use crate::{plugins, secrets};
@@ -607,7 +607,7 @@ fn removing_keeps_the_keys_and_deletes_only_what_was_chosen() {
         rig.install(COMMUNITY);
         let (own, other) = save(&rig);
         rig.click("  Remove");
-        let (_, also, keys) = rig.screen.window.removal.clone().unwrap();
+        let (also, keys) = rig.screen.window.removal.as_ref().unwrap().chosen();
         assert_eq!((also, keys), (Also::default(), 1));
         assert_has(
             &rig.screen.settle(),
@@ -619,7 +619,7 @@ fn removing_keeps_the_keys_and_deletes_only_what_was_chosen() {
         if credentials {
             rig.click("Also delete its saved credentials");
         }
-        let (_, also, _) = rig.screen.window.removal.clone().unwrap();
+        let (also, _) = rig.screen.window.removal.as_ref().unwrap().chosen();
         let chosen = Also {
             settings,
             credentials,
@@ -634,6 +634,73 @@ fn removing_keeps_the_keys_and_deletes_only_what_was_chosen() {
         assert_eq!(rig.key(), key);
         assert!(offers_install(&rig.screen.settle()));
     }
+}
+
+/// Uninstall in the main window's plugin list once removed a plugin without a
+/// word and left what it saved behind.
+#[test]
+fn the_plugin_list_asks_the_same_question() {
+    let mut rig = Rig::new();
+    rig.install(COMMUNITY);
+    let (own, other) = save(&rig);
+    let ctx = egui::Context::default();
+    crate::theme::apply(&ctx);
+    let manager = rig.screen.window.manager.clone();
+    assert!(Removal::ask(&ctx, &manager, "com.example.not-here").is_none());
+    let mut removal = Removal::ask(&ctx, &manager, COMMUNITY).unwrap();
+    wait("the secret store", || !{
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            removal.show(ui, &manager, true);
+        });
+        output.textures_delta.clear();
+        removal.asked()
+    });
+    for label in ["Also delete its saved settings", "  Remove"] {
+        let mut open = true;
+        let mut frame = |events| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(900.0, 700.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                open = open && removal.show(ui, &manager, true);
+            });
+            output.textures_delta.clear();
+            output.shapes
+        };
+        for _ in 0..3 {
+            frame(Vec::new());
+        }
+        let mut found = None;
+        for shape in &frame(Vec::new()) {
+            find(&shape.shape, label, &mut found);
+        }
+        let at = found.unwrap_or_else(|| panic!("no {label:?} to press"));
+        frame(vec![Event::PointerMoved(at)]);
+        for pressed in [true, false] {
+            frame(vec![Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }]);
+        }
+        assert_eq!(open, label != "  Remove");
+    }
+    assert_eq!(rig.finish(COMMUNITY), None);
+    assert!(rig.host.plugins().is_empty());
+    assert_eq!(saved(&own), (false, true));
+    assert_eq!(saved(&other), (true, true));
+    // No row says so there, so a notice does.
+    let notice = runtime::lock(&rig.state).notice.clone().unwrap().0;
+    assert!(
+        notice.contains("was removed with what it saved"),
+        "{notice}"
+    );
 }
 
 #[test]

@@ -24,9 +24,9 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::{Duration, Instant};
 
 /// Plugin images are decoded at the largest key size used today.
 const MAX_IMAGE_DATA: usize = 4 * 1024 * 1024;
@@ -77,6 +77,8 @@ pub struct Overlay {
     pub page: Option<PageTile>,
     /// What a Deckly plugin asked to draw on the key.
     pub face: Option<Arc<ShownFace>>,
+    /// The plugin waits for settings the user has to enter first.
+    pub setup: bool,
 }
 
 /// A face a Deckly plugin shows, with its icon decoded.
@@ -108,6 +110,7 @@ impl Hash for Overlay {
         self.title.hash(h);
         self.page.hash(h);
         self.face.hash(h);
+        self.setup.hash(h);
     }
 }
 
@@ -255,7 +258,7 @@ impl State {
             .filter(|(_, until)| *until > Instant::now())
             .map(|(m, _)| m);
         let plugin = self.catalog.action(&key.action);
-        let Some((_, action)) = plugin.filter(|_| key.groups.is_empty()) else {
+        let Some((owner, action)) = plugin.filter(|_| key.groups.is_empty()) else {
             return mark.map(|mark| Overlay {
                 mark: Some(mark),
                 ..Overlay::default()
@@ -280,7 +283,21 @@ impl State {
             title,
             mark,
             face,
+            setup: !self.missing_settings(owner, action, key).is_empty(),
             ..Overlay::default()
+        })
+    }
+
+    /// The labels of the plugin's own settings a key waits for: required and
+    /// not filled in, and not replaced by a value of the key's own.
+    pub fn missing_settings(
+        &self,
+        plugin: &CatalogPlugin,
+        action: &CatalogAction,
+        key: &KeyConfig,
+    ) -> Vec<String> {
+        self.shared.get(&plugin.id).map_or_else(Vec::new, |shared| {
+            shared.missing_for(action.form.as_deref(), &key.settings)
         })
     }
 
@@ -527,6 +544,86 @@ pub fn settle_settings(host: &Host, state: &Shared, id: &str) {
     }
 }
 
+/// What a plugin's own settings hold, for the keys that use them. Secrets are
+/// references here, as in the file.
+#[derive(Debug, Default, PartialEq)]
+pub struct SharedSettings {
+    pub settings: Value,
+    /// Key and label of each required field that is not filled in.
+    missing: Vec<(String, String)>,
+}
+
+impl SharedSettings {
+    fn new(form: &Form, settings: Value) -> Self {
+        let missing = form.missing(&settings);
+        let missing = missing
+            .into_iter()
+            .map(|f| (f.key.clone(), f.label.clone()))
+            .collect();
+        Self { settings, missing }
+    }
+
+    /// The labels of what a key with this form and these settings waits for.
+    fn missing_for(&self, form: Option<&Form>, settings: &Value) -> Vec<String> {
+        // A choice that could use the shared value, but holds another.
+        let replaced = |key: &str| {
+            form.is_some_and(|form| {
+                form.fields.iter().any(|f| {
+                    let shares = |o: &&deckly_plugin_host::proto::Choice| {
+                        o.shared.iter().any(|shared| shared == key)
+                    };
+                    f.options.iter().find(shares).is_some_and(|option| {
+                        form.value(settings, &f.key).and_then(Value::as_str)
+                            != Some(option.value.as_str())
+                    })
+                })
+            })
+        };
+        self.missing
+            .iter()
+            .filter(|(key, _)| !replaced(key))
+            .map(|(_, label)| label.clone())
+            .collect()
+    }
+}
+
+/// Reads the own settings of `only`, or of every plugin with a form for
+/// them, into [`runtime::State::shared`]; true when that changed anything.
+/// A copy that has not started or may not use them has none, and does not
+/// count as waiting for any.
+pub fn refresh_shared(host: &Host, state: &Shared, only: Option<&str>) -> bool {
+    // One at a time, so an older reading never replaces a newer one.
+    static READING: Mutex<()> = Mutex::new(());
+    let _reading = READING.lock().unwrap_or_else(PoisonError::into_inner);
+    let plugins = runtime::lock(state).catalog.plugins.clone();
+    let mut changed = false;
+    if only.is_none() {
+        let has_form = |id: &String| plugins.iter().any(|p| p.id == *id && p.form.is_some());
+        let shared = &mut runtime::lock(state).shared;
+        let before = shared.len();
+        shared.retain(|id, _| has_form(id));
+        changed = shared.len() != before;
+    }
+    for plugin in plugins.iter().filter(|p| only.is_none_or(|id| p.id == id)) {
+        let Some(form) = &plugin.form else {
+            continue;
+        };
+        let origin = host.origin(&plugin.id);
+        let owner = secrets::Owner::new(&plugin.id, origin.as_ref());
+        let next = if origin.is_some() && secrets::withheld(owner).is_none() {
+            SharedSettings::new(form, load_global(owner))
+        } else {
+            SharedSettings::default()
+        };
+        let shared = &mut runtime::lock(state).shared;
+        if shared.get(&plugin.id).is_none_or(|old| **old != next) {
+            shared.insert(plugin.id.clone(), Arc::new(next));
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// The form of a plugin's own settings, as the catalog knows it.
 pub fn global_form(state: &Shared, id: &str) -> Option<Arc<deckly_plugin_host::proto::Form>> {
     let s = runtime::lock(state);
@@ -744,6 +841,7 @@ impl Worker {
         state.forget_stopped(&plugins);
         state.catalog = Catalog { plugins };
         drop(state);
+        refresh_shared(&self.host, &self.state, None);
         self.redraw();
     }
 
@@ -912,6 +1010,9 @@ impl Worker {
                 }
                 self.save_global(owner, &settings);
                 runtime::lock(&self.state).globals_version += 1;
+                if refresh_shared(&self.host, &self.state, Some(plugin)) {
+                    self.redraw();
+                }
                 (self.repaint)();
                 if self
                     .host
@@ -1284,10 +1385,30 @@ pub fn store_global(owner: secrets::Owner<'_>, settings: &Value) -> Result<(), S
             // The form saves on every edit. Write the entire temporary
             // file before the atomic rename, without an fsync per keystroke.
             std::io::Write::write_all(&mut file, text.as_bytes())?;
-            file.persist(&path).map_err(|e| e.error)
+            swap_in(file, &path)
         })
-        .map(drop)
         .map_err(|e| e.to_string())
+}
+
+/// Held while a file with global settings is read or swapped: Windows does
+/// not replace a file that is open.
+static GLOBAL_FILES: RwLock<()> = RwLock::new(());
+
+/// Puts the written file in the place of the old one. Another program, such
+/// as a virus scanner, may have that open for a moment.
+fn swap_in(mut file: tempfile::NamedTempFile, path: &Path) -> std::io::Result<()> {
+    const TRIES: u32 = 20;
+    let _swapping = GLOBAL_FILES.write().unwrap_or_else(PoisonError::into_inner);
+    for _ in 1..TRIES {
+        match file.persist(path) {
+            Err(e) if cfg!(windows) && e.error.kind() == std::io::ErrorKind::PermissionDenied => {
+                file = e.file;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            done => return done.map(drop).map_err(|e| e.error),
+        }
+    }
+    file.persist(path).map(drop).map_err(|e| e.error)
 }
 
 /// The folder in the configuration folder that holds global settings.
@@ -1367,8 +1488,9 @@ pub fn has_older_global(plugin: &str) -> bool {
 /// The global settings of a plugin's copy; none for one that may not use
 /// what the plugin saved.
 pub fn load_global(owner: secrets::Owner<'_>) -> Value {
-    global_settings_file(owner)
-        .ok()
+    let path = global_settings_file(owner);
+    let _reading = GLOBAL_FILES.read().unwrap_or_else(PoisonError::into_inner);
+    path.ok()
         .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.len() <= MAX_GLOBAL_SETTINGS_BYTES as u64))
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
@@ -1478,6 +1600,43 @@ fn percent_decode(text: &str) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_key_waits_only_for_settings_it_uses() {
+        let own: Form = serde_json::from_value(json!({"fields": [
+            {"kind": "text", "key": "address", "label": "Address", "required": true},
+            {"kind": "secret", "key": "password", "label": "Password", "required": true}
+        ]}))
+        .unwrap();
+        let shared = SharedSettings::new(&own, json!({}));
+        assert_eq!(
+            shared.missing_for(None, &json!({})),
+            ["Address", "Password"]
+        );
+        // A key with a connection of its own does not wait for the shared one.
+        let form: Form = serde_json::from_value(json!({"fields": [
+            {"kind": "choice", "key": "at", "label": "Connection", "default": "inherit",
+             "options": [
+                {"value": "inherit", "shared": ["address", "password"]},
+                {"value": "own", "label": "Another"}
+             ]}
+        ]}))
+        .unwrap();
+        assert_eq!(shared.missing_for(Some(&form), &json!({})).len(), 2);
+        assert!(
+            shared
+                .missing_for(Some(&form), &json!({"at": "own"}))
+                .is_empty()
+        );
+        // Filled in, the secret by its reference.
+        let filled =
+            json!({"address": "localhost", "password": {"deckly_secret": "global.password"}});
+        assert!(
+            SharedSettings::new(&own, filled)
+                .missing_for(None, &json!({}))
+                .is_empty()
+        );
+    }
+
     /// Regression: the settings file was cut short first and written after,
     /// so a full disk emptied it.
     #[cfg(unix)]
@@ -1510,6 +1669,28 @@ mod tests {
         let large = json!({"city": "x".repeat(64 * 1024)});
         store_global(plugin, &large).unwrap_err();
         assert_eq!(load_global(plugin), old);
+    }
+
+    /// Regression: on Windows, settings that something else in Deckly was
+    /// reading at that moment could not be replaced.
+    #[test]
+    fn settings_are_saved_while_they_are_read() {
+        let plugin = secrets::Owner::new("com.example.busy", Some(&Origin::Manual));
+        store_global(plugin, &json!({"n": 0})).unwrap();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| {
+                    while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                        assert!(load_global(plugin)["n"].is_number());
+                    }
+                });
+            }
+            let saved = (1..=200).try_for_each(|n| store_global(plugin, &json!({"n": n})));
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            saved.unwrap();
+        });
+        assert_eq!(load_global(plugin), json!({"n": 200}));
     }
 
     /// Regression: global settings were kept by plugin id alone, so a copy

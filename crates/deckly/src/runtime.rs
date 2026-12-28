@@ -55,6 +55,9 @@ pub struct State {
     /// Counts the times a plugin stored its global settings, so an open
     /// settings window reads them again.
     pub globals_version: u64,
+    /// The own settings of Deckly plugins that have a form for them, by
+    /// plugin ([`plugins::refresh_shared`]).
+    pub shared: HashMap<String, Arc<plugins::SharedSettings>>,
     /// Holds actions back while the computer is locked.
     pub gate: Gate,
     /// Shows profiles by the application in the foreground.
@@ -80,6 +83,7 @@ impl State {
             previous: HashMap::new(),
             choices: crate::forms::Answers::default(),
             globals_version: 0,
+            shared: HashMap::new(),
             folder_exit: folder_exit::Timers::default(),
         }
     }

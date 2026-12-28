@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
 /// How long after no answer the name of a saved value is asked for again.
-const ASK_AGAIN: Duration = Duration::from_secs(2);
+pub(super) const ASK_AGAIN: Duration = Duration::from_secs(2);
 
 /// How long the user must stop typing before the plugin is asked.
 const PAUSE: Duration = Duration::from_millis(250);
@@ -127,9 +127,12 @@ impl Search {
 impl FormState {
     /// The label of a search field's saved value, asked from the plugin; the
     /// value itself when the plugin does not know it. A plugin that is just
-    /// starting does not answer, so it is asked again.
-    fn saved_label(
+    /// starting does not answer, so it is asked again. The answer is kept
+    /// under `slot`: the field's key, or another name for a field of the
+    /// plugin-wide form.
+    pub(super) fn saved_label(
         &mut self,
+        slot: &str,
         key: &str,
         selected: &str,
         place: &Place<'_>,
@@ -139,18 +142,19 @@ impl FormState {
         if selected.is_empty() {
             return String::new();
         }
-        let failed = matches!(self.options.get(key), Some(Options::Failed(_)));
-        let asked = self.named.get(key).is_some_and(|(value, at)| {
+        let failed = matches!(self.options.get(slot), Some(Options::Failed(_)));
+        let asked = self.named.get(slot).is_some_and(|(value, at)| {
             value == selected && !(failed && now.duration_since(*at) >= ASK_AGAIN)
         });
         if !asked {
             self.named
-                .insert(key.to_owned(), (selected.to_owned(), now));
-            self.ask(key, place, settings);
+                .insert(slot.to_owned(), (selected.to_owned(), now));
+            let options = self.request(key, None, place, settings);
+            self.options.insert(slot.to_owned(), options);
         }
         let mut shared = crate::runtime::lock(place.state);
-        self.poll(key, &mut shared.choices, now);
-        match self.options.get(key) {
+        self.poll(slot, &mut shared.choices, now);
+        match self.options.get(slot) {
             Some(Options::Loading { .. } | Options::Failed(_)) => "…".to_owned(),
             Some(Options::Ready(options)) => options
                 .iter()
@@ -172,7 +176,7 @@ impl FormState {
         let key = field.key.as_str();
         let now = Instant::now();
         let selected = current.and_then(Value::as_str).unwrap_or_default();
-        let saved = self.saved_label(key, selected, place, settings, now);
+        let saved = self.saved_label(key, key, selected, place, settings, now);
         if matches!(self.options.get(key), Some(Options::Failed(_))) {
             ui.ctx().request_repaint_after(ASK_AGAIN);
         }

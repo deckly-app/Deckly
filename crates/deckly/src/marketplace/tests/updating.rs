@@ -909,7 +909,7 @@ fn removing_a_plugin_forgets_its_way_back() {
     assert!(crate::kept_settings::has(TIMER, &kept));
     let copy = rig.copy(TIMER);
     let manager = &rig.screen.window.manager;
-    manager.remove(&copy, Also::default());
+    manager.remove(&copy, Also::default(), false);
     assert_eq!(rig.finish(TIMER), None);
     assert!(!crate::kept_settings::has(TIMER, &kept));
     let left = std::fs::read_dir(rig.root.path().join("plugins")).unwrap();
