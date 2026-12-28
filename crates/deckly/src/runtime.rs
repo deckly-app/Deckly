@@ -251,14 +251,16 @@ impl State {
             return;
         }
         let now = Instant::now();
-        let seconds = timer::Config::read(&key.settings).seconds;
+        let timer::Config {
+            seconds, smooth, ..
+        } = timer::Config::read(&key.settings);
         let owner = audio::Owner::Key(handle, context.to_owned());
         let silenced = self.sounds.stop_if(|o| *o == owner);
         // A press that ends a long sound does not start the timer again.
         if silenced && self.timers.display(handle, context, seconds, now).is_none() {
             return;
         }
-        if let Err(e) = self.timers.press(handle, context, seconds, now) {
+        if let Err(e) = self.timers.press(handle, context, seconds, smooth, now) {
             self.fail(context, e);
         }
     }
@@ -268,7 +270,8 @@ impl State {
         let mut timers = std::mem::take(&mut self.timers);
         timers.retain(|context, seconds| {
             self.timer_config(context)
-                .is_some_and(|c| c.seconds == seconds)
+                .filter(|c| c.seconds == seconds)
+                .map(|c| c.smooth)
         });
         self.timers = timers;
         if let Some(owner) = self.sounds.owner().cloned()
@@ -569,6 +572,13 @@ impl State {
         let mut h = DefaultHasher::new();
         serde_json::to_vec(&page).unwrap_or_default().hash(&mut h);
         h.finish()
+    }
+
+    /// Whether the key a context names is on the page a device shows.
+    fn shows(&self, serial: &str, context: &str) -> bool {
+        plugins::key_index(context)
+            .and_then(|key| self.context(serial, key))
+            .is_some_and(|shown| shown == context)
     }
 
     /// The context of a key on what a device shows now.
@@ -1714,7 +1724,11 @@ fn next_wake(state: &Shared, links: &Links, groups: &Groups) -> Option<Instant> 
         .chain(s.next_mark_end())
         .chain(s.follower.deadline())
         .chain(s.folder_exit.deadline())
-        .chain(s.timers.next_wake(Instant::now()))
+        .chain(s.timers.next_wake(Instant::now(), |handle, context| {
+            links
+                .get(&handle)
+                .is_some_and(|l| l.enabled && !l.asleep && s.shows(&l.serial, context))
+        }))
         // A hidden ring has nothing to redraw.
         .chain(
             s.settings
@@ -3133,10 +3147,7 @@ mod tests {
             deck.key(0, false);
         };
         tap(&mut deck);
-        assert!(matches!(
-            shown(&deck),
-            Some(timer::Display::Running { total: 60, .. })
-        ));
+        assert!(matches!(shown(&deck), Some(timer::Display::Running { .. })));
         tap(&mut deck);
         assert!(matches!(shown(&deck), Some(timer::Display::Paused { .. })));
         tap(&mut deck);
@@ -3161,6 +3172,10 @@ mod tests {
         let id = s.profiles[0].id.clone();
         s.set_page(&id, 1);
         let later = Instant::now() + Duration::from_secs(5);
+        assert!(!s.shows("S1", &context));
+        s.set_page(&id, 0);
+        assert!(s.shows("S1", &context));
+        s.set_page(&id, 1);
         assert!(s.update_timers(later));
         assert_eq!(
             s.timer_display(1, &context, &key, later),
@@ -3175,7 +3190,7 @@ mod tests {
         let mut s = lock(&deck.state);
         let context = s.context("S1", 0).unwrap();
         let now = Instant::now();
-        s.timers.press(1, &context, 5, now).unwrap();
+        s.timers.press(1, &context, 5, true, now).unwrap();
         let quiet = timer(5, audio::Sound::None);
         s.profiles[0].pages[0].keys.insert(0, quiet.clone());
         s.prune_timers();
@@ -3185,7 +3200,7 @@ mod tests {
             .insert(0, timer(6, audio::Sound::Bell));
         // Even before the queued edit notification is processed.
         assert!(s.update_timers(now + Duration::from_secs(5)));
-        assert_eq!(s.timers.next_wake(now), None);
+        assert_eq!(s.timers.next_wake(now, |_, _| true), None);
         assert_eq!(s.sounds.owner(), None);
     }
 

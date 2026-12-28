@@ -323,26 +323,25 @@ impl Renderer {
         use egui_phosphor::regular as i;
         use timer::Display;
         let px = img.width() as f32;
-        let (left, total, color, glyph) = match display {
+        // A timer not started and a finished one have a whole ring.
+        let (left, ring, color, glyph) = match display {
             None => {
                 let seconds = timer::Config::read(&key.settings).seconds;
-                (seconds, seconds, RING_TRACK, None)
+                (seconds, timer::RING, RING_TRACK, None)
             }
-            Some(Display::Running { left, total }) if left <= TIMER_LAST => {
-                (left, total, TIMER_LAST_COLOR, None)
+            Some(Display::Running { left, ring }) if left <= TIMER_LAST => {
+                (left, ring, TIMER_LAST_COLOR, None)
             }
-            Some(Display::Running { left, total }) => (left, total, TIMER_COLOR, None),
-            Some(Display::Paused { left, total }) => {
-                (left, total, TIMER_PAUSED_COLOR, Some(i::PAUSE))
+            Some(Display::Running { left, ring }) => (left, ring, TIMER_COLOR, None),
+            Some(Display::Paused { left, ring }) => {
+                (left, ring, TIMER_PAUSED_COLOR, Some(i::PAUSE))
             }
             Some(Display::Finished { lit }) => {
                 let color = if lit { YES_COLOR } else { RING_TRACK };
-                (0, 0, color, Some(i::CHECK))
+                (0, timer::RING, color, Some(i::CHECK))
             }
         };
-        // A finished timer's ring is whole.
-        let gone = 1.0 - left as f32 / total.max(left).max(1) as f32;
-        let gone = if total == 0 { 0.0 } else { gone * TAU };
+        let gone = (1.0 - f32::from(ring) / f32::from(timer::RING)) * TAU;
         draw_ring_with(img, RingStyle::MAX_SIZE, |angle| {
             if angle >= gone { color } else { RING_TRACK }
         });
@@ -2085,15 +2084,15 @@ mod tests {
             None,
             Some(timer::Display::Running {
                 left: 60,
-                total: 60,
+                ring: 9000,
             }),
             Some(timer::Display::Running {
                 left: 59,
-                total: 60,
+                ring: 9000,
             }),
             Some(timer::Display::Paused {
                 left: 59,
-                total: 60,
+                ring: 9000,
             }),
             Some(timer::Display::Finished { lit: true }),
             Some(timer::Display::Finished { lit: false }),

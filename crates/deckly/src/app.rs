@@ -323,6 +323,8 @@ pub struct App {
     runtime: Sender<Msg>,
     renderer: Renderer,
     textures: HashMap<(u64, u32), TextureHandle>,
+    /// Pictures of running timers, which are soon out of date.
+    timer_textures: HashMap<(u64, u32), TextureHandle>,
     /// One texture per animated key and size, redrawn as its frames change,
     /// with the hash of the frame it holds.
     animated: HashMap<(u64, u32), (u64, TextureHandle)>,
@@ -424,6 +426,7 @@ impl App {
             runtime: background.runtime.clone(),
             renderer: Renderer::new(),
             textures: HashMap::new(),
+            timer_textures: HashMap::new(),
             animated: HashMap::new(),
             selected_device: None,
             offline_profile: None,
@@ -659,17 +662,22 @@ impl App {
             self.animated.insert((slot, px), (hash, tex));
             return id;
         }
-        if let Some(t) = self.textures.get(&(hash, px)) {
+        let (textures, most) = if live.timer.is_some() {
+            (&mut self.timer_textures, 64)
+        } else {
+            (&mut self.textures, 512)
+        };
+        if let Some(t) = textures.get(&(hash, px)) {
             return t.id();
         }
-        if self.textures.len() > 512 {
-            self.textures.clear();
+        if textures.len() > most {
+            textures.clear();
         }
         let img = self.renderer.render_on(key, px, live, overlay, backdrop);
         let color = ColorImage::from_rgba_unmultiplied([px as usize, px as usize], img.as_raw());
         let tex = ctx.load_texture(format!("key-{hash:x}-{px}"), color, TextureOptions::LINEAR);
         let id = tex.id();
-        self.textures.insert((hash, px), tex);
+        textures.insert((hash, px), tex);
         id
     }
 
@@ -3608,6 +3616,16 @@ impl App {
 
         label(ui, "When done");
         ui.checkbox(&mut config.flash, "Flash until pressed");
+        ui.end_row();
+        label(ui, "Ring");
+        ui.vertical(|ui| {
+            ui.checkbox(&mut config.smooth, "Smooth animation");
+            ui.label(
+                RichText::new("Uses a little more CPU on timers under 4 minutes")
+                    .color(TEXT_FAINT)
+                    .small(),
+            );
+        });
         ui.end_row();
         label(ui, "On the device");
         ui.add(
@@ -6685,6 +6703,7 @@ mod clipboard_tests {
             runtime: background.runtime.clone(),
             renderer: Renderer::new(),
             textures: HashMap::new(),
+            timer_textures: HashMap::new(),
             animated: HashMap::new(),
             selected_device: None,
             offline_profile: None,

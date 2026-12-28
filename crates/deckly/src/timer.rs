@@ -37,6 +37,8 @@ pub struct Config {
     pub volume: u8,
     /// A finished timer flashes until its key is pressed.
     pub flash: bool,
+    /// The ring moves several times a second on a short timer.
+    pub smooth: bool,
 }
 
 impl Default for Config {
@@ -46,6 +48,7 @@ impl Default for Config {
             sound: Sound::Chime,
             volume: 70,
             flash: true,
+            smooth: false,
         }
     }
 }
@@ -60,6 +63,7 @@ impl Config {
                     .unwrap_or(or)
             })
         };
+        let on = |name: &str, or| settings.get(name).and_then(Value::as_bool).unwrap_or(or);
         let text = |name: &str| settings.get(name).and_then(Value::as_str);
         Self {
             seconds: number("seconds", 1, MAX_SECONDS, default.seconds),
@@ -69,10 +73,8 @@ impl Config {
             volume: number("volume", 0, 100, default.volume.into())
                 .try_into()
                 .unwrap_or(default.volume),
-            flash: settings
-                .get("flash")
-                .and_then(Value::as_bool)
-                .unwrap_or(default.flash),
+            flash: on("flash", default.flash),
+            smooth: on("smooth", default.smooth),
         }
     }
 
@@ -82,6 +84,7 @@ impl Config {
             "sound": self.sound.id(),
             "volume": self.volume,
             "flash": self.flash,
+            "smooth": self.smooth,
         });
         if let Sound::File(path) = &self.sound {
             settings["file"] = json!(path.to_string_lossy());
@@ -90,17 +93,41 @@ impl Config {
     }
 }
 
+/// A whole ring.
+pub const RING: u16 = 10_000;
+/// Moves of a smooth ring from full to empty: about one per pixel of its
+/// length on a 72 px key, so more would not be seen.
+const SMOOTH_STEPS: u32 = 240;
+const MAX_FRAMES: u32 = 15;
+
+/// How often a second the ring of a timer moves. A long timer's moves less
+/// than a pixel a second, so its ring needs nothing extra to be smooth.
+fn frames(seconds: u32, smooth: bool) -> u32 {
+    if smooth {
+        SMOOTH_STEPS.div_ceil(seconds.max(1)).clamp(1, MAX_FRAMES)
+    } else {
+        1
+    }
+}
+
+/// How much of the ring is left, moving `frames` times a second.
+fn ring(left: Duration, seconds: u32, frames: u32) -> u16 {
+    let steps = (left.as_nanos() * u128::from(frames)).div_ceil(1_000_000_000);
+    let all = u128::from(seconds.max(1)) * u128::from(frames);
+    u16::try_from(steps * u128::from(RING) / all).map_or(RING, |r| r.min(RING))
+}
+
 /// What a started timer's key shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Display {
-    /// Seconds left, of all the seconds.
+    /// Seconds left, and how much of the ring is, of [`RING`].
     Running {
         left: u32,
-        total: u32,
+        ring: u16,
     },
     Paused {
         left: u32,
-        total: u32,
+        ring: u16,
     },
     /// `lit` turns on and off while the key flashes.
     Finished {
@@ -191,6 +218,7 @@ struct Timer {
     /// The length it was started with; a key edited to another one no
     /// longer shows this countdown.
     seconds: u32,
+    smooth: bool,
     phase: Phase,
 }
 
@@ -222,6 +250,7 @@ impl Timers {
         handle: Handle,
         context: &str,
         seconds: u32,
+        smooth: bool,
         now: Instant,
     ) -> Result<(), String> {
         let id = (handle, context.to_owned());
@@ -250,7 +279,12 @@ impl Timers {
         }
         let deadline = now + Duration::from_secs(u64::from(seconds));
         let phase = Phase::Running { deadline };
-        self.timers.insert(id, Timer { seconds, phase });
+        let timer = Timer {
+            seconds,
+            smooth,
+            phase,
+        };
+        self.timers.insert(id, timer);
         Ok(())
     }
 
@@ -270,17 +304,22 @@ impl Timers {
             .timers
             .get(&(handle, context.to_owned()))
             .filter(|t| t.seconds == seconds)?;
+        let frames = frames(seconds, timer.smooth);
         Some(match timer.phase {
-            Phase::Running { deadline } => match whole(deadline.saturating_duration_since(now)) {
-                0 => Display::Finished { lit: true },
-                left => Display::Running {
-                    left,
-                    total: seconds,
-                },
-            },
+            Phase::Running { deadline } => {
+                let left = deadline.saturating_duration_since(now);
+                if left.is_zero() {
+                    Display::Finished { lit: true }
+                } else {
+                    Display::Running {
+                        left: whole(left),
+                        ring: ring(left, seconds, frames),
+                    }
+                }
+            }
             Phase::Paused { left } => Display::Paused {
                 left: whole(left),
-                total: seconds,
+                ring: ring(left, seconds, frames),
             },
             Phase::Finished { since, flash } => {
                 let shown = now.saturating_duration_since(since);
@@ -297,10 +336,15 @@ impl Timers {
         self.holds.retain(|(h, _), _| *h != handle);
     }
 
-    /// Keeps the timers whose key, by context and length, is still there.
-    pub fn retain(&mut self, mut valid: impl FnMut(&str, u32) -> bool) {
-        self.timers
-            .retain(|(_, context), t| valid(context, t.seconds));
+    /// Keeps the timers whose key is still there. `smooth` says, by context
+    /// and length, whether the key's ring is smooth, or nothing when the key
+    /// is gone.
+    pub fn retain(&mut self, mut smooth: impl FnMut(&str, u32) -> Option<bool>) {
+        self.timers.retain(|(_, context), t| {
+            let now = smooth(context, t.seconds);
+            t.smooth = now.unwrap_or(t.smooth);
+            now.is_some()
+        });
     }
 
     /// Moves timers on. `expired` hears of each end once and says whether
@@ -341,14 +385,22 @@ impl Timers {
         changed
     }
 
-    /// When a key's picture changes next. A paused timer has nothing to do.
-    pub fn next_wake(&self, now: Instant) -> Option<Instant> {
+    /// When a key's picture changes next. A paused timer has nothing to do,
+    /// and a ring nobody sees, as `seen` says, moves only with the seconds.
+    pub fn next_wake(&self, now: Instant, seen: impl Fn(Handle, &str) -> bool) -> Option<Instant> {
         self.timers
-            .values()
-            .filter_map(|t| match t.phase {
+            .iter()
+            .filter_map(|((handle, context), t)| match t.phase {
                 Phase::Running { deadline } => {
-                    let left = whole(deadline.saturating_duration_since(now));
-                    let after = Duration::from_secs(u64::from(left.saturating_sub(1)));
+                    let frames = match frames(t.seconds, t.smooth) {
+                        1 => 1,
+                        frames if seen(*handle, context) => frames,
+                        _ => 1,
+                    };
+                    let left = deadline.saturating_duration_since(now).as_nanos();
+                    let steps = (left * u128::from(frames)).div_ceil(1_000_000_000);
+                    let after = steps.saturating_sub(1) * 1_000_000_000 / u128::from(frames);
+                    let after = Duration::from_nanos(u64::try_from(after).unwrap_or(0));
                     Some(deadline.checked_sub(after).unwrap_or(deadline))
                 }
                 Phase::Paused { .. } => None,
@@ -376,7 +428,10 @@ mod tests {
     }
 
     fn running(left: u32, total: u32) -> Option<Display> {
-        Some(Display::Running { left, total })
+        Some(Display::Running {
+            left,
+            ring: (left * u32::from(RING) / total) as u16,
+        })
     }
 
     #[test]
@@ -400,6 +455,7 @@ mod tests {
                 sound,
                 volume: 15,
                 flash: false,
+                smooth: true,
             };
             assert_eq!(read(config.settings()), config);
         }
@@ -453,12 +509,18 @@ mod tests {
         let mut timers = Timers::default();
         let now = Instant::now();
         let show = |t: &Timers, at| t.display(1, KEY, 3, now + ms(at));
-        timers.press(1, KEY, 3, now).unwrap();
+        timers.press(1, KEY, 3, false, now).unwrap();
         timers.release(1, KEY);
         assert_eq!(show(&timers, 999), running(3, 3));
         assert_eq!(show(&timers, 1000), running(2, 3));
-        assert_eq!(timers.next_wake(now + ms(1400)), Some(now + ms(2000)));
-        assert_eq!(timers.next_wake(now + ms(2500)), Some(now + ms(3000)));
+        assert_eq!(
+            timers.next_wake(now + ms(1400), |_, _| true),
+            Some(now + ms(2000))
+        );
+        assert_eq!(
+            timers.next_wake(now + ms(2500), |_, _| true),
+            Some(now + ms(3000))
+        );
         let mut expired = Vec::new();
         assert!(timers.update(now + ms(3000), |h, context, seconds| {
             expired.push((h, context.to_owned(), seconds));
@@ -469,7 +531,7 @@ mod tests {
         assert!(!timers.update(now + ms(4000), |_, _, _| panic!("already expired")));
         assert!(timers.update(now + ms(6000), |_, _, _| panic!("already expired")));
         assert_eq!(show(&timers, 6000), None);
-        assert_eq!(timers.next_wake(now + ms(6000)), None);
+        assert_eq!(timers.next_wake(now + ms(6000), |_, _| true), None);
     }
 
     #[test]
@@ -478,32 +540,32 @@ mod tests {
         let now = Instant::now();
         let show = |t: &Timers, at| t.display(1, KEY, 60, now + ms(at));
         let tap = |t: &mut Timers, at| {
-            t.press(1, KEY, 60, now + ms(at)).unwrap();
+            t.press(1, KEY, 60, false, now + ms(at)).unwrap();
             t.release(1, KEY);
         };
         tap(&mut timers, 0);
         tap(&mut timers, 10_000);
         let paused = Some(Display::Paused {
             left: 50,
-            total: 60,
+            ring: 8333,
         });
         assert_eq!(show(&timers, 500_000), paused);
         // A paused timer wakes nobody and never ends.
-        assert_eq!(timers.next_wake(now + ms(500_000)), None);
+        assert_eq!(timers.next_wake(now + ms(500_000), |_, _| true), None);
         assert!(!timers.update(now + ms(500_000), |_, _, _| panic!("paused")));
         tap(&mut timers, 600_000);
         assert_eq!(show(&timers, 605_000), running(45, 60));
 
-        timers.press(1, KEY, 60, now + ms(605_000)).unwrap();
+        timers.press(1, KEY, 60, false, now + ms(605_000)).unwrap();
         assert_eq!(
-            timers.next_wake(now + ms(605_000)),
+            timers.next_wake(now + ms(605_000), |_, _| true),
             Some(now + ms(605_000) + HOLD)
         );
         assert!(timers.update(now + ms(605_000) + HOLD, |_, _, _| panic!("reset")));
         assert_eq!(show(&timers, 606_000), None);
         // Holding the press that starts a timer does not reset it.
         timers.release(1, KEY);
-        timers.press(1, KEY, 60, now).unwrap();
+        timers.press(1, KEY, 60, false, now).unwrap();
         assert!(!timers.update(now + ms(5_000), |_, _, _| panic!("just started")));
         assert_eq!(show(&timers, 5_000), running(55, 60));
     }
@@ -512,23 +574,29 @@ mod tests {
     fn a_finished_timer_flashes_until_pressed_but_not_forever() {
         let mut timers = Timers::default();
         let now = Instant::now();
-        timers.press(1, KEY, 1, now).unwrap();
+        timers.press(1, KEY, 1, false, now).unwrap();
         timers.release(1, KEY);
         let end = now + ms(1000);
         timers.update(end, |_, _, _| Some(true));
         let lit = |t: &Timers, at| t.display(1, KEY, 1, end + at);
         assert_eq!(lit(&timers, ms(100)), Some(Display::Finished { lit: true }));
-        assert_eq!(timers.next_wake(end + ms(100)), Some(end + ms(500)));
+        assert_eq!(
+            timers.next_wake(end + ms(100), |_, _| true),
+            Some(end + ms(500))
+        );
         assert_eq!(
             lit(&timers, ms(500)),
             Some(Display::Finished { lit: false })
         );
-        assert_eq!(timers.next_wake(end + ms(500)), Some(end + ms(1000)));
+        assert_eq!(
+            timers.next_wake(end + ms(500), |_, _| true),
+            Some(end + ms(1000))
+        );
         let late = FLASH_FOR + ms(500);
         assert_eq!(lit(&timers, late), Some(Display::Finished { lit: true }));
-        assert_eq!(timers.next_wake(end + late), None);
+        assert_eq!(timers.next_wake(end + late, |_, _| true), None);
         // The press only puts it back; the next one starts it.
-        timers.press(1, KEY, 1, end + late).unwrap();
+        timers.press(1, KEY, 1, false, end + late).unwrap();
         assert_eq!(lit(&timers, late), None);
     }
 
@@ -536,9 +604,9 @@ mod tests {
     fn devices_and_edited_keys_have_their_own_timers() {
         let mut timers = Timers::default();
         let now = Instant::now();
-        timers.press(1, KEY, 60, now).unwrap();
-        timers.press(2, KEY, 60, now).unwrap();
-        timers.press(1, KEY, 60, now).unwrap();
+        timers.press(1, KEY, 60, false, now).unwrap();
+        timers.press(2, KEY, 60, false, now).unwrap();
+        timers.press(1, KEY, 60, false, now).unwrap();
         assert!(matches!(
             timers.display(1, KEY, 60, now),
             Some(Display::Paused { .. })
@@ -547,7 +615,38 @@ mod tests {
         assert_eq!(timers.display(2, KEY, 90, now), None);
         timers.remove_device(1);
         assert_eq!(timers.display(1, KEY, 60, now), None);
-        timers.retain(|_, seconds| seconds == 90);
-        assert_eq!(timers.next_wake(now), None);
+        timers.retain(|_, seconds| (seconds == 90).then_some(false));
+        assert_eq!(timers.next_wake(now, |_, _| true), None);
+    }
+
+    #[test]
+    fn a_smooth_ring_moves_only_as_often_as_it_shows() {
+        assert_eq!(
+            [5, 15, 60, 120, 240, 3600].map(|s| frames(s, true)),
+            [15, 15, 4, 2, 1, 1]
+        );
+        assert_eq!(frames(5, false), 1);
+
+        let mut timers = Timers::default();
+        let start = Instant::now();
+        timers.press(1, KEY, 60, true, start).unwrap();
+        // Each wake shows a new picture, four times a second, to the end.
+        let (mut now, mut shown, mut wakes) = (start, None, 0);
+        while let Some(Display::Running { left, ring }) = timers.display(1, KEY, 60, now) {
+            assert_ne!(shown, Some((left, ring)));
+            shown = Some((left, ring));
+            wakes += 1;
+            let next = timers.next_wake(now, |_, _| true).unwrap();
+            assert!(next > now);
+            now = next;
+        }
+        assert_eq!((now, wakes), (start + ms(60_000), 240));
+        // Out of sight, or switched off meanwhile, it moves with the seconds.
+        assert_eq!(
+            timers.next_wake(start, |_, _| false),
+            Some(start + ms(1000))
+        );
+        timers.retain(|_, _| Some(false));
+        assert_eq!(timers.next_wake(start, |_, _| true), Some(start + ms(1000)));
     }
 }

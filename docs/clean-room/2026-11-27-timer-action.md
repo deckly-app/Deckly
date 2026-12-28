@@ -48,7 +48,7 @@ Chosen by the project owner on 2026-12-29; not taken from the official app.
 
 - Settings: `seconds` (1 s to 99:59:59, 5 minutes at first), `sound` (`none`,
   `chime`, `bell`, `digital`, `gentle`, or `file` with a path in `file`),
-  `volume` (percent) and `flash`. Values out of range are clamped, wrong
+  `volume` (percent), `flash` and `smooth`. Values out of range are clamped, wrong
   types fall back to the default. Tests:
   `timer::tests::untrusted_settings_are_bounded_and_round_trip`,
   `timer::tests::typed_times_are_read_as_people_write_them`.
@@ -70,6 +70,12 @@ Chosen by the project owner on 2026-12-29; not taken from the official app.
   runtime wakes once a second per running timer and not at all for a paused
   one. Test:
   `timer::tests::deadlines_do_not_drift_and_expiration_only_fires_once`.
+- `smooth` (off at first, an experiment) moves the ring of a timer under
+  4 minutes several times a second: about once per pixel of the ring, at most
+  15 times, and only while the key is shown on an awake device. Measured on
+  2026-12-29 with a 15 s timer, an optimized build and no device: 0.8% of one
+  core instead of 0.07% for the runtime thread, without USB and the editor
+  window. Test: `timer::tests::a_smooth_ring_moves_only_as_often_as_it_shows`.
 - Switching pages or profiles does not stop a countdown. Test:
   `runtime::tests::a_timer_can_finish_on_another_page`.
 - Deleting the key or changing its duration ends the countdown; changing

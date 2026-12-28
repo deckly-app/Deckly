@@ -255,7 +255,9 @@ beginning. Pick a duration or type one (`5`, `1:30`, `90s`, `1h 20m`). When
 the time is up, the key flashes until it is pressed, or shows green for three
 seconds with "Flash until pressed" off, and plays a sound at the volume you
 set: a built-in one or your own file (WAV, MP3, OGG Vorbis, FLAC, M4A, AIFF).
-A press stops the sound. Switching pages or profiles does not stop a
+A press stops the sound. "Smooth
+animation" moves the ring of a timer under 4 minutes several times a second,
+for a little more CPU. Switching pages or profiles does not stop a
 countdown; quitting Deckly, or disconnecting or disabling the device, does.
 Use Delay inside a Multi Action to pause the sequence instead.
 

@@ -201,6 +201,11 @@ pub fn member_context_of(key_context: &str, list: usize, member: usize) -> Strin
 /// key its list and place in that list.
 type Place<'a> = (&'a str, u8, Option<(usize, usize)>);
 
+/// The key a context is on.
+pub(crate) fn key_index(context: &str) -> Option<u8> {
+    parse_context(context).map(|(_, key, _)| key)
+}
+
 fn parse_context(context: &str) -> Option<Place<'_>> {
     let mut parts = context.rsplitn(4, '.');
     if let (Some(member), Some(list), Some(key), Some(page)) =
