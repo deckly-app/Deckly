@@ -153,7 +153,7 @@ from the repository root use the same launcher. To install the checkout as
 your Deckly on Linux or macOS, in place of a release, run `cargo dev install`
 (see [CONTRIBUTING.md](CONTRIBUTING.md)). On Linux, building the app needs
 ALSA development files (`libasound2-dev` on Debian/Ubuntu, `alsa-lib-devel`
-on Fedora, `alsa-lib` on Arch) for the Timer chime.
+on Fedora, `alsa-lib` on Arch) for the Timer's sounds.
 
 Close existing Deckly instances before rebuilding, especially on Windows,
 where a running executable cannot be replaced: use Quit Deckly in the tray,
@@ -249,11 +249,15 @@ The list shows the installed applications' icons, loaded in the background
 for visible rows and cached while the picker is open. Missing or unreadable
 icons use Deckly's generic application symbol.
 
-Timer (under System) shows the countdown on the key and in the editor.
-Set its duration and whether to play a chime on the default audio output.
-Press the key again to cancel. Switching pages or profiles does not stop a
-countdown; disconnecting or disabling the device does. Use Delay inside a
-Multi Action to pause the sequence instead.
+Timer (under System) counts down on the key: a ring empties around the time
+left. Press the key to start, pause and go on; hold it to go back to the
+beginning. Pick a duration or type one (`5`, `1:30`, `90s`, `1h 20m`). When
+the time is up, the key flashes until it is pressed, or shows green for three
+seconds with "Flash until pressed" off, and plays a sound at the volume you
+set: a built-in one or your own file (WAV, MP3, OGG Vorbis, FLAC, M4A, AIFF).
+A press stops the sound. Switching pages or profiles does not stop a
+countdown; quitting Deckly, or disconnecting or disabling the device, does.
+Use Delay inside a Multi Action to pause the sequence instead.
 
 All built-in actions run on Linux and macOS. Open takes a file, folder, URL,
 program or `.desktop` file, or a full command with arguments, for example

@@ -169,7 +169,7 @@ pub const ACTIONS: &[ActionDef] = &[
         name: "Timer",
         category: Category::System,
         icon: icon::TIMER,
-        tooltip: "Count down on a key and optionally play a chime",
+        tooltip: "Count down on a key and play a sound at the end",
         defaults: || crate::timer::Config::default().settings(),
     },
     // Navigation, in the official list's order.
@@ -423,7 +423,6 @@ pub enum Outcome {
     Brightness(BrightnessChange),
     /// Sleep now, as if Sleep After had run out.
     Sleep,
-    Timer(crate::timer::Config),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -499,9 +498,9 @@ pub fn run(key: &KeyConfig) -> Result<Outcome, String> {
             _ => Err("this folder cannot be opened".into()),
         },
         PARENT_FOLDER => Ok(Outcome::ParentFolder),
-        // Only shows the page number; Delay is waited for by the sequence.
-        PAGE_INDICATOR | DELAY => Ok(Outcome::Done),
-        TIMER => Ok(Outcome::Timer(crate::timer::Config::read(s))),
+        // Only shows the page number; Delay is waited for by the sequence,
+        // and the runtime itself keeps timers.
+        PAGE_INDICATOR | DELAY | TIMER => Ok(Outcome::Done),
         BRIGHTNESS => {
             let value = int_setting(s, "value", 10).clamp(0, 100) as u8;
             let change = match str_setting(s, "mode") {

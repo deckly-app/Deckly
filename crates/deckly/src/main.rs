@@ -7,6 +7,7 @@ mod actions;
 mod animation;
 mod app;
 mod app_picker;
+mod audio;
 mod auto_switch;
 mod background;
 mod backup;

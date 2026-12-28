@@ -1,7 +1,7 @@
 # Timer action
 
 Deckly's Timer action (`com.deckly.system.timer`): `timer.rs`,
-`runtime/timer_audio.rs`, `actions.rs`, `render.rs`, `runtime.rs`.
+`audio.rs`, `actions.rs`, `render.rs`, `runtime.rs`.
 
 ## Sources and method
 
@@ -25,7 +25,7 @@ Deckly's Timer action (`com.deckly.system.timer`): `timer.rs`,
 
 - Added 2026-12-28, from the [walk through 8.0](2026-12-28-app-8-audit.md): the
   official Timer's settings are the seconds (30 at first) and a sound: none,
-  one of four built-in ones, or a file. Deckly has one chime, on or off.
+  one of four built-in ones, or a file. Deckly offers the same choices.
 
 ## Inferred
 
@@ -44,45 +44,59 @@ Deckly's Timer action (`com.deckly.system.timer`): `timer.rs`,
 
 ## Deckly's behavior
 
-- Settings: `seconds` (1 s to 99:59:59, out-of-range and wrong types are
-  clamped or fall back to 60 s) and `chime` (default on). Test:
-  `timer::tests::untrusted_settings_are_bounded_and_round_trip`.
-- A press starts the countdown; a press while it runs cancels it. The key
-  shows the time left (MM:SS, or HH:MM:SS from an hour), and a green 00:00
-  for 3 seconds when it ends. Time comes from a fixed deadline, so it does
-  not drift with redraws. Tests:
-  `timer::tests::deadlines_do_not_drift_and_expiration_only_fires_once`,
-  `render::tests::timer_draws_and_hashes_each_second_and_the_finished_state`.
-- The runtime wakes once a second per running timer, not more. The key image
-  is resent only when the shown second changes.
-- Switching pages or profiles does not stop a countdown; it ends and chimes
-  on time. Test:
-  `runtime::tests::a_timer_counts_on_its_key_and_can_finish_on_another_page`.
-- Editing or deleting the key ends its countdown; a countdown never rings
-  with settings the key no longer has. Test:
-  `runtime::tests::an_edited_timer_cannot_ring_and_a_muted_timer_still_finishes`.
+Chosen by the project owner on 2026-12-29; not taken from the official app.
+
+- Settings: `seconds` (1 s to 99:59:59, 5 minutes at first), `sound` (`none`,
+  `chime`, `bell`, `digital`, `gentle`, or `file` with a path in `file`),
+  `volume` (percent) and `flash`. Values out of range are clamped, wrong
+  types fall back to the default. Tests:
+  `timer::tests::untrusted_settings_are_bounded_and_round_trip`,
+  `timer::tests::typed_times_are_read_as_people_write_them`.
+- A press starts, pauses or continues the countdown. Holding the key of a
+  started timer for 0.6 s resets it. Tests:
+  `timer::tests::a_press_pauses_and_goes_on_and_a_hold_resets`,
+  `runtime::tests::a_timer_key_starts_pauses_and_resets_when_held`.
+- Because the key tells its own presses apart, it cannot be protected, like
+  Key Logic.
+- The key shows the time left inside a ring that empties clockwise: blue
+  while it runs, orange in the last 10 seconds, yellow when paused, green at
+  the end. The time makes room for the title at the top, middle or bottom.
+  Test: `render::tests::timer_draws_and_hashes_each_second_and_state`.
+- At the end the key flashes twice a second until pressed, for at most
+  5 minutes, then stays green, so a forgotten timer does not keep Deckly
+  awake. With `flash` off it is green for 3 seconds. Test:
+  `timer::tests::a_finished_timer_flashes_until_pressed_but_not_forever`.
+- Time comes from a fixed deadline, so it does not drift with redraws. The
+  runtime wakes once a second per running timer and not at all for a paused
+  one. Test:
+  `timer::tests::deadlines_do_not_drift_and_expiration_only_fires_once`.
+- Switching pages or profiles does not stop a countdown. Test:
+  `runtime::tests::a_timer_can_finish_on_another_page`.
+- Deleting the key or changing its duration ends the countdown; changing
+  only its sound, volume or flashing does not. Test:
+  `runtime::tests::an_edited_timer_ends_unless_only_its_sound_changed`.
 - Timers belong to one device: the same pinned key on two devices counts
-  separately. Disconnecting or disabling a device ends its timers. Test:
-  `timer::tests::a_second_press_cancels_only_that_devices_timer`.
+  separately. Disconnecting or disabling a device ends its timers and sound.
+  Test: `timer::tests::devices_and_edited_keys_have_their_own_timers`.
 - Timer cannot go in a Multi Action or Key Logic list: it needs a key of its
-  own to show the countdown and to be cancelled. Delay covers pauses in a
-  sequence.
-- The chime is a short two-note tone generated in code, played on the
-  system's default output by its own thread through `rodio` (WASAPI on
-  Windows, CoreAudio on macOS, ALSA on Linux, which PipeWire and PulseAudio
-  serve). Timers ending together share one chime. No output device is a
-  notice in the editor, not a failure of the timer. Test:
-  `timer_audio::tests::the_generated_chime_is_short_bounded_and_fades_at_each_end`;
-  `plays_on_the_default_audio_output` (ignored, plays a sound) passed on the
-  system above.
+  own. Delay covers pauses in a sequence.
+- Built-in sounds are generated in code. Files are decoded in Rust
+  (Symphonia, through `rodio`) while they play, once to the end. One sound
+  plays at a time; timers ending together share one. A press on the key stops
+  its sound. A file that cannot be played, or no output device, is a notice
+  in the editor, not a failure of the timer. Tests: `audio::tests`.
 - While the computer is locked, a press does not start a timer. A countdown
-  already running still ends and chimes.
+  already running still ends and plays its sound.
 
 ## Platforms
 
-- Windows, macOS: compile-checked only (`x86_64-pc-windows-msvc`,
-  `aarch64-apple-darwin`).
-- Linux Wayland (Hyprland): the editor showed Timer keys; the chime played.
-  Pressing a Timer key on a device was not run.
-- Linux X11: the code has nothing specific to X11 or Wayland (no window,
-  input or screen access). Not run under X11.
+- Sound goes to the system's default output: WASAPI on Windows, CoreAudio on
+  macOS, ALSA on Linux (which PipeWire and PulseAudio serve). The file dialog
+  is the native one, on Linux the desktop portal.
+- Linux: the built-in sounds and WAV, MP3, OGG, FLAC, M4A and AIFF files
+  played through PipeWire (`plays_on_the_default_audio_output`, ignored by
+  default). The editor was looked at as an X11 window (Xwayland); nothing in
+  the Timer is specific to X11 or Wayland.
+- Windows, macOS: type-checked only (`x86_64-pc-windows-msvc`,
+  `aarch64-apple-darwin`); not built, run or heard there.
+- Not run: a Timer key on a real device.

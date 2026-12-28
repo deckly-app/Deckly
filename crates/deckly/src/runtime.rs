@@ -15,7 +15,7 @@ use crate::plugins::{self, Overlay};
 use crate::protect::{self, Verdict};
 use crate::render::{self, Answer, Live, Renderer};
 use crate::sequence::{self, Press, Step};
-use crate::{store, timer};
+use crate::{audio, store, timer};
 use deckly_core::profile::{DEFAULT_PROFILE_NAME, MAX_FOLDER_DEPTH};
 use deckly_core::{
     DeviceKind, DeviceModel, KeyConfig, LockLook, Orientation, Page, Profile, Protection, Settings,
@@ -30,7 +30,6 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 mod folder_exit;
-mod timer_audio;
 
 pub type Shared = Arc<Mutex<State>>;
 
@@ -65,6 +64,8 @@ pub struct State {
     pub follower: Follower,
     folder_exit: folder_exit::Timers,
     timers: timer::Timers,
+    /// The sound of a finished timer, or one being tried in the settings.
+    pub sounds: audio::Sounds,
 }
 
 impl State {
@@ -88,6 +89,7 @@ impl State {
             shared: HashMap::new(),
             folder_exit: folder_exit::Timers::default(),
             timers: timer::Timers::default(),
+            sounds: audio::Sounds::default(),
         }
     }
 
@@ -228,32 +230,82 @@ impl State {
     ) -> Option<timer::Display> {
         (key.action == actions::TIMER)
             .then(|| {
-                self.timers
-                    .display(handle, context, timer::Config::read(&key.settings), now)
+                let seconds = timer::Config::read(&key.settings).seconds;
+                self.timers.display(handle, context, seconds, now)
             })
             .flatten()
     }
 
-    fn matches_timer(&self, context: &str, config: timer::Config) -> bool {
-        self.key_at(context).is_some_and(|key| {
-            key.action == actions::TIMER && timer::Config::read(&key.settings) == config
-        })
+    /// The settings of the Timer key a context names, if it still is one.
+    fn timer_config(&self, context: &str) -> Option<timer::Config> {
+        self.key_at(context)
+            .filter(|key| key.action == actions::TIMER)
+            .map(|key| timer::Config::read(&key.settings))
     }
 
+    /// A Timer key went down or up. It hears both on the runtime thread: a
+    /// hold is timed from the press.
+    fn timer_key(&mut self, handle: Handle, context: &str, key: &KeyConfig, pressed: bool) {
+        if !pressed {
+            self.timers.release(handle, context);
+            return;
+        }
+        let now = Instant::now();
+        let seconds = timer::Config::read(&key.settings).seconds;
+        let owner = audio::Owner::Key(handle, context.to_owned());
+        let silenced = self.sounds.stop_if(|o| *o == owner);
+        // A press that ends a long sound does not start the timer again.
+        if silenced && self.timers.display(handle, context, seconds, now).is_none() {
+            return;
+        }
+        if let Err(e) = self.timers.press(handle, context, seconds, now) {
+            self.fail(context, e);
+        }
+    }
+
+    /// Ends the timers and sounds of keys that were removed or changed.
     fn prune_timers(&mut self) {
         let mut timers = std::mem::take(&mut self.timers);
-        timers.retain(|context, config| self.matches_timer(context, config));
-        self.timers = timers;
-    }
-
-    fn update_timers(&mut self, now: Instant) -> (bool, bool) {
-        let mut timers = std::mem::take(&mut self.timers);
-        let mut chime = false;
-        let changed = timers.update(now, |context, config| {
-            chime |= config.chime && self.matches_timer(context, config);
+        timers.retain(|context, seconds| {
+            self.timer_config(context)
+                .is_some_and(|c| c.seconds == seconds)
         });
         self.timers = timers;
-        (changed, chime)
+        if let Some(owner) = self.sounds.owner().cloned()
+            && self.timer_config(owner.context()).is_none()
+        {
+            self.sounds.stop_if(|_| true);
+        }
+    }
+
+    /// Ends the timers of a device that is gone or switched off.
+    fn end_timers(&mut self, handle: Handle) {
+        self.timers.remove_device(handle);
+        self.sounds
+            .stop_if(|o| matches!(o, audio::Owner::Key(h, _) if *h == handle));
+    }
+
+    /// Moves timers on and plays the sound of one that ended; returns
+    /// whether keys may look different.
+    fn update_timers(&mut self, now: Instant) -> bool {
+        let mut timers = std::mem::take(&mut self.timers);
+        let mut sound = None;
+        let changed = timers.update(now, |handle, context, seconds| {
+            let config = self
+                .timer_config(context)
+                .filter(|c| c.seconds == seconds)?;
+            let flash = config.flash;
+            // Timers that end together share one sound.
+            if config.sound != audio::Sound::None {
+                sound = Some((audio::Owner::Key(handle, context.to_owned()), config));
+            }
+            Some(flash)
+        });
+        self.timers = timers;
+        if let Some((owner, config)) = sound {
+            self.sounds.play(owner, config.sound, config.volume);
+        }
+        changed
     }
 
     /// Returns the first profile for this device model, creating a default
@@ -552,7 +604,7 @@ pub enum Msg {
     ActiveWindow(Result<Vec<String>, String>),
     /// An action ended; the context is of the key that shows a failure.
     Outcome(Handle, String, Result<Outcome, String>),
-    TimerAudioFailed(String),
+    SoundEnded(audio::Ended),
     /// A sequence pressed or released a plugin action.
     PluginStep {
         handle: Handle,
@@ -700,7 +752,10 @@ pub fn start(state: Shared, repaint: Repaint, host: Option<Host>) -> Sender<Msg>
                 let _ = device_tx.send(Msg::Device(e));
             }))
         };
-        let alarm = timer_audio::start(action_tx.clone());
+        let sound_tx = action_tx.clone();
+        lock(&state).sounds.start(move |ended| {
+            let _ = sound_tx.send(Msg::SoundEnded(ended));
+        });
         let actions = start_action_worker(action_tx, gate.clone());
         let mut renderer = Renderer::new();
         let mut links: Links = HashMap::new();
@@ -729,12 +784,7 @@ pub fn start(state: Shared, repaint: Repaint, host: Option<Host>) -> Sender<Msg>
                 // A cancelled countdown takes its ring off the key too.
                 exited || s.folder_exit.deadline() != counting
             };
-            let (timer_changed, chime) = lock(&state).update_timers(Instant::now());
-            if chime
-                && let Err(std::sync::mpsc::TrySendError::Disconnected(())) = alarm.try_send(())
-            {
-                lock(&state).notify("Timer: audio worker unavailable");
-            }
+            let timer_changed = lock(&state).update_timers(Instant::now());
             if pressed || followed || exited || guarded || timer_changed {
                 refresh(&state, &devices, &mut renderer, &mut links, host.as_ref());
                 repaint();
@@ -797,7 +847,7 @@ pub fn start(state: Shared, repaint: Repaint, host: Option<Host>) -> Sender<Msg>
                     if let Some(serial) = s.device(handle).map(|d| d.serial.clone()) {
                         s.cancel_device_folder_exit(&serial);
                     }
-                    s.timers.remove_device(handle);
+                    s.end_timers(handle);
                     s.devices.retain(|d| d.handle != handle);
                     s.pressed.retain(|&(h, _)| h != handle);
                     let all = s
@@ -909,8 +959,13 @@ pub fn start(state: Shared, repaint: Repaint, host: Option<Host>) -> Sender<Msg>
                     refresh(&state, &devices, &mut renderer, &mut links, host.as_ref());
                     repaint();
                 }
-                Msg::TimerAudioFailed(e) => {
-                    lock(&state).notify(format!("Timer: could not play the chime: {e}"));
+                Msg::SoundEnded(audio::Ended { id, error }) => {
+                    let mut s = lock(&state);
+                    s.sounds.ended(id);
+                    if let Some(e) = error {
+                        s.notify(format!("Timer: could not play the sound: {e}"));
+                    }
+                    drop(s);
                     repaint();
                 }
                 Msg::PluginStep {
@@ -983,7 +1038,7 @@ fn apply_settings(state: &Shared, devices: &DeviceManager, links: &mut Links) {
     for (&handle, link) in links.iter_mut() {
         let prefs = s.settings.device(&link.serial);
         if !prefs.enabled {
-            s.timers.remove_device(handle);
+            s.end_timers(handle);
             if link.enabled {
                 devices.reset(handle);
             }
@@ -1196,6 +1251,9 @@ fn dispatch(
         }
         Some(hit) if hit.plugin => {
             plugin_key(tools.state, tools.host, tools.links, handle, &hit, pressed);
+        }
+        Some(hit) if hit.config.action == actions::TIMER => {
+            lock(tools.state).timer_key(handle, &hit.context, &hit.config, pressed);
         }
         Some(hit) if pressed => {
             let _ = tools.actions.send((handle, hit.context, hit.config));
@@ -1820,15 +1878,6 @@ fn apply_outcome(
     match result {
         // Sleep is handled by the runtime loop, which owns the device links.
         Ok(Outcome::Done | Outcome::Sleep) => {}
-        Ok(Outcome::Timer(config)) => {
-            if !s.gate.blocks(actions::TIMER)
-                && s.settings.device(&serial).enabled
-                && s.matches_timer(context, config)
-                && let Err(e) = s.timers.press(handle, context, config, Instant::now())
-            {
-                s.fail(context, e);
-            }
-        }
         Ok(Outcome::NextPage) => go_to_page(&mut s, (page + 1) % pages.max(1)),
         Ok(Outcome::PreviousPage) => go_to_page(
             &mut s,
@@ -3063,70 +3112,81 @@ mod tests {
         key
     }
 
-    #[test]
-    fn a_timer_counts_on_its_key_and_can_finish_on_another_page() {
+    fn timer(seconds: u32, sound: audio::Sound) -> KeyConfig {
         let config = timer::Config {
-            seconds: 5,
-            chime: true,
+            seconds,
+            sound,
+            ..timer::Config::default()
         };
-        let key = KeyConfig::new(actions::TIMER, config.settings());
-        let mut deck = Deck::new(key.clone());
-        deck.key(0, true);
-        deck.key(0, false);
-        let (handle, context, pressed) = deck.jobs.try_recv().unwrap();
-        apply_outcome(
-            &deck.state,
-            &deck.devices,
-            handle,
-            &context,
-            actions::run(&pressed),
-        );
-        // Read after the timer started: its deadline is at most 5 s away.
-        let start = Instant::now();
-        let mut s = lock(&deck.state);
-        assert_eq!(
-            s.timer_display(handle, &context, &key, start),
-            Some(timer::Display::Running(5))
-        );
-        let id = s.profiles[0].id.clone();
-        s.set_page(&id, 1);
-        let later = Instant::now() + Duration::from_secs(5);
-        assert_eq!(s.update_timers(later), (true, true));
-        assert_eq!(
-            s.timer_display(handle, &context, &key, later),
-            Some(timer::Display::Finished)
-        );
-        assert_eq!(s.update_timers(later), (false, false));
+        KeyConfig::new(actions::TIMER, config.settings())
     }
 
     #[test]
-    fn an_edited_timer_cannot_ring_and_a_muted_timer_still_finishes() {
-        let config = timer::Config {
-            seconds: 1,
-            chime: true,
+    fn a_timer_key_starts_pauses_and_resets_when_held() {
+        let key = timer(60, audio::Sound::None);
+        let mut deck = Deck::new(key.clone());
+        let context = lock(&deck.state).context("S1", 0).unwrap();
+        let shown =
+            |deck: &Deck| lock(&deck.state).timer_display(1, &context, &key, Instant::now());
+        let tap = |deck: &mut Deck| {
+            deck.key(0, true);
+            deck.key(0, false);
         };
-        let key = KeyConfig::new(actions::TIMER, config.settings());
-        let deck = Deck::new(key.clone());
+        tap(&mut deck);
+        assert!(matches!(
+            shown(&deck),
+            Some(timer::Display::Running { total: 60, .. })
+        ));
+        tap(&mut deck);
+        assert!(matches!(shown(&deck), Some(timer::Display::Paused { .. })));
+        tap(&mut deck);
+        assert!(matches!(shown(&deck), Some(timer::Display::Running { .. })));
+        deck.key(0, true);
+        assert!(lock(&deck.state).update_timers(Instant::now() + timer::HOLD));
+        assert_eq!(shown(&deck), None);
+        deck.key(0, false);
+        assert_eq!(shown(&deck), None);
+        // Nothing went through the action worker.
+        assert!(deck.jobs.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_timer_can_finish_on_another_page() {
+        let key = timer(5, audio::Sound::None);
+        let mut deck = Deck::new(key.clone());
+        deck.key(0, true);
+        deck.key(0, false);
+        let mut s = lock(&deck.state);
+        let context = s.context("S1", 0).unwrap();
+        let id = s.profiles[0].id.clone();
+        s.set_page(&id, 1);
+        let later = Instant::now() + Duration::from_secs(5);
+        assert!(s.update_timers(later));
+        assert_eq!(
+            s.timer_display(1, &context, &key, later),
+            Some(timer::Display::Finished { lit: true })
+        );
+        assert!(!s.update_timers(later));
+    }
+
+    #[test]
+    fn an_edited_timer_ends_unless_only_its_sound_changed() {
+        let deck = Deck::new(timer(5, audio::Sound::Bell));
         let mut s = lock(&deck.state);
         let context = s.context("S1", 0).unwrap();
         let now = Instant::now();
-        s.timers.press(1, &context, config, now).unwrap();
-        let muted = timer::Config {
-            chime: false,
-            ..config
-        };
-        let key = s.profiles[0].pages[0].keys.get_mut(&0).unwrap();
-        key.settings = muted.settings();
-        let next = now + Duration::from_secs(1);
-        // Even before the queued edit notification is processed.
-        assert_eq!(s.update_timers(next), (true, false));
+        s.timers.press(1, &context, 5, now).unwrap();
+        let quiet = timer(5, audio::Sound::None);
+        s.profiles[0].pages[0].keys.insert(0, quiet.clone());
         s.prune_timers();
-        assert_eq!(s.timers.next_wake(next), None);
-        s.timers.press(1, &context, muted, next).unwrap();
-        assert_eq!(
-            s.update_timers(next + Duration::from_secs(1)),
-            (true, false)
-        );
+        assert!(s.timer_display(1, &context, &quiet, now).is_some());
+        s.profiles[0].pages[0]
+            .keys
+            .insert(0, timer(6, audio::Sound::Bell));
+        // Even before the queued edit notification is processed.
+        assert!(s.update_timers(now + Duration::from_secs(5)));
+        assert_eq!(s.timers.next_wake(now), None);
+        assert_eq!(s.sounds.owner(), None);
     }
 
     #[test]
