@@ -2,7 +2,7 @@
 name = "deckly-cli"
 description = "Create, build, run and package Deckly plugins"
 # Versioned on its own, with the plugin crates.
-version = "0.0.2"
+version = "0.0.4"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
@@ -22,9 +22,21 @@ name = "cargo-deckly"
 path = "src/bin/cargo-deckly.rs"
 
 [dependencies]
+deckly-draw.workspace = true
 deckly-plugin-protocol.workspace = true
 serde_json.workspace = true
-# Arguments: seven commands do not need a bigger parser.
+serde.workspace = true
+semver = "1"
+# The registry names packages and images by SHA-256; the plugin host uses the
+# same crate.
+sha2 = "0.10.9"
+png = "0.18"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+tempfile = "3"
+url = "2"
+# License names, checked as the registry checks them; the same crate and version.
+spdx = "0.13.8"
+# Arguments: a dozen commands do not need a bigger parser.
 lexopt = "0.3.2"
 # The wizard's prompts are drawn by this crate's own small layer (src/prompt.rs)
 # on crossterm, which is already in the tree through the app's dependencies:

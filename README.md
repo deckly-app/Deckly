@@ -116,6 +116,12 @@ without administrator rights; remove Deckly in Settings > Apps. The builds
 are not code-signed, so Windows SmartScreen ("More info" > "Run anyway") and
 macOS Gatekeeper may warn before the first start.
 
+Links that start with `deckly:` open Deckly: a plugin's **Install in Deckly**
+button shows that plugin in the Marketplace, and nothing is installed until you
+press Install there. The installers set this up. A copy that you only unpacked
+does it at its first start, for your user, unless another program has these
+links already.
+
 Deckly asks GitHub once a day whether a new version is out (Preferences >
 General, next to the version; it can be turned off there). A new version is
 only offered: choose Update Now to download, install and restart in one
@@ -287,8 +293,16 @@ The desktop keeps the Super key to itself, so hotkey recording cannot see it;
 use the Super checkbox next to Record.
 
 On macOS, Hotkey, Text and Multimedia need Deckly allowed under System
-Settings > Privacy & Security > Accessibility. macOS has no Stop media key, so
-that choice reports an error.
+Settings > Privacy & Security > Accessibility. **Multimedia → Stop** is
+disabled in the macOS editor. We found no public macOS API that sends Stop
+to the active player. Apple's [stopCommand](https://developer.apple.com/documentation/mediaplayer/mpremotecommandcenter/stopcommand)
+lets a player receive Stop, not send it to another app. Imported Stop keys
+keep their setting and report an error when pressed on macOS. Deckly never
+substitutes Play / Pause, which could resume paused playback.
+
+Tests cover the editor choices and importing Stop. The macOS test checks
+that Stop returns an error without sending a key. Playback with a real
+Mac player has not been tested.
 
 Tested on CachyOS with Hyprland: the virtual keyboard, XTEST through XWayland,
 media players and volume. The portal path was tested against a stand-in
@@ -387,8 +401,8 @@ Deckly runs plugins written for the Stream Deck SDK unchanged, each as its
 own process. Install one from the Plugins tab ("Add File…" for a
 `.streamDeckPlugin` file or a `.zip` download that holds one or a
 `<plugin id>.sdPlugin` folder, "Add Folder…" for a `.sdPlugin` folder or
-a folder holding one) or drop the file or folder on the window. Plugin actions then appear in the
-Keys tab under the plugin's name.
+a folder holding one) or drop the file or folder on the window (not on
+Wayland). Plugin actions then appear in the Keys tab under the plugin's name.
 
 - Node.js plugins run on the Node.js major their manifest asks for: a
   matching `node` on `PATH`, else Deckly downloads the official build from

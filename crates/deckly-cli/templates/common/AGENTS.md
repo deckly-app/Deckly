@@ -55,6 +55,29 @@ Wayland from the first version, without waiting to be asked.
   use "unsupported" when the system lacks the feature, not because the code
   for it is more work.
 
+## How it looks
+
+The rules: https://deckly-app.github.io/Deckly/guide/look.html
+
+- Keys are transparent, also for errors and results. Fill the background
+  only when the colour says something or the user chose it.
+- One value or picture, large, and at most one short line with it.
+- Icons are SVGs of one object that is clear at 32 pixels without the
+  plugin's name: two to four colours, no stars, glows or tiny details. Draw
+  two or three variants, look at each small and large, and let the user
+  choose.
+- What the user looks up by name (a city, a song) is a search field,
+  `form.search`, never a text field with a list and a refresh button.
+- What all keys share (an address, an account, a home city) goes in the
+  plugin-wide form. What only the user knows and the plugin cannot do without
+  (a city, a password) is `.required()` with no default, never a made-up one
+  such as London: Deckly then asks the user to set the plugin up. A plugin
+  that works at once, such as dice, marks nothing.
+- Settings few people need go in a closed section, "Advanced".
+- `README.md` stays one screen: the banner, one sentence, a picture of the
+  keys, how to use it, licence. Everything else goes to `docs/`. Make the
+  pictures yourself with `deckly-cli screenshot` and look at them.
+
 ## Writing actions
 
 - All key events of the plugin run one after another on one thread. Never
@@ -126,5 +149,23 @@ tested when it was not.
   prints the plugin's log once.
 - `deckly-cli doctor` says what is missing on this computer.
 - `deckly-cli pack` makes a `.decklyPlugin` for this system.
-- A `v*` tag runs `.github/workflows/release.yml` (when present), which
-  packs on Linux, Windows and macOS and joins them into one file.
+
+## Publishing
+
+Making, testing or packing the plugin is no permission to publish it. Nothing
+here is public until the user says so. **Stop and ask before each of these,
+one at a time**, after showing the exact files and where they go:
+
+1. creating a public repository, making one public, or pushing to it;
+2. a release. Pushing a `v*` tag is one: it runs
+   `.github/workflows/release.yml` (when present), which attaches the plugin
+   for Linux, Windows and macOS to a public GitHub release;
+3. submitting a release to the Deckly Marketplace.
+
+A yes to one is not a yes to the next, and no yes covers a later version.
+Never ask for a token or a password.
+
+Follow this skill for all three:
+https://github.com/deckly-app/Deckly/blob/main/skills/publish-deckly-plugin/SKILL.md
+The rules and the steps for people are in the book:
+https://deckly-app.github.io/Deckly/publish/overview.html

@@ -42,6 +42,13 @@ unsafe extern "C" {
     fn CFDataGetBytePtr(data: CFTypeRef) -> *const u8;
     fn CFDataGetTypeID() -> usize;
     fn CFGetTypeID(cf: CFTypeRef) -> usize;
+    fn CFArrayGetTypeID() -> usize;
+    fn CFArrayGetCount(array: CFTypeRef) -> isize;
+    fn CFArrayGetValueAtIndex(array: CFTypeRef, index: isize) -> CFTypeRef;
+    fn CFDictionaryGetTypeID() -> usize;
+    fn CFDictionaryGetValue(dictionary: CFTypeRef, key: CFTypeRef) -> CFTypeRef;
+    fn CFStringGetTypeID() -> usize;
+    fn CFStringGetCString(string: CFTypeRef, buffer: *mut u8, size: isize, encoding: u32) -> u8;
     fn CFRelease(cf: CFTypeRef);
 }
 
@@ -54,8 +61,10 @@ unsafe extern "C" {
     static kSecAttrLabel: CFTypeRef;
     static kSecValueData: CFTypeRef;
     static kSecReturnData: CFTypeRef;
+    static kSecReturnAttributes: CFTypeRef;
     static kSecMatchLimit: CFTypeRef;
     static kSecMatchLimitOne: CFTypeRef;
+    static kSecMatchLimitAll: CFTypeRef;
     fn SecItemAdd(attributes: CFTypeRef, result: *mut CFTypeRef) -> OSStatus;
     fn SecItemCopyMatching(query: CFTypeRef, result: *mut CFTypeRef) -> OSStatus;
     fn SecItemUpdate(query: CFTypeRef, attributes: CFTypeRef) -> OSStatus;
@@ -231,4 +240,66 @@ pub fn delete(name: Name<'_>) -> Result<(), String> {
         0 | NOT_FOUND => Ok(()),
         s => Err(failed(s)),
     }
+}
+
+/// Longer account names are not ones Deckly gave.
+const MAX_ACCOUNT_BYTES: usize = 1024;
+
+pub fn list(plugin: &str) -> Result<Vec<String>, String> {
+    let service = string(SERVICE)?;
+    // SAFETY: the constants are immutable objects that live as long as the
+    // framework is loaded, which is the whole process.
+    let pairs = unsafe {
+        [
+            (kSecClass, kSecClassGenericPassword),
+            (kSecAttrService, service.0),
+            (kSecReturnAttributes, kCFBooleanTrue),
+            (kSecMatchLimit, kSecMatchLimitAll),
+        ]
+    };
+    let query = dictionary(&pairs)?;
+    let mut found: CFTypeRef = std::ptr::null();
+    // SAFETY: `query` is a valid dictionary; `found` receives a new
+    // reference that `Owned` releases.
+    let status = unsafe { SecItemCopyMatching(query.0, &mut found) };
+    let found = Owned(found);
+    match status {
+        0 => {}
+        NOT_FOUND => return Ok(Vec::new()),
+        s => return Err(failed(s)),
+    }
+    // SAFETY: `found` is null or a valid object.
+    if found.0.is_null() || unsafe { CFGetTypeID(found.0) != CFArrayGetTypeID() } {
+        return Err("the Keychain returned something other than a list".into());
+    }
+    let prefix = format!("{plugin}/");
+    // SAFETY: `found` was just checked to be an array.
+    let count = unsafe { CFArrayGetCount(found.0) };
+    let mut ids = Vec::new();
+    for index in 0..count {
+        let mut buffer = [0u8; MAX_ACCOUNT_BYTES];
+        // SAFETY: `index` is inside the array. What the array and the
+        // dictionary give out belongs to them and is used only while `found`
+        // lives, each after its type was checked. The buffer has the size
+        // given, and is NUL-terminated when the call succeeds.
+        let copied = unsafe {
+            let item = CFArrayGetValueAtIndex(found.0, index);
+            if item.is_null() || CFGetTypeID(item) != CFDictionaryGetTypeID() {
+                continue;
+            }
+            let account = CFDictionaryGetValue(item, kSecAttrAccount);
+            !account.is_null()
+                && CFGetTypeID(account) == CFStringGetTypeID()
+                && CFStringGetCString(account, buffer.as_mut_ptr(), buffer.len() as isize, UTF8)
+                    != 0
+        };
+        let account = std::ffi::CStr::from_bytes_until_nul(&buffer).ok();
+        let account = account.filter(|_| copied).and_then(|a| a.to_str().ok());
+        ids.extend(
+            account
+                .and_then(|a| a.strip_prefix(&prefix))
+                .map(str::to_owned),
+        );
+    }
+    Ok(ids)
 }

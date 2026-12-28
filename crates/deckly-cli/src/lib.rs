@@ -2,26 +2,54 @@
 //! folder, run it in a running Deckly while you edit it, check it, and pack
 //! it into one `.decklyPlugin` file.
 //!
-//! It depends on `deckly-plugin-protocol` only: the manifest, its checks
-//! and the development link file are the same code Deckly uses, so a plugin
-//! that passes here installs there. It never links the SDK, the plugin host
-//! or the app. `cargo` and `git` are run as commands.
+//! It depends on `deckly-plugin-protocol` and `deckly-draw` only: the
+//! manifest, its checks, the development link file and the drawing of keys
+//! are the same code Deckly uses, so a plugin that passes here installs
+//! there and looks the same. It never links the SDK, the plugin host
+//! or the app. `cargo`, `git` and, for `release` and `publish`,
+//! `gh` are run as commands.
 //!
 //! Deckly is an independent app and is not made, approved or supported by
 //! Elgato or Corsair.
 
+/// `println!` of the standard library panics when the reader is gone, as in
+/// `deckly-cli help | head -1`. This one goes on without the output.
+macro_rules! println {
+    ($($part:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), $($part)*);
+    }};
+}
+/// Like [`println!`], without the end of the line.
+#[allow(unused_macros)]
+macro_rules! print {
+    ($($part:tt)*) => {{
+        use std::io::Write as _;
+        let _ = write!(std::io::stdout(), $($part)*);
+    }};
+}
+
 mod args;
 mod build;
+mod bump;
 mod config;
 mod control;
 mod create;
 mod dev;
 mod doctor;
+mod exposure;
 mod link;
 mod log;
+mod marketplace;
 mod pack;
 mod project;
 mod prompt;
+mod publish;
+mod registry;
+mod release;
+mod repo;
+mod screenshot;
+mod secrets;
 mod templates;
 mod term;
 mod validate;
@@ -33,7 +61,7 @@ use std::time::{Duration, Instant};
 /// This tool's version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The `deckly-sdk` version new projects use from crates.io.
-pub const SDK_VERSION: &str = "0.0.2";
+pub const SDK_VERSION: &str = "0.0.4";
 
 /// Runs the tool with its arguments (without the program name) and returns
 /// the exit status: 0 done, 1 failed, 2 wrong arguments.
@@ -64,6 +92,9 @@ fn run(command: Command) -> Result<(), String> {
             println!("deckly-cli {VERSION} (new projects use deckly-sdk {SDK_VERSION})");
             Ok(())
         }
+        Command::MarketplaceInit(c) => {
+            marketplace::init(&project::Project::find(c.package.as_deref())?)
+        }
         Command::Create(a) => create::run(a),
         Command::Build(c) => {
             let project = project::Project::find(c.package.as_deref())?;
@@ -75,8 +106,15 @@ fn run(command: Command) -> Result<(), String> {
         Command::Link(c) => link::link_command(&c),
         Command::Unlink { common, id } => link::unlink_command(&common, id),
         Command::List(c) => link::list_command(&c),
-        Command::Validate { common, start } => validate::command(&common, start),
+        Command::Validate {
+            common,
+            start,
+            marketplace,
+        } => validate::command(&common, start, marketplace),
+        Command::Screenshot { common, file } => screenshot::command(&common, file),
         Command::Pack { common, merge, out } => pack::command(&common, merge, out),
+        Command::Release(a) => release::command(&a),
+        Command::Publish(a) => publish::command(&a),
         Command::Doctor(c) => doctor::command(&c),
         Command::Log { common, follow, id } => log::command(&common, follow, id),
     }

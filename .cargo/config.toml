@@ -1,2 +1,10 @@
 [alias]
 dev = "run --quiet --package xtask --"
+
+[env]
+# Build the TLS cryptography that deckly-trust brings into the program.
+# Without this a build on a computer that has AWS-LC installed links that
+# copy, and Deckly does not start for users without it.
+AWS_LC_SYS_USE_SYSTEM = "0"
+# No NASM needed on Windows: use the objects that come with the crate.
+AWS_LC_SYS_PREBUILT_NASM = "1"

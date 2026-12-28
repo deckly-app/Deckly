@@ -29,8 +29,10 @@ cargo install deckly-cli
 ```
 
 The tool is also a Cargo subcommand: every
-`deckly-cli ...` below works as `cargo deckly ...` too. `deckly-cli doctor`
-says whether anything is missing on this computer.
+`deckly-cli ...` below works as `cargo deckly ...` too.
+
+This page is for version 0.0.2, which that command installs. What newer
+builds add is in [Not released yet](reference/cli-unreleased.md).
 
 ## 3. Create the project
 
@@ -61,10 +63,8 @@ hello/
 ├── src/main.rs         the plugin: the example action and its tests
 ├── assets/             the plugin's icon and the action's icon (SVG)
 ├── README.md           how to develop, test, pack and release it
-├── AGENTS.md           instructions for AI coding agents; CLAUDE.md points here
 ├── LICENSE
 └── .github/workflows/
-    ├── check.yml       lints and tests on Linux, Windows and macOS on every push
     └── release.yml     packs it for every system on a tag
 ```
 
@@ -229,7 +229,8 @@ on the window.
 To ship one file for Windows, Linux and macOS, push a tag such as `v0.0.1`
 to GitHub: the workflow `create` wrote packs the plugin on each system,
 joins the files with `deckly-cli pack --merge`, and attaches the result to
-a GitHub release. See [Packaging and installing](guide/packaging.md).
+a GitHub release. That makes the plugin public; read
+[Publish a plugin](publish/overview.md) first.
 
 ## What the tool does for you
 
@@ -258,4 +259,6 @@ references describe each part.
 - [Drawing keys](guide/drawing.md): titles, faces, images and states.
 - [Settings forms](guide/forms.md): all field kinds.
 - [Packaging and installing](guide/packaging.md): icons, several
-  systems, sharing the plugin.
+  systems, one file for all.
+- [Publish a plugin](publish/overview.md): GitHub releases and the
+  Marketplace.

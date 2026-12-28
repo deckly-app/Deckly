@@ -652,11 +652,13 @@ fn choice_and_button_messages_round_trip_and_are_bounded() {
         HostMessage::GetChoices {
             request: 7,
             field: "scene".into(),
+            query: Some("viln".into()),
             key: Some(key("p.1")),
         },
         HostMessage::GetChoices {
             request: u64::MAX,
             field: "scene".into(),
+            query: None,
             key: None,
         },
         HostMessage::Button {
@@ -694,4 +696,86 @@ fn choice_and_button_messages_round_trip_and_are_bounded() {
     let long = Choice::new("é".repeat(MAX_CHOICE_VALUE_BYTES), "x".repeat(500));
     assert!(long.validate().is_ok());
     assert_eq!(long.text(), "x".repeat(MAX_LABEL_CHARS));
+}
+
+#[test]
+fn searches_keep_any_string_and_bound_what_is_typed() {
+    let form: Form = serde_json::from_value(json!({"fields": [
+        {"kind": "search", "key": "city", "required": true, "min_length": 2, "max_length": 80},
+        {"kind": "section", "label": "Advanced", "collapsed": true},
+    ]}))
+    .unwrap();
+    form.validate().unwrap();
+    assert!(form.fields[1].collapsed);
+    let city = form.field("city").unwrap();
+    // The lengths are for the typed text, not for the value.
+    city.check(Some(&json!("v".repeat(200)))).unwrap();
+    city.check(Some(&json!(7))).unwrap_err();
+    city.check(None).unwrap_err();
+    let ask = |query: String| HostMessage::GetChoices {
+        request: 1,
+        field: "city".into(),
+        query: Some(query),
+        key: None,
+    };
+    ask("ą".repeat(MAX_QUERY_CHARS)).validate().unwrap();
+    ask("ą".repeat(MAX_QUERY_CHARS + 1)).validate().unwrap_err();
+}
+
+#[test]
+fn required_fields_not_filled_in_are_missing() {
+    let form: Form = serde_json::from_value(json!({"fields": [
+        {"kind": "text", "key": "address", "label": "Address", "required": true},
+        {"kind": "secret", "key": "password", "label": "Password", "required": true},
+        {"kind": "text", "key": "port", "required": true, "default": "4455"},
+        {"kind": "text", "key": "hidden", "required": true,
+         "visible_when": {"field": "address", "equals": "x"}},
+        {"kind": "text", "key": "note"}
+    ]}))
+    .unwrap();
+    let missing = |settings| {
+        let missing = form.missing(&settings);
+        missing.iter().map(|f| f.key.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(missing(json!({})), ["address", "password"]);
+    assert_eq!(missing(json!({"address": "", "password": null})).len(), 2);
+    // The host keeps a reference in place of a secret.
+    let secret = json!({"deckly_secret": "global.password"});
+    assert_eq!(
+        missing(json!({"address": "a", "password": secret})),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        missing(json!({"address": "x", "password": "p"})),
+        ["hidden"]
+    );
+}
+
+#[test]
+fn a_shared_option_stands_for_the_field_that_is_shown() {
+    let form: Form = serde_json::from_value(json!({"fields": [
+        {"kind": "choice", "key": "place", "default": "city",
+         "options": [{"value": "city"}, {"value": "point"}]},
+        {"kind": "text", "key": "city", "visible_when": {"field": "place", "equals": "city"}},
+        {"kind": "text", "key": "at", "visible_when": {"field": "place", "equals": "point"}}
+    ]}))
+    .unwrap();
+    let mut option = Choice::new("inherit", "Same for all keys");
+    // Options without it stay as they were for older hosts and plugins.
+    assert_eq!(
+        serde_json::to_value(&option).unwrap(),
+        json!({"value": "inherit", "label": "Same for all keys"})
+    );
+    option.shared = vec!["gone".into(), "city".into(), "at".into()];
+    option.validate().unwrap();
+    let shown = |settings| {
+        form.shared_field(&option, &settings)
+            .map(|f| f.key.as_str())
+    };
+    assert_eq!(shown(json!({})), Some("city"));
+    assert_eq!(shown(json!({"place": "point"})), Some("at"));
+    option.shared = vec!["not a key".into()];
+    assert!(option.validate().is_err());
+    option.shared = vec!["k".into(); crate::limits::MAX_SHARED_FIELDS + 1];
+    assert!(option.validate().is_err());
 }

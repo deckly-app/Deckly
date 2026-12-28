@@ -46,7 +46,9 @@ installing.
 3. **The plugin tool**: `cargo install deckly-cli --locked`. Run it even when
    the tool is installed: it updates an old one and does nothing otherwise.
 4. **Check**: `deckly-cli doctor` lists what is ready and what to do about the
-   rest. If your version has no `doctor` command, go on without it.
+   rest. Version 0.0.2, which step 3 installs, does not have it
+   ([what else is missing](https://deckly-app.github.io/Deckly/reference/cli-unreleased.html));
+   then check `cargo --version` and `git --version` and go on.
 5. **Deckly itself** is needed to press the key, not to build or test. If it
    is not installed, build the plugin first and point the user to
    <https://github.com/deckly-app/Deckly#install> at the end; its device rules
@@ -83,7 +85,22 @@ The plugin id must never change once people use the plugin.
    - What the user may change is a setting with a form; passwords and tokens
      are secret fields.
    - It must work on Windows, macOS and Linux (X11 and Wayland).
-4. Replace the icons in `assets/` with simple SVGs of your own that fit.
+   - Keys are transparent, also for errors and results. Fill the background
+     only when the colour says something or the user chose it.
+   - What the user looks up by name (a city, a song, a channel) is a search
+     field, `form.search`, never a text field with a list and a refresh button.
+   - What all keys share (an address, an account, a home city) goes in the
+     plugin-wide form. What only the user knows and the plugin cannot do
+     without (a city, a password) is `.required()` with no default, never a
+     made-up one such as London: Deckly then asks the user to set the plugin
+     up. A plugin that works at once, such as dice, marks nothing.
+     If the SDK in `Cargo.toml` does not have it yet, say so to the user.
+   - Settings few people need go in a closed section, "Advanced".
+4. Replace the icons in `assets/` with SVGs of your own: one object that is
+   clear at 32 pixels without the plugin's name, two to four colours, no
+   stars, glows or tiny details. Draw two or three variants, look at each
+   small and large, and let the user choose. The rules for keys and icons:
+   <https://deckly-app.github.io/Deckly/guide/look.html>.
 5. Write tests with the SDK's test harness for what the action does.
 
 ## 5. Check and load it
@@ -103,6 +120,12 @@ exits; run it again after each change. **Do not run `deckly-cli dev` or
 `deckly-cli log -f`** in a shell that waits for the command: they run until
 stopped. `deckly-cli log` prints the plugin's log once.
 
+**This skill ends with a plugin on the user's own computer.** Making it is no
+permission to create a public repository, push a tag, release or submit
+anything. Only if the user asks to publish it, follow
+[publish-deckly-plugin](https://raw.githubusercontent.com/deckly-app/Deckly/main/skills/publish-deckly-plugin/SKILL.md),
+which stops for their approval before each public step.
+
 ## 6. Hand it over
 
 Tell the user, in their language and without jargon:
@@ -116,6 +139,9 @@ Tell the user, in their language and without jargon:
   makes one `.decklyPlugin` file, which **Add File…** in the Plugins tab
   installs. A packed file works only on the system it was packed on, until
   files from several systems are merged;
+- if they released it on GitHub: the README starts with the button **Download
+  for Deckly**, which is ready in a comment there. **Install in Deckly** is only
+  for a plugin that is in the Marketplace;
 - what you checked and what you did not. You did not see the key on the
   device unless the user told you so.
 

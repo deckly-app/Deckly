@@ -6,10 +6,18 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+# Development only: browse a catalog signed with disposable test keys (see
+# src/marketplace/source.rs). A release build with it does not compile.
+test-marketplace = ["deckly-trust/test-trust"]
+
 [dependencies]
+deckly-catalog.workspace = true
 deckly-core.workspace = true
 deckly-device.workspace = true
+deckly-draw.workspace = true
 deckly-plugin-host.workspace = true
+deckly-trust.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 eframe = { version = "0.36.2", default-features = false, features = ["accesskit", "default_fonts", "wayland", "wgpu", "x11"] }
@@ -18,7 +26,7 @@ egui-phosphor = "0.14.0"
 # pictures of imported profiles, encode device JPEGs (and BMPs for the Mini
 # family).
 image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
-ab_glyph = "0.2.32"
+ab_glyph = "0.2.33"
 # Plugins send and ship SVG key images; text in them uses system fonts.
 resvg = { version = "0.49.0", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
 # Native file dialogs (Win32, xdg-portal, AppKit); no GTK.
@@ -68,7 +76,10 @@ zbus = { version = "5.19.0", default-features = false, features = ["async-io", "
 # Simulated input: the Wayland virtual keyboard, the clipboard for what keys
 # cannot carry, XTEST and /dev/uinput. All pure Rust, and already in the tree
 # through winit, except for the XTEST feature.
-wayland-client = "0.31.15"
+wayland-client = { version = "0.31.15", features = ["system"] }
+# Brings the window to the front (xdg-activation); with `system` above it
+# uses winit's own connection. Both already in the tree through winit.
+wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
 wayland-protocols-misc = { version = "0.3.12", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
 x11rb = { version = "0.13.2", default-features = false, features = ["xtest"] }
@@ -80,7 +91,7 @@ objc2-core-graphics = { version = "0.3.2", default-features = false, features = 
 # Lock screen notifications; already in the tree through objc2-core-graphics.
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFDictionary", "CFNotificationCenter", "CFNumber", "CFString"] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSEvent", "NSGraphicsContext", "NSRunningApplication", "NSWorkspace", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSResponder", "NSView", "NSWindow", "objc2-core-graphics"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSGeometry", "NSNotification", "NSOperation", "NSString", "NSURL"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "objc2-core-services", "NSAppleEventDescriptor", "NSAppleEventManager", "NSBundle", "NSGeometry", "NSNotification", "NSOperation", "NSString", "NSURL"] }
 # Blocks for notification observers; already in the tree through AppKit.
 block2 = { version = "0.6.2", default-features = false, features = ["std"] }
 # Autorelease pools for native icon previews on the background worker; already
@@ -94,6 +105,11 @@ winit = { version = "0.30.13", default-features = false }
 # A small app of its own for the Close action to quit
 # (examples/close_test_app.rs).
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSApplication"] }
+
+[dev-dependencies]
+# Tests sign their own catalogs. Cargo does not turn this feature on for the
+# program itself.
+deckly-trust = { workspace = true, features = ["test-trust"] }
 
 [lints]
 workspace = true

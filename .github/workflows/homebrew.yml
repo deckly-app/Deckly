@@ -3,8 +3,9 @@
 # release, not for drafts or pre-releases; run it by hand with a tag to try
 # again after a failure.
 #
-# Needs the repository secret HOMEBREW_TAP_TOKEN: a fine-grained token for
-# deckly-app/homebrew-tap with Contents read and write.
+# Needs the repository secret HOMEBREW_TAP_KEY: the private half of a deploy
+# key of deckly-app/homebrew-tap with write access. Unlike a token it does not
+# expire, and it opens no other repository.
 name: Homebrew
 
 on:
@@ -50,13 +51,21 @@ jobs:
 
       - name: Push it to the tap
         env:
-          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          TAP_KEY: ${{ secrets.HOMEBREW_TAP_KEY }}
         run: |
-          if [ -z "$TAP_TOKEN" ]; then
-            echo "::error::The HOMEBREW_TAP_TOKEN secret is not set"
+          if [ -z "$TAP_KEY" ]; then
+            echo "::error::The HOMEBREW_TAP_KEY secret is not set"
             exit 1
           fi
-          git clone --depth 1 "https://x-access-token:${TAP_TOKEN}@github.com/deckly-app/homebrew-tap.git" tap
+          ssh="$RUNNER_TEMP/tap-ssh"
+          mkdir -m 700 "$ssh"
+          trap 'rm -rf "$ssh"' EXIT
+          (umask 077 && printf '%s\n' "$TAP_KEY" > "$ssh/key")
+          # GitHub's own host keys, read over HTTPS.
+          gh api meta --jq '.ssh_keys[] | "github.com " + .' > "$ssh/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $ssh/key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$ssh/known_hosts"
+          git clone --depth 1 git@github.com:deckly-app/homebrew-tap.git tap
           cp formula/deckly.rb tap/Formula/deckly.rb
           cd tap
           if git diff --quiet; then

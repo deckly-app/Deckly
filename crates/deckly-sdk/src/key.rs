@@ -106,7 +106,11 @@ pub(crate) struct KeyInner<S> {
     pub(crate) settings: Mutex<S>,
     pub(crate) alive: AtomicBool,
     pub(crate) shown: bool,
+    /// The number of this key's current timer; 0 when it has none.
     pub(crate) timer: AtomicU64,
+    /// Hands out timer numbers, unique across the whole plugin: a tick
+    /// queued by a key's earlier instance never matches a new one.
+    pub(crate) timer_ids: Arc<AtomicU64>,
     pub(crate) out: Arc<Output>,
     pub(crate) timers: Sender<TimerCtl>,
     pub(crate) globals: crate::Globals,
@@ -429,7 +433,8 @@ impl<A: Action> Key<A> {
         if !self.shows() {
             return;
         }
-        let generation = self.inner.timer.fetch_add(1, Ordering::Relaxed) + 1;
+        let generation = self.inner.timer_ids.fetch_add(1, Ordering::Relaxed) + 1;
+        self.inner.timer.store(generation, Ordering::Relaxed);
         let _ = self.inner.timers.send(TimerCtl::Set {
             context: self.inner.context.clone(),
             generation,
@@ -438,7 +443,7 @@ impl<A: Action> Key<A> {
     }
 
     pub fn stop_timer(&self) {
-        self.inner.timer.fetch_add(1, Ordering::Relaxed);
+        self.inner.timer.store(0, Ordering::Relaxed);
         let _ = self.inner.timers.send(TimerCtl::Cancel {
             context: self.inner.context.clone(),
         });

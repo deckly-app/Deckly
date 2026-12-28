@@ -27,10 +27,13 @@ const EXIT_WITHIN: Duration = Duration::from_secs(3);
 /// The most of the plugin's standard error kept for a message.
 const MAX_STDERR: usize = 4096;
 
-pub fn command(common: &Common, start: bool) -> Result<(), String> {
+pub fn command(common: &Common, start: bool, marketplace: bool) -> Result<(), String> {
     let project = Project::find(common.package.as_deref())?;
     let built = build::build(&project, common.release)?;
-    run(&built.dir, start)?;
+    let manifest = run(&built.dir, start)?;
+    if marketplace {
+        crate::marketplace::validate(&project.dir, &manifest)?;
+    }
     println!("{} is ready for Deckly.", built.manifest.id);
     Ok(())
 }
@@ -238,13 +241,13 @@ pub fn smoke(dir: &Path, m: &Manifest) -> Result<(), String> {
     Ok(())
 }
 
-fn stop(mut child: Child) {
+pub fn stop(mut child: Child) {
     let _ = child.kill();
     let _ = child.wait();
 }
 
 /// The `hello` a smoke start sends: one test device, no services.
-fn hello() -> Hello {
+pub fn hello() -> Hello {
     let platform = match std::env::consts::OS {
         "macos" => "mac",
         "windows" => "windows",

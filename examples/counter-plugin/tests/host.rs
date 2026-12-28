@@ -60,6 +60,7 @@ fn start_with(root: &Path, dev: Option<DevConfig>) -> (Host, Receiver<HostEvent>
             node: None,
             wine: None,
             runtimes_dir: root.join("runtimes"),
+            provenance_dir: root.join("installs"),
             guard: None,
             app: AppInfo {
                 language: "en".into(),
@@ -67,6 +68,7 @@ fn start_with(root: &Path, dev: Option<DevConfig>) -> (Host, Receiver<HostEvent>
                 font: String::new(),
             },
             dev,
+            revoked: None,
         },
         events,
     )
@@ -226,8 +228,9 @@ fn forms_reach_the_plugin_through_the_real_host() {
     install(&root);
     let (host, rx) = start(&root);
     // The app puts secrets back here; this filter marks the label instead.
-    host.set_settings_filter(std::sync::Arc::new(|plugin, settings| {
+    host.set_settings_filter(std::sync::Arc::new(|plugin, origin, settings| {
         assert_eq!(plugin, PLUGIN);
+        assert_eq!(*origin, deckly_plugin_host::Origin::Manual);
         if let Some(o) = settings.as_object_mut() {
             o.insert("label".into(), json!("Filtered"));
         }
@@ -248,7 +251,7 @@ fn forms_reach_the_plugin_through_the_real_host() {
     let face = wait_for(&rx, |e| face_of(e, "page.1"));
     assert_eq!(face.label.as_deref(), Some("Filtered"));
 
-    assert!(host.ask_choices(PLUGIN, 41, "start", Some(&k)));
+    assert!(host.ask_choices(PLUGIN, 41, "start", None, Some(&k)));
     let options = wait_for(&rx, |e| match e {
         HostEvent::Command {
             command:
@@ -262,7 +265,7 @@ fn forms_reach_the_plugin_through_the_real_host() {
         _ => None,
     });
     assert_eq!(options.len(), 3);
-    assert!(host.ask_choices(PLUGIN, 42, "nothing", None));
+    assert!(host.ask_choices(PLUGIN, 42, "nothing", None, None));
     let error = wait_for(&rx, |e| match e {
         HostEvent::Command {
             command: Command::Choices {
@@ -284,7 +287,7 @@ fn forms_reach_the_plugin_through_the_real_host() {
     });
     assert_eq!(settings["count"], 10);
     // A plugin that is not running is not asked.
-    assert!(!host.ask_choices("com.example.none", 43, "start", None));
+    assert!(!host.ask_choices("com.example.none", 43, "start", None, None));
     host.shutdown();
     let _ = std::fs::remove_dir_all(&root);
 }

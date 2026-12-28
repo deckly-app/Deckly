@@ -132,6 +132,9 @@ pub fn apply(ctx: &egui::Context) {
         v.widgets.inactive.bg_stroke = Stroke::NONE;
         v.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x44, 0x44, 0x44);
         v.widgets.hovered.bg_stroke = Stroke::new(1.0, KEY_BORDER);
+        // egui starts letters between pixels by default. That spaces them more
+        // evenly, but blurs their stems at the usual 100% scale.
+        v.text_options.subpixel_binning = false;
         style.spacing.item_spacing = egui::vec2(8.0, 6.0);
         style.spacing.button_padding = egui::vec2(10.0, 4.0);
         style.spacing.interact_size.y = 25.0;

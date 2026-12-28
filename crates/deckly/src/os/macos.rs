@@ -232,7 +232,7 @@ fn post_media(code: isize, down: bool) -> Result<(), String> {
 }
 
 pub fn media_key(key: MediaKey) -> Result<(), String> {
-    let code = media_code(key).ok_or("macOS has no Stop media key")?;
+    let code = media_code(key).ok_or(MediaKey::MACOS_STOP_NOTICE)?;
     check_permission()?;
     post_media(code, true)?;
     post_media(code, false)
@@ -268,6 +268,12 @@ mod tests {
         }
         assert_eq!(String::from_utf16(&parts.concat()).ok(), Some(text));
         assert!(chunks("").is_empty());
+    }
+
+    #[test]
+    fn stop_fails_before_permission_checks_or_key_events() {
+        assert_eq!(media_code(MediaKey::Stop), None);
+        assert!(media_key(MediaKey::Stop).is_err());
     }
 
     #[test]

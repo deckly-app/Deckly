@@ -54,6 +54,8 @@ DECKLY_ARCHIVE=dist/deckly-x86_64-unknown-linux-gnu.tar.gz DECKLY_PREFIX=/tmp/de
    reads and approves the text, then the branch is merged into `main`.
 2. Tag `main` and push the tag: `git tag v0.0.1 origin/main` and
    `git push origin v0.0.1`.
+   The first release that opens `deckly:` links has to be the version named by
+   `FIRST_DECKLY` in the registry's `crates/deckly-registry/src/pages.rs`.
 3. Wait for the Release workflow. It first runs the CI checks (formatting,
    clippy and tests on Linux, Windows and macOS), builds only when they
    pass, and drafts the release only when every build succeeded. A failed
@@ -70,9 +72,9 @@ DECKLY_ARCHIVE=dist/deckly-x86_64-unknown-linux-gnu.tar.gz DECKLY_PREFIX=/tmp/de
 6. Homebrew follows by itself: publishing the release runs the Homebrew
    workflow (`.github/workflows/homebrew.yml`), which puts the release's
    `deckly.rb` into `Formula/deckly.rb` of `deckly-app/homebrew-tap`. It
-   needs the repository secret `HOMEBREW_TAP_TOKEN`, a fine-grained token
-   for `deckly-app/homebrew-tap` with Contents read and write. When it
-   fails (an expired token), fix the secret and run the workflow by hand
+   needs the repository secret `HOMEBREW_TAP_KEY`, the private half of a
+   deploy key of `deckly-app/homebrew-tap` with write access; the key does
+   not expire. When the workflow fails, fix the cause and run it by hand
    with the tag.
 7. AUR is not set up yet: there is no AUR account for Deckly. Each release
    still carries `aur-deckly-bin.tar.gz`; once the account exists, unpack it

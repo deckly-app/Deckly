@@ -62,6 +62,7 @@ it and keeps the rest of the app working.
 | --- | --- |
 | Make a first plugin, from `deckly-cli create` to a key that reacts | [Getting started](getting-started.md) |
 | Learn one topic: keys, faces, timers, settings, forms, tests | [Guides](guide/actions.md) |
+| Give it to others: a GitHub release, the Marketplace | [Publish a plugin](publish/overview.md) |
 | Look up a field, a limit or a message | [Reference](reference/manifest.md) |
 | See every type and method | [API reference](reference/api.md) |
 | Run an existing Stream Deck plugin in Deckly | [Stream Deck plugins in Deckly](stream-deck-plugins.md) |
@@ -74,7 +75,10 @@ A complete example plugin, with settings, forms, a timer and tests, is
 To have an agent make a plugin from start to end, give it
 [`create-deckly-plugin`](https://github.com/deckly-app/Deckly/blob/main/skills/create-deckly-plugin/SKILL.md),
 a skill that covers the setup, the code, the checks and loading the plugin
-into Deckly.
+into Deckly. A second skill,
+[`publish-deckly-plugin`](https://github.com/deckly-app/Deckly/blob/main/skills/publish-deckly-plugin/SKILL.md),
+releases a finished plugin and submits it. It asks you before each public
+step; making a plugin never publishes it.
 
 The whole book is also plain Markdown, made for reading by tools:
 

@@ -21,11 +21,14 @@
 use deckly_plugin_protocol::form::cut_bytes;
 use deckly_plugin_protocol::limits::{
     MAX_CHOICES, MAX_EXTENSIONS, MAX_FIELD_KEY_BYTES, MAX_FORM_FIELDS, MAX_HELP_CHARS,
-    MAX_LABEL_CHARS, MAX_TEXT_VALUE_CHARS,
+    MAX_LABEL_CHARS, MAX_SHARED_FIELDS, MAX_TEXT_VALUE_CHARS,
 };
 use deckly_plugin_protocol::{Choice, Condition, Field, FieldKind, truncate};
 use serde::Serialize;
 use std::ops::RangeInclusive;
+
+/// What [`FieldBuilder::shared`] calls its option, the same in every plugin.
+const SAME_FOR_ALL: &str = "Same for all keys";
 
 /// A form being described. Each method adds a field and returns a builder
 /// for its details.
@@ -132,6 +135,15 @@ impl Form {
         self.add(FieldKind::Choice, key, label)
     }
 
+    /// Something looked up by name, such as a city or a song: results show
+    /// under the field while the user types, from the action's `search`
+    /// handler (or the plugin's, in the plugin-wide form). The settings
+    /// keep the chosen option's value. [`FieldBuilder::length`] says how
+    /// much must and can be typed.
+    pub fn search(&mut self, key: &str, label: &str) -> FieldBuilder<'_> {
+        self.add(FieldKind::Search, key, label)
+    }
+
     /// A file's path; see [`FieldBuilder::extensions`].
     pub fn file(&mut self, key: &str, label: &str) -> FieldBuilder<'_> {
         self.add(FieldKind::File, key, label)
@@ -159,7 +171,8 @@ impl Form {
         self.add(FieldKind::Button, key, label)
     }
 
-    /// A heading over the fields after it.
+    /// A heading over the fields after it; see
+    /// [`FieldBuilder::collapsed`].
     pub fn section(&mut self, label: &str) -> FieldBuilder<'_> {
         self.add(FieldKind::Section, "", label)
     }
@@ -236,7 +249,8 @@ impl FieldBuilder<'_> {
         self
     }
 
-    /// The length of a text, in characters.
+    /// The length of a text, or of what is typed into a search, in
+    /// characters.
     pub fn length(self, range: RangeInclusive<u32>) -> Self {
         let cap = |n: u32| n.min(MAX_TEXT_VALUE_CHARS as u32);
         self.field.min_length = Some(cap(*range.start()));
@@ -258,10 +272,45 @@ impl FieldBuilder<'_> {
         self
     }
 
+    /// Adds the option "Same for all keys" to a choice of an action's form,
+    /// for a value the plugin-wide form holds. `fields` are the keys of the
+    /// fields there; with several, such as a city or coordinates, the one
+    /// that form shows counts. Deckly shows the value next to the choice,
+    /// with a link to the plugin's settings. Add it first and make it the
+    /// default; the settings then hold `value`.
+    ///
+    /// ```
+    /// # let mut form = deckly_sdk::Form::default();
+    /// form.choice("units", "Units")
+    ///     .shared("inherit", &["units"])
+    ///     .option("c", "Celsius")
+    ///     .option("f", "Fahrenheit")
+    ///     .default("inherit");
+    /// ```
+    pub fn shared(self, value: &str, fields: &[&str]) -> Self {
+        if self.field.options.len() < MAX_CHOICES {
+            let mut option = Choice::new(value, SAME_FOR_ALL);
+            option.shared = fields
+                .iter()
+                .take(MAX_SHARED_FIELDS)
+                .map(|key| cut_bytes(key, MAX_FIELD_KEY_BYTES).to_owned())
+                .collect();
+            self.field.options.push(option);
+        }
+        self
+    }
+
     /// The choice's options come from the action's `choices` handler (or
     /// the plugin's, in the plugin-wide form) each time the form opens.
     pub fn dynamic(self) -> Self {
         self.field.dynamic = true;
+        self
+    }
+
+    /// Keeps the fields after a section, up to the next one, hidden until
+    /// the user opens it. For settings few people need.
+    pub fn collapsed(self) -> Self {
+        self.field.collapsed = true;
         self
     }
 

@@ -254,9 +254,8 @@ fn default_face(bold: bool, italic: bool) -> Option<Face> {
             }
         }
     }
-    let defaults = eframe::egui::FontDefinitions::default();
-    let data = defaults.font_data.get("Ubuntu-Light")?;
-    Some(styled(parse(&data.font, 0)?, bold, italic, bold, italic))
+    let font = parse(epaint_default_fonts::UBUNTU_LIGHT, 0)?;
+    Some(styled(font, bold, italic, bold, italic))
 }
 
 #[cfg(test)]
@@ -288,10 +287,12 @@ mod tests {
     #[test]
     fn families_are_sorted_without_duplicates() {
         let mut db = fontdb::Database::new();
-        let defaults = eframe::egui::FontDefinitions::default();
-        for data in defaults.font_data.values() {
-            db.load_font_data(data.font.to_vec());
-            db.load_font_data(data.font.to_vec());
+        for data in [
+            epaint_default_fonts::UBUNTU_LIGHT,
+            epaint_default_fonts::HACK_REGULAR,
+        ] {
+            db.load_font_data(data.to_vec());
+            db.load_font_data(data.to_vec());
         }
         let names = family_names(&db);
         assert!(!names.is_empty());
@@ -305,9 +306,7 @@ mod tests {
     fn missing_variants_are_drawn_bolder_or_slanted() {
         // egui's Ubuntu-Light is one light upright face.
         let mut db = fontdb::Database::new();
-        let defaults = eframe::egui::FontDefinitions::default();
-        let data = defaults.font_data.get("Ubuntu-Light").unwrap();
-        db.load_font_data(data.font.to_vec());
+        db.load_font_data(epaint_default_fonts::UBUNTU_LIGHT.to_vec());
         let family = family_names(&db).remove(0);
         let face = system_face(&db, &family.to_uppercase(), true, true).unwrap();
         assert!(face.embolden && face.slant);
