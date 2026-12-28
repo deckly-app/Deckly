@@ -155,8 +155,9 @@
   result.
 - Plugin actions keep their UUID and settings whether or not the plugin is
   installed, so the key works once it is. Official built-in actions without a
-  Deckly counterpart (Close, Timer, Play Audio and others) are kept the same way
-  and listed in the result.
+  Deckly counterpart (Timer, Play Audio and others, and a Close that forces) are
+  kept the same way and listed in the result. The settings of Close are recorded
+  in [Close action](2026-11-22-close-action.md).
 - A device takes the official app's `ESDProfilesPreferred` profile only if it
   shows nothing of the user's yet and the profile is for its model, so importing
   again later moves no device. Checked by

@@ -118,7 +118,13 @@ fn active_application(
 /// The path of a process's program, if Deckly may look into it.
 pub(in crate::os) fn program(pid: u32) -> Option<String> {
     let path = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
-    path.to_str().map(str::to_owned)
+    path.to_str().map(|path| installed_name(path).to_owned())
+}
+
+/// An update replaces the file of a program that runs on; the system then
+/// marks its path, and the program must still be found by its name.
+fn installed_name(path: &str) -> &str {
+    path.strip_suffix(" (deleted)").unwrap_or(path)
 }
 
 pub(in crate::os) fn gone_is_none<T>(
@@ -144,6 +150,15 @@ pub(in crate::os) fn class_names(value: &[u8]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_keeps_its_name_when_an_update_replaces_it() {
+        assert_eq!(
+            installed_name("/usr/lib/firefox/firefox (deleted)"),
+            "/usr/lib/firefox/firefox"
+        );
+        assert_eq!(installed_name("/usr/bin/kitty"), "/usr/bin/kitty");
+    }
 
     #[test]
     fn class_names_come_from_the_property() {

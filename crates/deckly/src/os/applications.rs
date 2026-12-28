@@ -28,9 +28,31 @@ pub struct Application {
 }
 
 impl Application {
-    pub fn matches(&self, query: &str) -> bool {
-        let text = format!("{} {} {}", self.name, self.detail, self.keywords).to_lowercase();
-        query.split_whitespace().all(|word| text.contains(word))
+    /// How well the application answers a search, best first; `None` when a
+    /// word of it is found nowhere. The name counts before the description,
+    /// which may hold the letters by chance ("dis" in "disks").
+    pub fn rank(&self, query: &str) -> Option<u8> {
+        let query = query.trim().to_lowercase();
+        let name = self.name.to_lowercase();
+        let text = format!("{name} {} {}", self.detail, self.keywords).to_lowercase();
+        let all = |found: &dyn Fn(&str) -> bool| query.split_whitespace().all(found);
+        let begins_a_word = |word: &str| {
+            name.split(|c: char| !c.is_alphanumeric())
+                .any(|part| part.starts_with(word))
+        };
+        if !all(&|word| text.contains(word)) {
+            None
+        } else if name == query {
+            Some(0)
+        } else if name.starts_with(&query) {
+            Some(1)
+        } else if all(&begins_a_word) {
+            Some(2)
+        } else if all(&|word| name.contains(word)) {
+            Some(3)
+        } else {
+            Some(4)
+        }
     }
 }
 
@@ -138,10 +160,10 @@ mod tests {
             keywords: "Audio;streaming;".into(),
             icon: String::new(),
         };
-        assert!(app.matches("spotify"));
-        assert!(app.matches("music spotify"));
-        assert!(app.matches("streaming"));
-        assert!(!app.matches("spotify video"));
+        assert!(app.rank("spotify").is_some());
+        assert!(app.rank("music spotify").is_some());
+        assert!(app.rank("streaming").is_some());
+        assert_eq!(app.rank("spotify video"), None);
     }
 
     #[test]

@@ -257,7 +257,7 @@ mod tests {
         let a = app(&entry("Name[ru]=Музыка\nGenericName=Music\\sPlayer\nKeywords=Audio;\n[Desktop Action Other]\nName=Wrong\nExec=wrong")).unwrap();
         assert_eq!(a.name, "Музыка");
         assert!(a.detail.starts_with("Music Player"));
-        assert!(a.matches("audio"));
+        assert!(a.rank("audio").is_some());
         assert_eq!(a.target, "/apps/spotify.desktop");
         assert_eq!(a.process, "spotify");
         assert_eq!(
