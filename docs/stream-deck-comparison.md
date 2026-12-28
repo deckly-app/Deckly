@@ -8,9 +8,8 @@ proposal; the project owner decides.
 
 ## Proposed order
 
-1. **Finish what is already written.** Three branches are not in `main`, and
-   each has a merge conflict: `feature/timer-action`,
-   `fix/finish-close-action` and `feature/wallpaper-slideshow`.
+1. **Finish what is already written.** `feature/wallpaper-slideshow` is not in
+   `main` and has a merge conflict. Timer and Close are merged.
 2. **Stop losing settings on import.** Small fixes, listed below.
 3. **Soundboard, Hotkey Switch and the richer System actions.** With Timer they
    close the gap in built-in actions for key-only devices.
@@ -36,7 +35,7 @@ proposal; the project owner decides.
 | Text | Partly | Types only; no paste from the clipboard |
 | Hotkey | Partly | No presets, no list of keys to pick from |
 | Hotkey Switch | **No** | Whole action |
-| Timer | On a branch | Merge |
+| Timer | Yes | Import from the official app |
 | Play Audio, Stop Audio | **No** | Whole category |
 | Toggle Virtual Stream Deck | **No** | Needs a virtual deck |
 | Dial and Neo actions | **No** | Needs those devices |
@@ -50,7 +49,8 @@ Read from `official.rs`:
 - A Text key set to paste becomes one that types.
 - A Website key loses its browser and the background request.
 - An Open Application key loses its long press and "bring to front".
-- Timer, Soundboard and Hotkey Switch keys have no action to become yet.
+- Soundboard and Hotkey Switch keys have no action to become yet. Timer has
+  one, but the official Timer's ID and settings are not known.
 
 ## Editor
 

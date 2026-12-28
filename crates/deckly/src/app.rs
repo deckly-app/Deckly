@@ -6,6 +6,7 @@
 //! of the current profile each frame and writes it back when it changed.
 
 use crate::actions::{self, ACTIONS, Category};
+use crate::audio::{self, Owner, Sound};
 use crate::background::Background;
 use crate::clipboard::{self, KeyClipboard};
 use crate::history::{Direction, History, Location, shortcut as history_shortcut};
@@ -18,6 +19,7 @@ use crate::render::{Backdrop, Live, Renderer};
 use crate::runtime::{self, Msg, NOTICE_TIME, Shared};
 use crate::store;
 use crate::theme::*;
+use crate::timer;
 use crate::update::{self, Method};
 use crate::wallpaper::{Layers, WallpaperEditor};
 use deckly_core::profile::{self, MAX_FOLDER_DEPTH, MAX_GROUP_ACTIONS};
@@ -30,7 +32,7 @@ use eframe::egui::{
     TextureOptions, Ui, Vec2, pos2, vec2,
 };
 use egui_phosphor::regular as icon;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -321,6 +323,8 @@ pub struct App {
     runtime: Sender<Msg>,
     renderer: Renderer,
     textures: HashMap<(u64, u32), TextureHandle>,
+    /// Pictures of running timers, which are soon out of date.
+    timer_textures: HashMap<(u64, u32), TextureHandle>,
     /// One texture per animated key and size, redrawn as its frames change,
     /// with the hash of the frame it holds.
     animated: HashMap<(u64, u32), (u64, TextureHandle)>,
@@ -422,6 +426,7 @@ impl App {
             runtime: background.runtime.clone(),
             renderer: Renderer::new(),
             textures: HashMap::new(),
+            timer_textures: HashMap::new(),
             animated: HashMap::new(),
             selected_device: None,
             offline_profile: None,
@@ -657,17 +662,22 @@ impl App {
             self.animated.insert((slot, px), (hash, tex));
             return id;
         }
-        if let Some(t) = self.textures.get(&(hash, px)) {
+        let (textures, most) = if live.timer.is_some() {
+            (&mut self.timer_textures, 64)
+        } else {
+            (&mut self.textures, 512)
+        };
+        if let Some(t) = textures.get(&(hash, px)) {
             return t.id();
         }
-        if self.textures.len() > 512 {
-            self.textures.clear();
+        if textures.len() > most {
+            textures.clear();
         }
         let img = self.renderer.render_on(key, px, live, overlay, backdrop);
         let color = ColorImage::from_rgba_unmultiplied([px as usize, px as usize], img.as_raw());
         let tex = ctx.load_texture(format!("key-{hash:x}-{px}"), color, TextureOptions::LINEAR);
         let id = tex.id();
-        self.textures.insert((hash, px), tex);
+        textures.insert((hash, px), tex);
         id
     }
 
@@ -1547,19 +1557,23 @@ impl App {
             profile.pinned.get_or_insert_with(Page::new);
         }
         let page_id = view.page_id(profile);
-        let overlays: HashMap<u8, Overlay> = match view.shown(profile) {
-            Some(page) => {
-                let s = runtime::lock(&self.state);
-                profile
-                    .shown_keys(page)
-                    .into_iter()
-                    .filter_map(|(i, k)| {
-                        Some((i, s.overlay(&plugins::context(&k.page.id, i), k.key)?))
-                    })
-                    .collect()
+        let mut overlays: HashMap<u8, Overlay> = HashMap::new();
+        let mut timers = HashMap::new();
+        if let Some(page) = view.shown(profile) {
+            let s = runtime::lock(&self.state);
+            let now = Instant::now();
+            for (i, k) in profile.shown_keys(page) {
+                let context = plugins::context(&k.page.id, i);
+                if let Some(overlay) = s.overlay(&context, k.key) {
+                    overlays.insert(i, overlay);
+                }
+                if let Some(d) = device
+                    && let Some(display) = s.timer_display(d.handle, &context, k.key, now)
+                {
+                    timers.insert(i, display);
+                }
             }
-            None => HashMap::new(),
-        };
+        }
         // Pinned keys show, dimmed, where the canvas has no key of its own.
         let pins: BTreeMap<u8, KeyConfig> = profile
             .pinned
@@ -1650,6 +1664,10 @@ impl App {
             };
             painter.rect_filled(rect, outer_radius, border_color);
             let inner = rect.shrink(border);
+            let live = Live {
+                timer: timers.get(&index).copied(),
+                ..live
+            };
             match &config {
                 Some(key) => {
                     let tex = self.texture(
@@ -3497,6 +3515,129 @@ impl App {
         }
     }
 
+    fn timer_form(&mut self, ui: &mut Ui, settings: &mut Value, context: &str) {
+        let label = |ui: &mut Ui, text: &str| {
+            ui.label(RichText::new(text).color(TEXT_DIM));
+        };
+        let before = timer::Config::read(settings);
+        let mut config = before.clone();
+        label(ui, "Duration");
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                // All of them fit beside the labels in the narrowest window.
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.spacing_mut().button_padding.x = 5.0;
+                for (name, seconds) in timer::PRESETS {
+                    let button = egui::Button::selectable(config.seconds == seconds, name)
+                        .min_size(vec2(34.0, 0.0))
+                        .frame_when_inactive(true);
+                    if ui.add(button).clicked() {
+                        config.seconds = seconds;
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(config.seconds > 60, egui::Button::new("\u{2212}1m"))
+                    .clicked()
+                {
+                    config.seconds -= 60;
+                }
+                duration_field(ui, &mut config.seconds, context);
+                let room = config.seconds + 60 <= timer::MAX_SECONDS;
+                if ui.add_enabled(room, egui::Button::new("+1m")).clicked() {
+                    config.seconds += 60;
+                }
+            });
+            ui.label(
+                RichText::new("Type a time: 5, 1:30, 90s or 1h 20m")
+                    .color(TEXT_FAINT)
+                    .small(),
+            );
+        });
+        ui.end_row();
+
+        label(ui, "Sound");
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt("timer-sound")
+                .selected_text(config.sound.label())
+                .width(200.0)
+                .truncate()
+                .show_ui(ui, |ui| {
+                    for sound in Sound::BUILT_IN {
+                        let name = sound.label();
+                        ui.selectable_value(&mut config.sound, sound, name);
+                    }
+                    if let Sound::File(_) = &before.sound {
+                        let name = before.sound.label();
+                        ui.selectable_value(&mut config.sound, before.sound.clone(), name);
+                    }
+                    ui.separator();
+                    if ui.button("Choose a file…").clicked() {
+                        let mut dialog = rfd::FileDialog::new()
+                            .set_title("Choose a sound")
+                            .add_filter("Sounds", &audio::EXTENSIONS);
+                        let near = match &before.sound {
+                            Sound::File(path) => path.parent().map(Into::into),
+                            _ => audio::system_sounds(),
+                        };
+                        if let Some(dir) = near {
+                            dialog = dialog.set_directory(dir);
+                        }
+                        if let Some(path) = dialog.pick_file() {
+                            config.sound = Sound::File(path);
+                        }
+                    }
+                });
+            let owner = Owner::Test(context.to_owned());
+            let mut state = runtime::lock(&self.state);
+            if state.sounds.owner() == Some(&owner) {
+                if ui.button(format!("{}  Stop", icon::STOP)).clicked() {
+                    state.sounds.stop_if(|_| true);
+                }
+            } else if ui
+                .add_enabled(
+                    config.sound != Sound::None,
+                    egui::Button::new(format!("{}  Test", icon::PLAY)),
+                )
+                .clicked()
+            {
+                state
+                    .sounds
+                    .play(owner, config.sound.clone(), config.volume);
+            }
+        });
+        ui.end_row();
+        if config.sound != Sound::None {
+            label(ui, "Volume");
+            ui.add(egui::Slider::new(&mut config.volume, 0..=100).suffix("%"));
+            ui.end_row();
+        }
+
+        label(ui, "When done");
+        ui.checkbox(&mut config.flash, "Flash until pressed");
+        ui.end_row();
+        label(ui, "Ring");
+        ui.vertical(|ui| {
+            ui.checkbox(&mut config.smooth, "Smooth animation");
+            ui.label(
+                RichText::new("Uses a little more CPU on timers under 4 minutes")
+                    .color(TEXT_FAINT)
+                    .small(),
+            );
+        });
+        ui.end_row();
+        label(ui, "On the device");
+        ui.add(
+            egui::Label::new(RichText::new("Press to start or pause. Hold to reset.").weak())
+                .wrap(),
+        );
+        ui.end_row();
+        if config != before {
+            *settings = config.settings();
+        }
+    }
+
     fn action_form(
         &mut self,
         ui: &mut Ui,
@@ -3716,6 +3857,7 @@ impl App {
                     ui.end_row();
                 }
             }
+            actions::TIMER => self.timer_form(ui, s, context),
             actions::GO_TO_PAGE => {
                 label(ui, "Page");
                 let current = actions::int_setting(s, "page", 1);
@@ -4282,6 +4424,38 @@ impl App {
                     });
             });
         ctx.request_repaint_after(left);
+    }
+}
+
+/// A time to type. What is typed stays as it is until the field is left,
+/// and counts as soon as it is a time.
+fn duration_field(ui: &mut Ui, seconds: &mut u32, context: &str) {
+    let id = ui.id().with(("timer-duration", context));
+    let typed: Option<String> = ui.data(|d| d.get_temp(id));
+    let mut text = typed.unwrap_or_else(|| timer::duration(*seconds));
+    let wrong = timer::parse(&text).is_none();
+    let mut edit = egui::TextEdit::singleline(&mut text)
+        .id(id)
+        .char_limit(24)
+        .margin(egui::Margin::symmetric(10, 5))
+        .horizontal_align(egui::Align::Center)
+        .desired_width(110.0);
+    if wrong {
+        edit = edit.text_color(WARNING);
+    }
+    let response = ui.add(edit);
+    if response.changed()
+        && let Some(typed) = timer::parse(&text)
+    {
+        *seconds = typed;
+    }
+    if response.has_focus() {
+        ui.data_mut(|d| d.insert_temp(id, text));
+    } else {
+        ui.data_mut(|d| d.remove_temp::<String>(id));
+    }
+    if wrong {
+        response.on_hover_text("Not a time from 0:01 to 99:59:59");
     }
 }
 
@@ -6218,6 +6392,57 @@ mod auto_exit_tests {
     }
 
     #[test]
+    fn a_typed_duration_counts_once_it_is_a_time() {
+        let ctx = egui::Context::default();
+        let mut seconds = 300;
+        let mut frame = |events: Vec<egui::Event>, focus: bool| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let id = ui.id().with(("timer-duration", "page.0"));
+                    if focus {
+                        ui.memory_mut(|m| m.request_focus(id));
+                    } else {
+                        ui.memory_mut(|m| m.surrender_focus(id));
+                    }
+                    duration_field(ui, &mut seconds, "page.0");
+                },
+            );
+            output.textures_delta.clear();
+            let shown = output.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            });
+            (seconds, shown.unwrap_or_default())
+        };
+        let typed = |text: &str| {
+            let mut events: Vec<_> = (0..8)
+                .map(|_| egui::Event::Key {
+                    key: egui::Key::Backspace,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                })
+                .collect();
+            events.push(egui::Event::Text(text.to_owned()));
+            events
+        };
+        assert_eq!(frame(Vec::new(), true), (300, "5:00".to_owned()));
+        frame(Vec::new(), true);
+        assert_eq!(frame(typed("1h 20m"), true).0, 4800);
+        // The text stays as typed, and what is no time changes nothing.
+        assert_eq!(frame(Vec::new(), true), (4800, "1h 20m".to_owned()));
+        assert_eq!(frame(typed("1:x"), true).0, 4800);
+        assert_eq!(frame(Vec::new(), true), (4800, "1:x".to_owned()));
+        frame(Vec::new(), false);
+        assert_eq!(frame(Vec::new(), false), (4800, "1:20:00".to_owned()));
+    }
+
+    #[test]
     fn resetting_folder_overrides_is_local_cancelable_and_undoable() {
         fn frame(
             ctx: &egui::Context,
@@ -6478,6 +6703,7 @@ mod clipboard_tests {
             runtime: background.runtime.clone(),
             renderer: Renderer::new(),
             textures: HashMap::new(),
+            timer_textures: HashMap::new(),
             animated: HashMap::new(),
             selected_device: None,
             offline_profile: None,

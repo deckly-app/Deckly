@@ -8,6 +8,7 @@ use crate::actions;
 use crate::animation::{self, Animation};
 use crate::plugins::{self, Mark, Overlay, PageTile};
 use crate::protect::Look;
+use crate::timer;
 use ab_glyph::{Font, FontArc, PxScale, point};
 use deckly_core::{
     DeviceModel, FeedbackMarks, ImageFormat, KeyConfig, KeyPress, MarkStyle, Orientation,
@@ -15,7 +16,7 @@ use deckly_core::{
 };
 use deckly_draw::{
     Align, Title, blend, composite_layer, draw_centred, draw_face, draw_outlined, draw_title,
-    fit_layer, fonts, premultiply,
+    fit_layer, fonts, line_width, premultiply,
 };
 use image::{ImageReader, Limits, Rgba, RgbaImage, imageops};
 use std::collections::HashMap;
@@ -33,6 +34,12 @@ const RING_TRACK: [u8; 3] = [0x48, 0x4A, 0x50];
 const GUARD_COLOR: [u8; 3] = [0xF5, 0xA5, 0x24];
 const YES_COLOR: [u8; 3] = [0x3D, 0xD6, 0x8C];
 const NO_COLOR: [u8; 3] = [0xF2, 0x5C, 0x54];
+/// A running countdown, one about to end, and a paused one.
+const TIMER_COLOR: [u8; 3] = [0x4C, 0xC2, 0xFF];
+const TIMER_LAST_COLOR: [u8; 3] = [0xFF, 0x7A, 0x33];
+const TIMER_PAUSED_COLOR: [u8; 3] = [0xFF, 0xD6, 0x4A];
+/// The seconds in which a countdown is about to end.
+const TIMER_LAST: u32 = 10;
 const MAX_IMAGE_FILE_BYTES: u64 = 32 * 1024 * 1024;
 /// Wallpapers are kept at most this large: more than any device panel or
 /// the editor's largest grid needs.
@@ -62,6 +69,8 @@ pub struct Live {
     pub frame: u32,
     /// A protected key's gesture in progress.
     pub guard: Option<Look>,
+    /// The countdown shown on this Timer key, if it has been started.
+    pub timer: Option<timer::Display>,
 }
 
 /// A key of a confirmation screen.
@@ -82,6 +91,7 @@ impl Default for Live {
             exit: None,
             frame: 0,
             guard: None,
+            timer: None,
         }
     }
 }
@@ -223,7 +233,7 @@ impl Renderer {
         let mut img = match picture {
             Some(img) => img,
             // A face is drawn on the key's background, without an icon.
-            None if face.is_some() => RgbaImage::new(size, size),
+            None if face.is_some() || key.action == actions::TIMER => RgbaImage::new(size, size),
             None => {
                 let mut img = RgbaImage::new(size, size);
                 if key.action == actions::PAGE_INDICATOR {
@@ -256,8 +266,20 @@ impl Renderer {
                 title_shown,
             );
         }
+        if key.action == actions::TIMER {
+            self.draw_timer(
+                &mut img,
+                key,
+                live.timer,
+                title_shown.then_some(style.align),
+            );
+        }
         if title_shown {
-            draw_title(&mut img, title, &title_look(&style), size);
+            if key.action == actions::TIMER {
+                draw_title_in_ring(&mut img, title, &title_look(&style), size);
+            } else {
+                draw_title(&mut img, title, &title_look(&style), size);
+            }
         }
         if let Some(percent) = self.shown_exit(key, live) {
             draw_ring(&mut img, percent, &self.marks.folder_exit);
@@ -287,6 +309,74 @@ impl Renderer {
             self.draw_guard(&mut out, look);
         }
         out
+    }
+
+    /// The countdown: a ring that empties clockwise around the time left.
+    /// The time makes room for the title, wherever the user put that.
+    fn draw_timer(
+        &self,
+        img: &mut RgbaImage,
+        key: &KeyConfig,
+        display: Option<timer::Display>,
+        title: Option<TitleAlign>,
+    ) {
+        use egui_phosphor::regular as i;
+        use timer::Display;
+        let px = img.width() as f32;
+        // A timer not started and a finished one have a whole ring.
+        let (left, ring, color, glyph) = match display {
+            None => {
+                let seconds = timer::Config::read(&key.settings).seconds;
+                (seconds, timer::RING, RING_TRACK, None)
+            }
+            Some(Display::Running { left, ring }) if left <= TIMER_LAST => {
+                (left, ring, TIMER_LAST_COLOR, None)
+            }
+            Some(Display::Running { left, ring }) => (left, ring, TIMER_COLOR, None),
+            Some(Display::Paused { left, ring }) => {
+                (left, ring, TIMER_PAUSED_COLOR, Some(i::PAUSE))
+            }
+            Some(Display::Finished { lit }) => {
+                let color = if lit { YES_COLOR } else { RING_TRACK };
+                (0, timer::RING, color, Some(i::CHECK))
+            }
+        };
+        let gone = (1.0 - f32::from(ring) / f32::from(timer::RING)) * TAU;
+        draw_ring_with(img, RingStyle::MAX_SIZE, |angle| {
+            if angle >= gone { color } else { RING_TRACK }
+        });
+        // The middle of the time and of the mark, as parts of the key.
+        let (time_at, mark_at) = match title {
+            None => (0.5, 0.25),
+            Some(TitleAlign::Bottom) => (0.45, 0.22),
+            Some(TitleAlign::Top) => (0.56, 0.8),
+            Some(TitleAlign::Middle) => (0.72, 0.25),
+        };
+        if let Some(glyph) = glyph
+            && let Some(font) = &self.icon_font
+        {
+            draw_icon_lifted(img, font, glyph, px * 0.2, color, 0.5 - mark_at);
+        }
+        if let Some(font) = &self.title_font {
+            let text = timer::label(left);
+            let room = if title == Some(TitleAlign::Middle) {
+                0.6
+            } else {
+                0.76
+            };
+            let mut size = px * 0.28;
+            let width = line_width(font, PxScale::from(size), &text);
+            if width > px * room {
+                size *= px * room / width;
+            }
+            let color = match display {
+                Some(Display::Finished { lit: true }) => color,
+                // Little of the ring is left to show it by then.
+                Some(Display::Running { left, .. }) if left <= TIMER_LAST => color,
+                _ => ICON_COLOR,
+            };
+            draw_outlined(img, font, &text, size, px * time_at + size * 0.35, color);
+        }
     }
 
     /// A gesture over the key as the user designed it, at full size even
@@ -420,6 +510,12 @@ impl Renderer {
             }
             if key.action == actions::PAGE_INDICATOR {
                 live.page.hash(&mut h);
+            }
+            if key.action == actions::TIMER {
+                live.timer.hash(&mut h);
+                if live.timer.is_none() {
+                    timer::Config::read(&key.settings).seconds.hash(&mut h);
+                }
             }
             if let Some(percent) = self.shown_exit(key, live) {
                 percent.hash(&mut h);
@@ -773,10 +869,35 @@ fn dim(img: &mut RgbaImage) {
 /// An icon centred across the key and a little above its middle, leaving
 /// room for a word below.
 fn draw_icon_raised(img: &mut RgbaImage, font: &FontArc, glyph: &str, px: f32, color: [u8; 3]) {
+    draw_icon_lifted(img, font, glyph, px, color, 0.12);
+}
+
+/// An icon above the middle by a part of the key, or below it.
+fn draw_icon_lifted(
+    img: &mut RgbaImage,
+    font: &FontArc,
+    glyph: &str,
+    px: f32,
+    color: [u8; 3],
+    lift: f32,
+) {
     let mut layer = RgbaImage::new(img.width(), img.height());
     draw_icon_colored(&mut layer, font, glyph, px, color);
-    let lift = (img.height() as f32 * 0.12).round() as i64;
+    let lift = (img.height() as f32 * lift).round() as i64;
     imageops::overlay(img, &layer, 0, -lift);
+}
+
+/// A Timer key's title, moved in from the edge to sit inside the ring.
+fn draw_title_in_ring(img: &mut RgbaImage, title: &str, look: &Title, size: u32) {
+    let shift = (size as f32 * 0.13).round() as i64;
+    let shift = match look.align {
+        Align::Top => shift,
+        Align::Middle => 0,
+        Align::Bottom => -shift,
+    };
+    let mut layer = RgbaImage::new(size, size);
+    draw_title(&mut layer, title, look, size);
+    imageops::overlay(img, &layer, 0, shift);
 }
 
 /// Short feedback over the dimmed key: a failure or success icon.
@@ -849,25 +970,32 @@ pub fn mark_glyph(name: &str) -> &'static str {
 /// The Auto Exit countdown: a ring around the key's picture that fills
 /// clockwise from the top.
 fn draw_ring(img: &mut RgbaImage, percent: u8, style: &RingStyle) {
+    let filled = f32::from(percent.min(100)) / 100.0 * TAU;
+    draw_ring_with(img, style.size, |angle| {
+        if angle <= filled {
+            style.color
+        } else {
+            RING_TRACK
+        }
+    });
+}
+
+/// A ring whose diameter is `size` percent of the key. `color` gets the
+/// angle, clockwise from the top.
+fn draw_ring_with(img: &mut RgbaImage, ring: u8, color: impl Fn(f32) -> [u8; 3]) {
     let size = img.width() as f32;
-    let diameter = f32::from(style.size.clamp(RingStyle::MIN_SIZE, RingStyle::MAX_SIZE)) / 100.0;
+    let diameter = f32::from(ring.clamp(RingStyle::MIN_SIZE, RingStyle::MAX_SIZE)) / 100.0;
     let half_width = size * 0.03;
     // The whole ring stays on the key at the largest size.
     let radius = (size * diameter / 2.0).min(size / 2.0 - half_width);
     let center = size / 2.0;
-    let filled = f32::from(percent.min(100)) / 100.0 * TAU;
     for y in 0..img.height() {
         for x in 0..img.width() {
             let (dx, dy) = (x as f32 + 0.5 - center, y as f32 + 0.5 - center);
             let cover = half_width + 0.5 - ((dx * dx + dy * dy).sqrt() - radius).abs();
             if cover > 0.0 {
                 let angle = dx.atan2(-dy).rem_euclid(TAU);
-                let color = if angle <= filled {
-                    style.color
-                } else {
-                    RING_TRACK
-                };
-                blend(img, x as i32, y as i32, color, cover);
+                blend(img, x as i32, y as i32, color(angle), cover);
             }
         }
     }
@@ -1941,6 +2069,48 @@ mod tests {
         assert_eq!(
             r.key_hash(Some(&other), one, None),
             r.key_hash(Some(&other), two, None)
+        );
+    }
+
+    #[test]
+    fn timer_draws_and_hashes_each_second_and_state() {
+        let mut r = Renderer::new();
+        let key = KeyConfig::new(actions::TIMER, json!({ "seconds": 60 }));
+        let live = |timer| Live {
+            timer,
+            ..Live::default()
+        };
+        let views = [
+            None,
+            Some(timer::Display::Running {
+                left: 60,
+                ring: 9000,
+            }),
+            Some(timer::Display::Running {
+                left: 59,
+                ring: 9000,
+            }),
+            Some(timer::Display::Paused {
+                left: 59,
+                ring: 9000,
+            }),
+            Some(timer::Display::Finished { lit: true }),
+            Some(timer::Display::Finished { lit: false }),
+        ];
+        for [a, b] in views.array_windows() {
+            assert_ne!(
+                r.key_hash(Some(&key), live(*a), None),
+                r.key_hash(Some(&key), live(*b), None)
+            );
+            assert_ne!(
+                r.render(Some(&key), 72, live(*a), None),
+                r.render(Some(&key), 72, live(*b), None)
+            );
+        }
+        let different_preset = KeyConfig::new(actions::TIMER, json!({ "seconds": 61 }));
+        assert_ne!(
+            r.key_hash(Some(&key), Live::default(), None),
+            r.key_hash(Some(&different_preset), Live::default(), None)
         );
     }
 

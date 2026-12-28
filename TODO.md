@@ -46,7 +46,10 @@ Planned features, chosen by the project owner on 2026-11-02.
       the request to end there. Force quit, which the official action has
       too, is not built.
 - [ ] Hotkey Switch
-- [ ] Timer
+- [x] Timer
+      Done: System > Timer counts down on the key and in the editor, with
+      pause, reset and built-in sounds or the user's own file. Exact official parity and import
+      still need a sample from the original app.
 - [ ] Play Audio
 - [ ] Soundboard
 
