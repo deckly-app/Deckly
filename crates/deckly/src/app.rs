@@ -9,6 +9,7 @@ use crate::actions::{self, ACTIONS, Category};
 use crate::background::Background;
 use crate::clipboard::{self, KeyClipboard};
 use crate::history::{Direction, History, Location, shortcut as history_shortcut};
+use crate::link::Link;
 use crate::os::tray::Command;
 use crate::os::{Hotkey, MediaKey};
 use crate::plugins::{self, KeyImage, Overlay};
@@ -43,6 +44,8 @@ const SAVE_DELAY: Duration = Duration::from_millis(400);
 /// The official window gives the canvas about 58% of the left column.
 const DEFAULT_SPLIT: f32 = 0.58;
 const MIN_CANVAS: f32 = 260.0;
+/// Of an action that nothing here has, shown in the inspector.
+const MAX_ID_CHARS: usize = 60;
 const MIN_INSPECTOR: f32 = 150.0;
 const MAX_LIST_WIDTH: f32 = 560.0;
 /// The canvas keeps at least this width when the action list is widened.
@@ -358,12 +361,15 @@ pub struct App {
     /// The plugin-wide settings window: plugin id, its global settings and
     /// the form's own state.
     plugin_settings: Option<PluginSettings>,
+    /// The question before a plugin of the plugin list is removed.
+    removal: Option<crate::marketplace::Removal>,
     app_picker: Option<crate::app_picker::Picker>,
     /// The monitors the Open action's inspector offers.
     open_monitors: crate::open_window::Monitors,
     image_editor: Option<crate::image_editor::Editor>,
     /// Finds FFmpeg for video import, and offers to set it up.
     video_setup: crate::video_setup::VideoSetup,
+    marketplace: crate::marketplace::Marketplace,
     wallpaper_editor: Option<WallpaperEditor>,
     clipboard: Option<KeyClipboard>,
     pending_paste: Option<PendingPaste>,
@@ -382,6 +388,8 @@ pub struct App {
     background: Rc<Background>,
     /// The tray asked for Preferences; they open with the next pass.
     prefs_after_show: bool,
+    /// A link to open in the next pass, for the same reason.
+    link_after_show: Option<Link>,
     /// Closing the window keeps Deckly running. Off without a tray, and once
     /// the user chose to quit.
     close_to_tray: bool,
@@ -402,7 +410,7 @@ impl App {
         apply(&cc.egui_ctx);
         let prefs = Preferences::new();
         prefs.offer_import(&cc.egui_ctx, &background.state);
-        let close_to_tray = background.attach(&cc.egui_ctx);
+        let close_to_tray = background.attach(cc);
         let hide_at_start = start_hidden && close_to_tray;
         let concealed = if hide_at_start {
             crate::os::window::conceal(cc)
@@ -438,10 +446,12 @@ impl App {
             recording_hotkey: false,
             key_form: Default::default(),
             plugin_settings: None,
+            removal: None,
             app_picker: None,
             open_monitors: Default::default(),
             image_editor: None,
             video_setup: Default::default(),
+            marketplace: Default::default(),
             wallpaper_editor: None,
             clipboard: None,
             pending_paste: None,
@@ -460,6 +470,7 @@ impl App {
             concealed,
             background,
             prefs_after_show: false,
+            link_after_show: None,
         }
     }
 
@@ -472,6 +483,9 @@ impl App {
         if std::mem::take(&mut self.prefs_after_show) {
             self.prefs.open(ctx, self.selected_device.as_deref());
         }
+        if let Some(link) = self.link_after_show.take() {
+            self.open_link(ctx, link);
+        }
         if self.close_to_tray && ctx.input(|i| i.viewport().close_requested()) {
             if self.background.reopens_window() {
                 self.background.set_closing_to_tray(true);
@@ -483,6 +497,11 @@ impl App {
         while let Some(command) = self.background.next_command() {
             match command {
                 Command::Show => self.show(ctx),
+                Command::Link(link) => {
+                    self.show(ctx);
+                    self.link_after_show = Some(link);
+                    ctx.request_repaint();
+                }
                 Command::Preferences => {
                     self.show(ctx);
                     // A hidden window's pass cannot create windows: egui
@@ -510,7 +529,9 @@ impl App {
     fn hide(&mut self, ctx: &egui::Context) {
         self.save_pending(true);
         self.prefs.close();
+        self.marketplace.close();
         self.prefs_after_show = false;
+        self.link_after_show = None;
         if let Some(host) = &self.host {
             host.close_inspector();
         }
@@ -529,6 +550,20 @@ impl App {
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
+    /// Shows what a link names. Nothing is installed by that.
+    fn open_link(&mut self, ctx: &egui::Context, link: Link) {
+        // An open Marketplace may cover a message in this window.
+        if link == Link::Bad && !self.marketplace.is_open() {
+            runtime::lock(&self.state).notify(crate::link::BAD_LINK);
+            return;
+        }
+        // winit cannot bring another window to the front on Wayland; only a
+        // new one comes there by itself.
+        let new_window = self.background.raiser().is_wayland();
+        let manager = &self.background.plugin_manager;
+        self.marketplace.open_link(ctx, manager, link, new_window);
     }
 
     /// Picks the device and profile the editor shows this frame. Returns the
@@ -950,12 +985,37 @@ impl App {
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             ui.add_space(17.0);
+            let manager = &self.background.plugin_manager;
+            let label = match manager.updates().count(&host) {
+                _ if manager.all().is_some_and(|all| all.runs()) => {
+                    "Marketplace… (updating)".into()
+                }
+                0 => "Marketplace…".to_owned(),
+                1 => "Marketplace… (1 update)".to_owned(),
+                n => format!("Marketplace… ({n} updates)"),
+            };
+            let label = format!("{}  {label}", icon::STOREFRONT);
+            let button = ui
+                .button(label)
+                .on_hover_text("Find, install and manage plugins in a window of its own");
+            button.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Marketplace")
+            });
+            if button.clicked() {
+                self.marketplace.open(ui.ctx(), manager);
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.add_space(17.0);
             if ui
                 .button(format!("{}  Add File…", icon::DOWNLOAD_SIMPLE))
-                .on_hover_text(
+                .on_hover_text(if self.background.raiser().is_wayland() {
+                    // winit does not take dropped files there.
+                    "Add a plugin file: .decklyPlugin, .streamDeckPlugin or .zip"
+                } else {
                     "Add a plugin file: .decklyPlugin, .streamDeckPlugin or .zip \
-                     (or drop one on the window)",
-                )
+                     (or drop one on the window)"
+                })
                 .clicked()
                 && let Some(path) = rfd::FileDialog::new()
                     .add_filter("Plugin", &["decklyPlugin", "streamDeckPlugin", "zip"])
@@ -1047,13 +1107,28 @@ impl App {
             bold(13.0),
             TEXT,
         );
-        let official_only = p.official_only && !matches!(p.status, Status::Failed(_));
+        let stopped = matches!(p.status, Status::Failed(_) | Status::Blocked(_));
+        let official_only = p.official_only && !stopped;
         let (mut status, color) = if official_only {
             (OFFICIAL_ONLY.to_owned(), WARNING)
         } else {
             status_text(&p.status)
         };
-        if p.dev_source.is_some() {
+        // Why it gets no settings, once it is known where it came from.
+        let origin = host.origin(&p.id);
+        let owner = crate::secrets::Owner::new(&p.id, origin.as_ref());
+        let withheld = origin
+            .is_some()
+            .then(|| crate::secrets::withheld(owner))
+            .flatten();
+        let color = if withheld.is_some() { WARNING } else { color };
+        // Alone, since the row has no room for "Running" as well.
+        if withheld.is_some() && p.status == Status::Running {
+            status = "Needs permission".to_owned();
+        }
+        let may_allow = withheld.is_some() && crate::secrets::other_copy(owner).is_some();
+        // The Allow button takes the room of the longer text.
+        if p.dev_source.is_some() && !may_allow {
             status = format!("Development · {status}");
         }
         ui.painter().text(
@@ -1066,6 +1141,11 @@ impl App {
         let mut hover = match &p.status {
             _ if official_only => OFFICIAL_ONLY_WHY.to_owned(),
             Status::Failed(why) | Status::Restarting(why) => why.clone(),
+            Status::Blocked(why) => format!(
+                "Version {} was revoked: {why}. Deckly does not start it. Its keys and settings \
+                 stay. What you can do is in the Marketplace window, under Installed.",
+                p.version
+            ),
             _ if p.author.is_empty() => p.id.clone(),
             _ => format!("{}\nby {}", p.id, p.author),
         };
@@ -1074,6 +1154,12 @@ impl App {
                 "\n\nDevelopment plugin, linked from\n{}\nIt restarts from a fresh copy \
                  after each build of deckly-cli dev.",
                 source.display()
+            ));
+        }
+        if let Some(why) = &withheld {
+            hover.push_str(&format!(
+                "\n\n{why} To allow it, right-click and choose \"{}\".",
+                crate::secrets::ALLOW
             ));
         }
         let resp = resp.on_hover_text(hover);
@@ -1089,6 +1175,22 @@ impl App {
                 .on_hover_text("Settings")
                 .clicked();
         }
+        if may_allow {
+            let right = rect.right() - if p.form.is_some() { 48.0 } else { 14.0 };
+            let button = Rect::from_min_max(
+                pos2(right - 62.0, rect.center().y - 12.0),
+                pos2(right, rect.center().y + 12.0),
+            );
+            let allow = ui
+                .put(
+                    button,
+                    crate::forms::allow_button().wrap_mode(egui::TextWrapMode::Extend),
+                )
+                .on_hover_text(crate::secrets::ALLOW_WHY);
+            if allow.clicked() {
+                crate::forms::allow(owner, Some(host), &self.state);
+            }
+        }
         resp.context_menu(|ui| {
             if p.form.is_some()
                 && ui
@@ -1103,6 +1205,67 @@ impl App {
                 .clicked()
             {
                 host.restart(&p.id);
+                ui.close();
+            }
+            let off = p.status == Status::Disabled;
+            let blocked = matches!(p.status, Status::Blocked(_));
+            let (glyph, label) = if off {
+                (icon::PLAY, "Turn On")
+            } else {
+                (icon::POWER, "Turn Off")
+            };
+            if p.dev_source.is_none()
+                && !blocked
+                && ui
+                    .button(format!("{glyph}  {label}"))
+                    .on_hover_text("A plugin that is turned off does not run. Its keys stay.")
+                    .clicked()
+            {
+                let host = host.clone();
+                let state = self.state.clone();
+                let (id, name) = (p.id.clone(), p.name.clone());
+                std::thread::spawn(move || {
+                    if let Err(e) = host.set_enabled(&id, off) {
+                        runtime::lock(&state).notify(format!("{name} was not changed: {e}"));
+                    }
+                });
+                ui.close();
+            }
+            if withheld.is_some()
+                && ui
+                    .button(format!("{}  {}", icon::KEY, crate::secrets::ALLOW))
+                    .on_hover_text(crate::secrets::ALLOW_WHY)
+                    .clicked()
+            {
+                crate::forms::allow(owner, Some(host), &self.state);
+                ui.close();
+            }
+            if !blocked
+                && host.copy_changed(&p.id)
+                && ui
+                    .button(format!("{}  Keep Changed Copy", icon::SEAL_CHECK))
+                    .on_hover_text(
+                        "Run its files as they are now. It gets no settings and no secrets \
+                         until you allow that too, and then only the settings of its keys: \
+                         the secrets saved so far stay with the copy they were saved for.",
+                    )
+                    .clicked()
+            {
+                // Its files are read in full.
+                let host = host.clone();
+                let state = self.state.clone();
+                let (id, name) = (p.id.clone(), p.name.clone());
+                std::thread::spawn(move || {
+                    let text = match host.keep_copy(&id) {
+                        Ok(()) => format!(
+                            "{name} was kept. It has no settings until you choose \"{}\" in \
+                             its menu",
+                            crate::secrets::ALLOW
+                        ),
+                        Err(e) => format!("{name} was not kept: {e}"),
+                    };
+                    runtime::lock(&state).notify(text);
+                });
                 ui.close();
             }
             if ui
@@ -1145,17 +1308,9 @@ impl App {
                     });
                     ui.close();
                 }
-            } else if ui.button(format!("{}  Uninstall", icon::TRASH)).clicked() {
-                let host = host.clone();
-                let state = self.state.clone();
-                let (id, name) = (p.id.clone(), p.name.clone());
-                std::thread::spawn(move || {
-                    let text = match host.remove(&id) {
-                        Ok(()) => format!("{name} was uninstalled"),
-                        Err(e) => format!("Cannot uninstall {name}: {e}"),
-                    };
-                    runtime::lock(&state).notify(text);
-                });
+            } else if ui.button(format!("{}  Uninstall…", icon::TRASH)).clicked() {
+                let manager = &self.background.plugin_manager;
+                self.removal = crate::marketplace::Removal::ask(ui.ctx(), manager, &p.id);
                 ui.close();
             }
         });
@@ -1166,10 +1321,14 @@ impl App {
 
     /// Opens a Deckly plugin's settings window with its stored settings.
     fn open_plugin_settings(&mut self, plugin: &str) {
+        let origin = self.host.as_ref().and_then(|h| h.origin(plugin));
+        let owner = crate::secrets::Owner::new(plugin, origin.as_ref());
         self.plugin_settings = Some(PluginSettings {
             plugin: plugin.to_owned(),
             version: runtime::lock(&self.state).globals_version,
-            settings: plugins::load_global(plugin),
+            settings: plugins::load_global(owner),
+            withheld: crate::secrets::withheld(owner).is_some(),
+            origin,
             form: crate::forms::FormState::default(),
         });
     }
@@ -1255,7 +1414,12 @@ impl App {
                 }
                 // Plugin actions, one category per plugin.
                 let catalog = runtime::lock(&self.state).catalog.plugins.clone();
-                for plugin in catalog {
+                // Those of a plugin that is turned off or blocked would do
+                // nothing.
+                let on = |p: &Arc<plugins::CatalogPlugin>| {
+                    !matches!(p.status, Status::Disabled | Status::Blocked(_))
+                };
+                for plugin in catalog.into_iter().filter(on) {
                     let items: Vec<&plugins::CatalogAction> = plugin
                         .actions
                         .iter()
@@ -2764,23 +2928,36 @@ impl App {
         let def = actions::find(&key.action);
         let (overlay, plugin) = {
             let s = runtime::lock(&self.state);
-            let plugin = s.catalog.action(&key.action).map(|(p, a)| PluginView {
-                id: p.id.clone(),
-                form: a.form.clone(),
-                name: p.name.clone(),
-                action: a.name.clone(),
-                tooltip: a.tooltip.clone(),
-                icon: a.icon.clone(),
-                status: p.status.clone(),
-                official_only: p.official_only,
-                has_inspector: a.has_inspector,
-                states: a.states.len(),
-                instance: s.instance(&context, key),
-            });
+            let plugin = s
+                .catalog
+                .action(&key.action)
+                .filter(|(p, _)| {
+                    !self
+                        .host
+                        .as_ref()
+                        .is_some_and(|host| host.replacement_pending(&p.id))
+                })
+                .map(|(p, a)| PluginView {
+                    id: p.id.clone(),
+                    form: a.form.clone(),
+                    own_settings: p.form.is_some(),
+                    missing: s.missing_settings(p, a, key),
+                    name: p.name.clone(),
+                    action: a.name.clone(),
+                    tooltip: a.tooltip.clone(),
+                    icon: a.icon.clone(),
+                    status: p.status.clone(),
+                    official_only: p.official_only,
+                    has_inspector: a.has_inspector,
+                    states: a.states.len(),
+                    instance: s.instance(&context, key),
+                });
             (s.overlay(&context, key), plugin)
         };
         let mut remove = false;
         let mut reset_folder_exit = false;
+        let mut find_plugin = false;
+        let mut open_settings = false;
         // The header, preview and form sit centred in the panel. Their width
         // is known only once drawn, so this frame uses the last frame's.
         let width_id = egui::Id::new("inspector-body-width");
@@ -2801,16 +2978,23 @@ impl App {
                 None => {
                     let glyph = def.map_or(icon::PUZZLE_PIECE, |d| d.icon);
                     ui.label(RichText::new(glyph).size(18.0).color(ITEM_ICON));
-                    let name = def.map_or(key.action.as_str(), |d| d.name);
+                    // The ID of a missing action can be any length.
+                    let id = || key.action.chars().take(MAX_ID_CHARS).collect();
+                    let name: String = def.map_or_else(id, |d| d.name.to_owned());
                     ui.label(RichText::new(name).font(bold(14.0)));
                     match def {
                         Some(d) => ui.label(RichText::new(d.tooltip).color(TEXT_DIM)),
-                        None => ui.label(RichText::new("Plugin not installed").color(WARNING)),
+                        None => {
+                            let r = ui.label(RichText::new("Plugin not installed").color(WARNING));
+                            find_plugin = ui.button("Find it…").clicked();
+                            r
+                        }
                     };
                 }
             }
             let protectable = top_level && Protection::allowed(&key.action);
-            if group.is_some() || protectable {
+            let own_settings = plugin.as_ref().filter(|p| p.own_settings);
+            if group.is_some() || protectable || own_settings.is_some() {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add_space(16.0);
                     if group.is_some() {
@@ -2823,9 +3007,16 @@ impl App {
                     if in_sequence && key.action != actions::DELAY {
                         delays_button(ui, &mut key.delays);
                     }
+                    if let Some(p) = own_settings {
+                        ui.add_space(8.0);
+                        open_settings |= own_settings_button(ui, &p.name);
+                    }
                 });
             }
         });
+        if find_plugin {
+            self.find_missing(ui.ctx());
+        }
         ui.add_space(8.0);
         ui.separator();
         ui.add_space(8.0);
@@ -2908,6 +3099,10 @@ impl App {
                     egui::ScrollArea::vertical()
                         .id_salt("key-form-scroll")
                         .show(ui, |ui| {
+                            if let Some(p) = plugin.as_ref().filter(|p| !p.missing.is_empty()) {
+                                open_settings |= setup_notice(ui, &p.name, &p.missing);
+                                ui.add_space(10.0);
+                            }
                             egui::Grid::new("key-form")
                                 .num_columns(2)
                                 .spacing(vec2(14.0, 10.0))
@@ -2949,7 +3144,7 @@ impl App {
                                     }
                                     match &plugin {
                                         Some(p) if p.form.is_some() => {
-                                            self.deckly_form(ui, key, p, &context);
+                                            open_settings |= self.deckly_form(ui, key, p, &context);
                                             if in_sequence {
                                                 desired_state_row(ui, key, p.states);
                                             }
@@ -2999,6 +3194,9 @@ impl App {
             self.plugin_page(ui, area, p);
         }
         let mut changed = *key != before;
+        if let Some(p) = plugin.as_ref().filter(|_| open_settings) {
+            self.open_plugin_settings(&p.id);
+        }
         if reset_folder_exit && let Some(folder) = view.path.last() {
             changed |= self.request_folder_exit_reset(ui.ctx(), profile, folder);
         }
@@ -3009,11 +3207,26 @@ impl App {
         }
     }
 
+    /// Where the running copy of a plugin came from and why it gets no
+    /// settings; `None` when it does.
+    fn withheld(&self, plugin: &str) -> Option<(crate::secrets::Origin, String)> {
+        let origin = self.host.as_ref()?.origin(plugin)?;
+        let owner = crate::secrets::Owner::new(plugin, Some(&origin));
+        let why = crate::secrets::withheld(owner)?;
+        Some((origin, why))
+    }
+
     /// The inspector row of a plugin action. Its settings page, a web page
     /// of the plugin's, shows below the form where the editor can place it
     /// (`plugin_page`); elsewhere it opens in a window of its own.
     fn plugin_form(&mut self, ui: &mut Ui, p: &PluginView) {
         ui.label(RichText::new("Settings").color(TEXT_DIM));
+        if let Some((origin, why)) = self.withheld(&p.id) {
+            let owner = crate::secrets::Owner::new(&p.id, Some(&origin));
+            crate::forms::withheld_row(ui, &why, owner, self.host.as_ref(), &self.state);
+            ui.end_row();
+            return;
+        }
         ui.vertical(|ui| {
             if p.has_inspector && INLINE_PLUGIN_PAGES {
                 ui.horizontal(|ui| {
@@ -3046,11 +3259,19 @@ impl App {
                         host.open_inspector(p.instance.clone());
                     }
                 }
+                let error = self
+                    .host
+                    .as_ref()
+                    .and_then(|h| h.inspector_error(&p.instance.context));
+                if let Some(why) = error {
+                    let why = format!("The settings page was not opened: {why}");
+                    ui.add(egui::Label::new(RichText::new(why).color(WARNING)).wrap());
+                }
             } else {
                 ui.label(RichText::new("This action has no settings.").color(TEXT_DIM));
             }
             let (status, color) = status_text(&p.status);
-            if p.official_only && !matches!(p.status, Status::Failed(_)) {
+            if p.official_only && !matches!(p.status, Status::Failed(_) | Status::Blocked(_)) {
                 ui.label(RichText::new(OFFICIAL_ONLY).color(WARNING))
                     .on_hover_text(OFFICIAL_ONLY_WHY);
             } else if p.status != Status::Running {
@@ -3062,10 +3283,17 @@ impl App {
 
     /// The settings form of a Deckly plugin action, drawn by Deckly in the
     /// rows of the key form. Edits go into the key's settings, and with them
-    /// into the undo history; the plugin hears of each change.
-    fn deckly_form(&mut self, ui: &mut Ui, key: &mut KeyConfig, p: &PluginView, context: &str) {
+    /// into the undo history; the plugin hears of each change. True when the
+    /// user asked for the plugin's own settings.
+    fn deckly_form(
+        &mut self,
+        ui: &mut Ui,
+        key: &mut KeyConfig,
+        p: &PluginView,
+        context: &str,
+    ) -> bool {
         let Some(form) = p.form.clone() else {
-            return;
+            return false;
         };
         self.key_form
             .follow(&format!("{}\n{}\n{context}", p.id, p.instance.action));
@@ -3092,13 +3320,29 @@ impl App {
             ui.label(RichText::new(status).color(color));
             ui.end_row();
         }
+        outcome.open_settings
     }
 
     /// The window with a Deckly plugin's own settings form.
     fn plugin_settings_window(&mut self, ctx: &egui::Context) {
+        let picture = self.plugin_settings.as_ref().and_then(|open| {
+            let s = runtime::lock(&self.state);
+            let plugin = s.catalog.plugins.iter().find(|p| p.id == open.plugin)?;
+            plugin.icon.clone()
+        });
+        let picture = picture.map(|image| self.image_texture(ctx, &image));
         let Some(open) = &mut self.plugin_settings else {
             return;
         };
+        // A Changed event may still be on its way to the catalog.
+        if self
+            .host
+            .as_ref()
+            .is_some_and(|host| host.replacement_pending(&open.plugin))
+        {
+            self.plugin_settings = None;
+            return;
+        }
         let (form, version) = {
             let s = runtime::lock(&self.state);
             let form = s
@@ -3109,10 +3353,16 @@ impl App {
                 .and_then(|p| Some((p.name.clone(), p.form.clone()?)));
             (form, s.globals_version)
         };
-        // The plugin stored settings of its own: show those.
-        if open.version != version {
-            open.settings = plugins::load_global(&open.plugin);
+        // The plugin stored settings of its own, or another copy runs now
+        // or was allowed: show those.
+        let origin = self.host.as_ref().and_then(|h| h.origin(&open.plugin));
+        let owner = crate::secrets::Owner::new(&open.plugin, origin.as_ref());
+        let withheld = crate::secrets::withheld(owner).is_some();
+        if (open.version, &open.origin, open.withheld) != (version, &origin, withheld) {
+            open.settings = plugins::load_global(owner);
             open.version = version;
+            open.origin.clone_from(&origin);
+            open.withheld = withheld;
         }
         let Some((name, form)) = form else {
             self.plugin_settings = None;
@@ -3120,6 +3370,7 @@ impl App {
         };
         let mut keep_open = true;
         let mut changed = false;
+        let mut not_now = false;
         egui::Window::new(format!("{name} Settings"))
             .id(egui::Id::new(("plugin-settings", &open.plugin)))
             .open(&mut keep_open)
@@ -3130,6 +3381,19 @@ impl App {
             .vscroll(true)
             .max_height((ctx.content_rect().height() - 80.0).max(100.0))
             .show(ctx, |ui| {
+                if let Some(whose) = crate::secrets::other_copy(owner) {
+                    let host = self.host.as_ref();
+                    not_now = crate::forms::ask_window(
+                        ui,
+                        &name,
+                        picture,
+                        &whose,
+                        owner,
+                        host,
+                        &self.state,
+                    );
+                    return;
+                }
                 egui::Grid::new("plugin-settings-form")
                     .num_columns(2)
                     .spacing(vec2(14.0, 10.0))
@@ -3145,14 +3409,19 @@ impl App {
                         changed = outcome.secret_changed || open.settings != before;
                     });
             });
-        if changed {
-            match plugins::store_global(&open.plugin, &open.settings) {
+        // Nothing of a copy without settings is stored; one allowed just now
+        // shows its own from the next frame on.
+        if changed && !withheld {
+            match plugins::store_global(owner, &open.settings) {
                 Ok(()) => {
                     if let Some(host) = &self.host {
                         let msg = deckly_plugin_host::protocol::did_receive_global_settings(
                             &open.settings,
                         );
                         host.send(&open.plugin, msg);
+                        if plugins::refresh_shared(host, &self.state, Some(&open.plugin)) {
+                            let _ = self.runtime.send(Msg::Redraw);
+                        }
                     }
                 }
                 Err(e) => {
@@ -3160,7 +3429,7 @@ impl App {
                 }
             }
         }
-        if !keep_open {
+        if !keep_open || not_now {
             self.plugin_settings = None;
         }
     }
@@ -3176,6 +3445,11 @@ impl App {
         let Some(host) = self.host.clone() else {
             return;
         };
+        // The form says why, and how to allow it.
+        if self.withheld(&p.id).is_some() {
+            self.plugin_page_requested = None;
+            return;
+        }
         let requested = (p.instance.context.clone(), p.instance.action.clone());
         let open = host
             .inspector()
@@ -3190,13 +3464,14 @@ impl App {
         if open {
             self.plugin_page_area = Some(area);
         } else {
-            painter.text(
-                area.center(),
-                Align2::CENTER_CENTER,
-                "Loading the plugin's settings page…",
-                font(12.0),
-                TEXT_DIM,
-            );
+            let (text, color) = match host.inspector_error(&p.instance.context) {
+                Some(why) => (format!("The settings page was not opened: {why}"), WARNING),
+                None => ("Loading the plugin's settings page…".to_owned(), TEXT_DIM),
+            };
+            let text = painter.layout(text, font(12.0), color, (area.width() - 24.0).max(0.0));
+            // Above the button, however many lines it takes.
+            let at = area.center() - vec2(text.size().x / 2.0, text.size().y - 8.0);
+            painter.galley(at, text, color);
             let retry = Rect::from_center_size(area.center() + vec2(0.0, 26.0), vec2(120.0, 24.0));
             if area.contains_rect(retry)
                 && ui.put(retry, egui::Button::new("Retry settings")).clicked()
@@ -3440,12 +3715,17 @@ impl App {
                     .width(200.0)
                     .show_ui(ui, |ui| {
                         for m in MediaKey::ALL {
-                            if ui.selectable_label(m == current, m.label()).clicked() {
+                            if media_option(ui, m, current, cfg!(target_os = "macos")).clicked() {
                                 actions::set_setting(s, "media", json!(m.id()));
                             }
                         }
                     });
                 ui.end_row();
+                if cfg!(target_os = "macos") {
+                    ui.label("");
+                    ui.add(egui::Label::new(MediaKey::MACOS_STOP_NOTICE).wrap());
+                    ui.end_row();
+                }
             }
             actions::TIMER => {
                 let mut config = crate::timer::Config::read(s);
@@ -3875,9 +4155,19 @@ impl App {
             kind,
             host: self.host.as_ref(),
             updater: &self.background.updater,
+            plugin_updates: self.background.plugin_manager.updates(),
             video_setup: &mut self.video_setup,
         };
         self.prefs.show(ctx, &mut env);
+        if std::mem::take(&mut self.prefs.find_missing) {
+            self.find_missing(ctx);
+        }
+    }
+
+    /// Opens the Marketplace window on the plugins that keys wait for.
+    fn find_missing(&mut self, ctx: &egui::Context) {
+        let manager = &self.background.plugin_manager;
+        self.marketplace.open_missing(ctx, manager);
     }
 
     /// The "Turn on video import" window, and the video import it waits
@@ -4022,6 +4312,8 @@ impl App {
         let left = NOTICE_TIME.saturating_sub(at.elapsed());
         if left.is_zero() {
             s.notice = None;
+            // What waited for its turn can be shown now.
+            ctx.request_repaint();
             return;
         }
         drop(s);
@@ -4283,6 +4575,12 @@ impl eframe::App for App {
             return;
         }
         let ctx = ui.ctx().clone();
+        // By the second frame the first one is on the screen.
+        if ctx.cumulative_frame_nr() < 2 {
+            ctx.request_repaint();
+        } else {
+            self.background.raiser().shown();
+        }
         self.plugin_page_area = None;
         // Set the owner before a selected key can request its settings page.
         if !self.owner_set
@@ -4453,16 +4751,34 @@ impl eframe::App for App {
             let _ = self.runtime.send(Msg::Refresh);
         }
 
+        self.plugin_settings_window(&ctx);
+        if let Some(removal) = &mut self.removal
+            && !removal.show(ui, &self.background.plugin_manager, true)
+        {
+            self.removal = None;
+        }
+        self.rename_window(&ctx);
+        self.update_banner(&ctx);
+        // News waits for its turn: the same check may have stopped a plugin,
+        // and that must not disappear behind it.
+        let quiet = runtime::lock(&self.state).notice.is_none();
+        if quiet
+            && let Some(host) = &self.host
+            && let Some(news) = self.background.plugin_manager.updates().news(host)
+        {
+            runtime::lock(&self.state).notify(news);
+        }
+        self.notice(&ctx);
+        // Windows of their own come last. New letters go to the window that
+        // is drawn next, and eframe keeps those for this one to itself while
+        // it is covered or on another workspace: the others would show gaps.
         self.preferences(
             &ctx,
             device.as_ref().map(|d| d.serial.as_str()),
             profile.device,
         );
         self.video_setup(&ctx);
-        self.plugin_settings_window(&ctx);
-        self.rename_window(&ctx);
-        self.update_banner(&ctx);
-        self.notice(&ctx);
+        self.marketplace.show(&ctx, &self.state, &self.runtime);
         // Plugins dropped on the window are installed.
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
@@ -4619,6 +4935,10 @@ struct PluginView {
     id: String,
     /// A Deckly plugin action's settings form.
     form: Option<Arc<deckly_plugin_host::proto::Form>>,
+    /// Whether the plugin has settings of its own that Deckly draws.
+    own_settings: bool,
+    /// The labels of those this key waits for.
+    missing: Vec<String>,
     states: usize,
     name: String,
     action: String,
@@ -4636,6 +4956,9 @@ struct PluginSettings {
     /// `globals_version` when the settings were read.
     version: u64,
     settings: serde_json::Value,
+    /// The copy they were read for, and whether it may not have them.
+    origin: Option<crate::secrets::Origin>,
+    withheld: bool,
     form: crate::forms::FormState,
 }
 
@@ -4644,12 +4967,14 @@ const OFFICIAL_ONLY_WHY: &str = "This plugin checks that the official, signed St
     app started it, and turns itself off otherwise. Deckly does not work around that \
     check; only the plugin's author can change it.";
 
-fn status_text(status: &Status) -> (String, Color32) {
+pub(crate) fn status_text(status: &Status) -> (String, Color32) {
     match status {
         Status::Running => ("Running".into(), TEXT_DIM),
         Status::Starting => ("Starting…".into(), TEXT_DIM),
         Status::Restarting(why) => (format!("Restarting: {why}"), WARNING),
         Status::Installing(what) => (format!("Installing {what}…"), TEXT_DIM),
+        Status::Disabled => ("Turned off".into(), WARNING),
+        Status::Blocked(why) => (format!("Blocked, its version was revoked: {why}"), WARNING),
         Status::Failed(why) => (format!("Not running: {why}"), WARNING),
     }
 }
@@ -4867,6 +5192,72 @@ fn protect_mode(setting: Option<Protection>) -> usize {
         Some(Protection::Confirm { .. }) => 2,
         None => 3,
     }
+}
+
+/// The most of a plugin's name shown on a button or in a notice.
+const MAX_SHOWN_NAME: usize = 24;
+
+fn short_name(name: &str) -> String {
+    if name.chars().count() <= MAX_SHOWN_NAME {
+        return name.to_owned();
+    }
+    let start: String = name.chars().take(MAX_SHOWN_NAME - 1).collect();
+    format!("{}…", start.trim_end())
+}
+
+/// Opens the settings all keys of a plugin share. Only the gear where the
+/// header has no room for the name.
+fn own_settings_button(ui: &mut Ui, plugin: &str) -> bool {
+    let full = format!("{}  {} Settings", icon::GEAR_SIX, short_name(plugin));
+    let wide = ui
+        .painter()
+        .layout_no_wrap(full.clone(), font(13.0), TEXT)
+        .size()
+        .x;
+    let text = if ui.available_width() >= wide + 24.0 {
+        full
+    } else {
+        icon::GEAR_SIX.to_owned()
+    };
+    ui.button(text)
+        .on_hover_text(format!(
+            "The settings all keys of {} share",
+            short_name(plugin)
+        ))
+        .clicked()
+}
+
+/// Says over a key's form that its plugin still needs settings of its own,
+/// and which; true when the user wants to enter them.
+fn setup_notice(ui: &mut Ui, plugin: &str, missing: &[String]) -> bool {
+    const NAMED: usize = 3;
+    let mut needs = missing
+        .iter()
+        .take(NAMED)
+        .map(|label| short_name(label))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if missing.len() > NAMED {
+        needs.push_str(&format!(" and {} more", missing.len() - NAMED));
+    }
+    egui::Frame::new()
+        .fill(WARNING.gamma_multiply(0.12))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    let title = format!("{} is not set up yet", short_name(plugin));
+                    ui.label(RichText::new(title).strong().color(WARNING));
+                    ui.label(format!("Still needed: {needs}"));
+                });
+                ui.add_space(20.0);
+                let set_up = RichText::new("Set Up…").color(Color32::WHITE);
+                ui.add(egui::Button::new(set_up).fill(ACCENT)).clicked()
+            })
+            .inner
+        })
+        .inner
 }
 
 /// The quiet shield of the key form. Off it is a dim icon; on, an amber
@@ -5274,6 +5665,29 @@ fn hotkey_from_events(events: &[egui::Event]) -> Option<Option<Hotkey>> {
     })
 }
 
+fn media_option(ui: &mut Ui, key: MediaKey, current: MediaKey, macos: bool) -> egui::Response {
+    ui.add_enabled(
+        !(macos && key == MediaKey::Stop),
+        egui::Button::selectable(key == current, key.label()),
+    )
+}
+
+#[test]
+fn only_stop_is_disabled_on_macos_even_when_imported() {
+    let mut output = egui::Context::default().run_ui(Default::default(), |ui| {
+        for current in [MediaKey::PlayPause, MediaKey::Stop] {
+            for key in MediaKey::ALL {
+                assert_eq!(
+                    media_option(ui, key, current, true).enabled(),
+                    key != MediaKey::Stop
+                );
+                assert!(media_option(ui, key, current, false).enabled());
+            }
+        }
+    });
+    output.textures_delta.clear();
+}
+
 #[cfg(test)]
 mod capture_hotkey_tests {
     use super::*;
@@ -5362,7 +5776,9 @@ mod tray_tests {
         let ctx = egui::Context::default();
         let mut app = tray_editor(false);
         app.prefs.open(&ctx, None);
+        app.marketplace.open(&ctx, &app.background.plugin_manager);
         let commands = pass(&mut app, &ctx, true);
+        assert!(!app.marketplace.is_open());
         assert!(commands.contains(&ViewportCommand::CancelClose));
         assert!(commands.contains(&ViewportCommand::Visible(false)));
         assert!(app.background.hidden.load(Ordering::Relaxed));
@@ -5422,6 +5838,38 @@ mod tray_tests {
         assert!(app.prefs.is_open());
     }
 
+    #[test]
+    fn a_link_shows_the_hidden_window_and_then_the_marketplace() {
+        let ctx = egui::Context::default();
+        let mut app = tray_editor(false);
+        pass(&mut app, &ctx, true);
+        let link = Link::Plugin("com.example.a".into());
+        app.background.send(Command::Link(link.clone()));
+        let commands = pass(&mut app, &ctx, false);
+        assert!(commands.contains(&ViewportCommand::Visible(true)));
+        assert!(!app.marketplace.is_open());
+        pass(&mut app, &ctx, false);
+        assert!(app.marketplace.is_open());
+        // Closing again cancels one that is on its way.
+        app.background.send(Command::Link(link));
+        pass(&mut app, &ctx, false);
+        pass(&mut app, &ctx, true);
+        pass(&mut app, &ctx, false);
+        assert!(!app.marketplace.is_open());
+    }
+
+    #[test]
+    fn a_bad_link_only_says_so() {
+        let ctx = egui::Context::default();
+        let mut app = tray_editor(false);
+        app.background.send(Command::Link(Link::Bad));
+        pass(&mut app, &ctx, false);
+        pass(&mut app, &ctx, false);
+        assert!(!app.marketplace.is_open());
+        let notice = runtime::lock(&app.state).notice.clone();
+        assert_eq!(notice.unwrap().0, crate::link::BAD_LINK);
+    }
+
     /// Clicking Preferences in the tray with the window hidden crashed:
     /// `ui` follows `tick` in the same pass, and in a hidden window's pass
     /// eframe cannot create a window, so it never calls the viewport's
@@ -5442,6 +5890,81 @@ mod tray_tests {
         assert!(!app.prefs.is_open());
         pass(&mut app, &ctx, false);
         assert!(app.prefs.is_open());
+    }
+
+    /// With the main window covered, letters were missing in the Marketplace
+    /// after a notice had used them first.
+    #[test]
+    fn other_windows_get_all_new_letters() {
+        use std::cell::Cell;
+        thread_local!(static CHILD: Cell<usize> = const { Cell::new(0) });
+        egui::Context::set_immediate_viewport_renderer(|ctx, mut viewport| {
+            let mut input = egui::RawInput {
+                viewport_id: viewport.ids.this,
+                ..Default::default()
+            };
+            input.viewports.entry(viewport.ids.this).or_default();
+            let mut output = ctx.run_ui(input, |ui| (viewport.viewport_ui_cb)(ui));
+            CHILD.set(CHILD.get() + output.textures_delta.set.len());
+            output.textures_delta.clear();
+        });
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        ctx.set_embed_viewports(false);
+        let mut app = tray_editor(false);
+        app.prefs.open(&ctx, None);
+        let mut frame = eframe::Frame::_new_kittest();
+        for notice in [None, Some("Plugin updates: 123 updated"), Some("%&@#[]{}")] {
+            if let Some(text) = notice {
+                runtime::lock(&app.state).notify(text.to_owned());
+            }
+            for _ in 0..3 {
+                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    eframe::App::ui(&mut app, ui, &mut frame);
+                });
+                let left = output.textures_delta.set.len();
+                output.textures_delta.clear();
+                assert_eq!(left, 0, "only the main window has them: {notice:?}");
+            }
+        }
+        assert!(CHILD.get() > 0);
+        assert!(app.prefs.is_open());
+    }
+
+    /// On Wayland a covered main window gets no frames, so in full screen the
+    /// Marketplace took no clicks while it was drawn together with it.
+    #[test]
+    fn the_marketplace_draws_and_closes_without_the_main_window() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        ctx.set_embed_viewports(false);
+        let mut app = tray_editor(false);
+        app.marketplace.open(&ctx, &app.background.plugin_manager);
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut main = |app: &mut App| {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                eframe::App::ui(app, ui, &mut frame);
+            });
+            output.textures_delta.clear();
+            let mut others = output.viewport_output.into_iter();
+            others.find(|(id, _)| *id != ViewportId::ROOT)
+        };
+        let (id, window) = main(&mut app).unwrap();
+        let draw = window.viewport_ui_cb.expect("it can draw on its own");
+        let mut input = egui::RawInput {
+            viewport_id: id,
+            ..Default::default()
+        };
+        let info = input.viewports.entry(id).or_default();
+        info.events.push(ViewportEvent::Close);
+        let mut output = ctx.run_ui(input, |ui| draw(ui));
+        output.textures_delta.clear();
+        assert!(!output.shapes.is_empty());
+        // Uncovers the main window, whose next frame removes this one.
+        let commands = &output.viewport_output[&id].commands;
+        assert!(commands.contains(&ViewportCommand::Fullscreen(false)));
+        assert!(main(&mut app).is_none());
+        assert!(!app.marketplace.is_open());
     }
 
     #[test]
@@ -6031,10 +6554,12 @@ mod clipboard_tests {
             recording_hotkey: false,
             key_form: Default::default(),
             plugin_settings: None,
+            removal: None,
             app_picker: None,
             open_monitors: Default::default(),
             image_editor: None,
             video_setup: Default::default(),
+            marketplace: Default::default(),
             wallpaper_editor: None,
             clipboard: None,
             pending_paste: None,
@@ -6050,6 +6575,7 @@ mod clipboard_tests {
             list_width: LIST_WIDTH,
             background,
             prefs_after_show: false,
+            link_after_show: None,
             close_to_tray: false,
             hide_at_start: false,
             concealed: None,

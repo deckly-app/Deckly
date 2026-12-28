@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
 /// The official app's own actions start with this.
-const BUILT_IN: &str = "com.elgato.streamdeck.";
+pub const BUILT_IN: &str = "com.elgato.streamdeck.";
 /// The key code Qt uses for "no key"; it fills unused hotkey slots.
 const QT_NO_KEY: i64 = 0x01FF_FFFF;
 /// Letters of the 5-bit alphabet of folder names; the name ends in `Z`.
@@ -1152,6 +1152,10 @@ mod tests {
         );
         assert_eq!(media(json!({"actionIdx": 0})).1, Some(MediaKey::Previous));
         assert_eq!(media(json!({"actionIdx": 2})).1, Some(MediaKey::Next));
+        assert_eq!(
+            media(json!({"actionIdx": 3})),
+            (actions::MULTIMEDIA.to_owned(), Some(MediaKey::Stop))
+        );
         assert_eq!(media(json!({"actionIdx": 6})).1, Some(MediaKey::VolumeDown));
         assert_eq!(
             media(json!({"actionIdx": 9})).0,

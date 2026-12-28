@@ -134,10 +134,10 @@ Forms in the manifest:
 - A field is a flat object: `kind`, `key` (the settings property), `label`,
   `help`, `placeholder`, `default`, `required`, `min`, `max`, `step`,
   `integer`, `min_length`, `max_length`, `multiline`, `options` (each
-  `{value, label}`), `dynamic`, `extensions` and `visible_when`
+  `{value, label}` and, for "Same for all keys", `shared`), `dynamic`, `extensions`, `collapsed` and `visible_when`
   (`{field, equals}`). Properties that do not apply to the kind are ignored.
-- Kinds: `text`, `secret`, `number`, `slider`, `checkbox`, `choice`, `file`,
-  `folder`, `color`, `hotkey`, `button`, `section`, `note`. An unknown kind
+- Kinds: `text`, `secret`, `number`, `slider`, `checkbox`, `choice`,
+  `search`, `file`, `folder`, `color`, `hotkey`, `button`, `section`, `note`. An unknown kind
   reads as unknown and is not shown; unknown properties are ignored. A known
   property of the wrong type, or a form over a limit, makes the manifest
   invalid, like any other manifest error.
@@ -152,7 +152,7 @@ Forms in the manifest:
   accepts.
 - Checks shared by host and SDK (`Field::check`) give plain messages: "This
   field is required.", "Use at most 12 characters.", "Enter a number from 1
-  to 100.". A dynamic choice accepts any string.
+  to 100.". A dynamic choice and a search accept any string.
 - `visible_when` uses the setting or the field's default. A field whose
   condition names a hidden field is hidden too; a loop of conditions hides
   its fields. A condition on a property no field shows uses the setting
@@ -160,7 +160,7 @@ Forms in the manifest:
 
 Messages (protocol number unchanged, 1; older hosts ignore them):
 
-- Host to plugin: `get_choices {request, field, key?}` and `button {field,
+- Host to plugin: `get_choices {request, field, query?, key?}` and `button {field,
   key?}`. Without `key` they belong to the plugin-wide form. The key need not
   be on a device.
 - Plugin to host: `choices {request, options, error?}`, at most 256 options
@@ -223,6 +223,16 @@ App:
   (and "Settings…" in its menu), which opens a window with the form. It
   edits the plugin's global settings file and sends them to the plugin; it
   reads the file again when the plugin stores global settings itself.
+- The key editor opens the same window from a button in its header, for
+  every plugin with such a form. A choice option with `shared` (keys of
+  fields in the plugin-wide form) shows the value of the first of them that
+  form shows, with a "Change…" link. Secrets, colours and hotkeys show the
+  link alone. Decided by the project owner on 2026-12-28.
+- A visible `required` field of the plugin-wide form that is empty means the
+  plugin is not set up: a notice over the key's form with "Set Up…" and a
+  yellow badge on the key. A key whose own choice replaces the shared value
+  does not wait for it. A copy that may not use the saved settings asks for
+  permission instead.
 
 Secrets:
 
@@ -271,6 +281,284 @@ Secrets:
   compile-checked only; they have not run.
 - A copied key shares its secret with the original until either is given a
   new one through Deckly; secrets of deleted keys stay in the store.
+
+Install records and saved settings by origin (T18):
+
+- Each installed plugin has a record in `plugin-installs/<id>.json` in the
+  configuration folder, outside the plugins folder
+  (`crates/deckly-plugin-host/src/provenance.rs`). It names the origin of
+  the copy: a Marketplace publisher (`marketplace:<publisher id>`, in lower
+  case), `manual` (installed from a file or folder the user picked,
+  restored from a backup, or found in the plugins folder), `kept:<id>` (a
+  changed copy the user kept, each one an origin of its own) or
+  `development` (a link of the plugin tool, which has no record: the link
+  is the source). It also names the version, the SHA-256 of the package
+  file (none for a folder), and the files the copy is bound to: path, size,
+  modification time and SHA-256. Up to three copies are recorded while a
+  replacement is under way; a replacement given up for a newer one is
+  dropped, and once it ends, only the copy in place is kept.
+- What a copy is bound to depends on where it came from:
+
+  | Copy | Bound files |
+  | --- | --- |
+  | Marketplace | Every file of the package. All of them were shipped. |
+  | Installed by hand, restored, imported, found in the folder, or kept after a change | The manifest, the program, the settings pages, and every other file that is code. |
+  | Development link | None; the linked folder is the source. |
+
+  Code is a file with the extension of a program, library or script (`exe`,
+  `dll`, `so`, `dylib`, `node`, `js`, `html`, `py`, `sh`, ...; the list is
+  `CODE_EXTENSIONS`), a `package.json`, `*.deps.json` or
+  `*.runtimeconfig.json`, or a file that starts like a program or with
+  `#!`. A WebView2 data folder (`<program>.exe.WebView2`, the default name,
+  next to that program) is left out whole, because the browser replaces
+  scripts and libraries of its own in it. Everything else in such a copy may
+  change: it may have been recorded
+  from a folder the plugin had already run in, where nothing tells a shipped
+  data file from a log, a cache or a settings file of the plugin's own.
+- Names are recorded as the folder lists them, so a manifest that spells its
+  program in another case (which Windows and macOS disks accept) is bound to
+  the right file. A program that is not a plain file in the folder cannot be
+  recorded: such a package is not installed, and such a folder already in
+  place runs unchecked, as before records.
+- `Host::install` records a manual copy, even over a Marketplace copy with
+  the same id. `Host::install_release(file, &Release, approve)` is the
+  Marketplace path: the open package file must have the release's size and
+  SHA-256, the plugin id and version inside it must be the release's, and it
+  must have a program for this system; otherwise nothing changes. The bytes
+  unpacked are the bytes hashed. A copy is never taken for a Marketplace
+  copy because its id matches: over a copy of any other origin, a
+  development link included, the install is refused. `approve` runs last,
+  when the new copy is unpacked and nothing has changed yet; an error from
+  it ends the install without a trace.
+- The Marketplace window (`crates/deckly/src/marketplace`) installs only from
+  a catalog checked with the host in this run of Deckly, never from the saved
+  one. `source.rs` authorizes the release, `download.rs` fetches exactly the
+  signed address with the system's `curl` (https only; a redirect may stay on
+  its host, or go from github.com to GitHub's two hosts for release files)
+  into a file without a name, counting and hashing on the way, and
+  `manage.rs` checks the authorization again in `approve`. These tasks belong
+  to Deckly, not to the window, so closing it does not stop them.
+- A plugin can be turned off (`Host::set_enabled`). An empty file
+  `<id>.disabled` beside the records keeps that over restarts and
+  replacements; a removal or a new install deletes it. Its keys and its
+  manifest stay, and it is not started.
+- Removing a plugin keeps its keys with their settings. Its global settings
+  and its secrets also stay, unless the user chooses to delete either; then
+  only those of the copy's own origin go. In a locked keyring the secrets
+  cannot be deleted, and then nothing is removed.
+- Before each start of an installed copy, the manifest and the program it
+  names are read in full and compared with the record; every other bound
+  file is compared by size and modification time and read in full only when
+  those differ (a new time with the same contents is recorded, so the next
+  check is quick again). A copy whose bound files differ, are missing,
+  or whose manifest names another program, does not start; its manifest is
+  withheld from the editor, the plugin list says why, and its menu offers
+  "Keep Changed Copy" (`Host::keep_copy`), which records the files as they
+  are. A copy without a record (installed by an earlier Deckly, or put into
+  the plugins folder by hand) is recorded at its start as a manual copy, so
+  existing installs keep running. The same check runs before a property
+  inspector opens, which must also be a page the copy is bound to; the
+  running plugin goes on, and the editor says why the page did not open.
+  While a plugin runs, the editor shows the manifest that was checked, not
+  one put in its place on disk.
+- Limits of the check: files added after the copy was recorded are not
+  looked at, because plugins write logs and caches into their folder (a
+  program that loads extra files by name, such as a Windows program and a
+  new DLL, can be swayed by them); neither are data files of a copy that is
+  not from the Marketplace, among them archives, compiled Python (`.pyc`),
+  .NET `.config` files and WebView2 data folders; a file other than the
+  manifest and program whose size and time were put back after a change
+  passes; a program running as the user can rewrite the record too; a change
+  between the check and the start runs. File names that are not valid text
+  and symbolic links are not recorded (installs copy regular files only). A
+  plugin that rewrites its own code, or a Marketplace plugin that rewrites
+  any file it shipped with, is refused at its next start.
+- Measured 2026-12-24 (release build, Linux, one run each, files in the
+  page cache; `measure_check` in `provenance.rs`, ignored by default). A
+  bundled plugin (53 files, 3 MB): check 1.5 ms, recording at install 2 ms.
+  A Node.js tree (20,003 files, 159 MB, record 2.4 MB): check 26 ms, 172 ms
+  once after every time changed, recording at install 163 ms. A 100 MB
+  program: 60 ms on every start, since the program is always read in full.
+  A cold disk cache costs more; not measured. Windows and macOS not
+  measured. (Measured with every file bound, as for a Marketplace copy.)
+- Settings sent to a Deckly plugin pass the filter with the origin of the
+  copy the pipe was started for, and commands name the origin of the copy
+  that sent them, so a replacement in between cannot get or set another
+  copy's secrets.
+- What a plugin saved belongs to (plugin id, origin): its secrets, its
+  global settings and the settings of its keys, for Stream Deck plugins and
+  Deckly plugins alike. `secret-access.json` in the data folder says which
+  origin of each plugin may use them. The first origin to ask is allowed,
+  but never a changed copy the user kept.
+  A copy from another origin starts, but is told of its keys with empty
+  settings (`Host::start_gated`, and the settings filter for Deckly
+  plugins), gets empty global settings, and nothing it sends to be saved is
+  stored. The plugin list and the key's settings say so and offer "Let This
+  Copy Use the Keys' Settings", which restarts the plugin. Whether a process
+  got settings is decided when it starts (`withheld` in `HostEvent`): until
+  the restart, what it or its settings page saves is still refused, since it
+  comes from the empty settings it was given.
+- Secrets and global settings are kept for each origin under names of its
+  own: secrets as `<scope>/<id>`, global settings in
+  `plugin-data/by-origin/<plugin id>.d/<scope>.json` (scope `manual`,
+  `development`, `kept.<id>` or `marketplace.<publisher>`). A copy just
+  allowed starts with none of either; the other origin's stay stored, out
+  of its reach, and come back to that origin only after the user allows it
+  again. The settings of keys are in the user's profiles and exist once:
+  allowing a copy passes them on, including a token a plugin put there as
+  plain text, and the button says so. A `secret` field in them is only a
+  reference and stays empty.
+- A damaged access file gives out nothing and is not overwritten; deleting
+  it starts over, with the first origin to ask.
+- What was stored before origins (secrets named `<id>`, global settings in
+  `plugin-data/<plugin id>.json`) belongs to the manual copy, or to the
+  development link for plugins linked when the access file was first
+  written. The copy that used it goes on using it; no stored name changes.
+  When such global settings exist, no other origin is allowed without
+  asking, even as the first.
+- Limits: nothing proves who made a package installed by hand, so every
+  manual copy of a plugin id is one origin, and so is every folder linked
+  under it. Installing another package by hand over a manual copy, or
+  linking another folder, passes everything on without asking; asking at
+  each manual update or rebuild would only teach users to agree. When the
+  first origin to ask is not the one that saved earlier secrets or key
+  settings, and there are no global settings from before, it gets the key
+  settings without a question (never the secrets): Deckly cannot tell those
+  from the keys of an imported profile waiting for their plugin. A plugin
+  run as the user can also read Deckly's files directly.
+- Each changed copy the user keeps gets a new id, so what such a copy saved
+  is out of reach for good once it is replaced or changed again. Its secrets
+  stay in the secret store, and its global settings on disk and in backups.
+- A backup holds the global settings of every origin, under the same names,
+  and no secrets or record of origins. Restored plugins are manual copies
+  and get what a manual copy saved. They are installed only after the user
+  saw their names and said yes; without them everything else is restored.
+- Not built yet: removing the secrets and global settings kept for an
+  origin that is gone.
+
+Updates of one plugin and the way back (T21):
+
+- `marketplace/updates.rs` looks for updates once a day while
+  Deckly runs, unless the user turned that off
+  (`check_plugin_updates` in the settings, a switch in the Updates view
+  and in Preferences),
+  and "Check now" or opening the window does it at any time. The time is
+  kept in `updates.json` in the Marketplace's folder, so a restart does not
+  look for updates again. The same signed catalog is also read for revoked
+  releases (T19, below); that tells of no new updates. A failed check is
+  tried again after an hour. A time that lies
+  in the future, from before the clock was set back, does not hold up a
+  check; the trust store may still refuse the catalog until the clock has
+  passed the time of the last one it accepted. A check never installs.
+- An update is the newest compatible release by version, above the installed
+  version, for a copy recorded as an install from the same publisher.
+  Manual, kept and linked copies, and a listing whose publisher ID changed,
+  get none.
+- A Marketplace install record holds what its release declared
+  (`Declared`: publisher name, badge, repository, access with reasons, paid
+  services, actions). `marketplace/review.rs` compares it with the new
+  release. A changed publisher name or repository, a Deckly plugin that
+  becomes a Community one, new access or another reason for it, a new paid
+  service, and a removed action that keys use (steps of multi-actions,
+  folders and pinned keys included, each place named) need a separate yes. So
+  does a copy recorded before this was kept, because nothing can be compared.
+  The comparison is made again after the download, right before the files
+  change; anything the user did not agree to ends the update.
+- The production source reads `https://deckly-app.github.io/marketplace/`
+  (`marketplace/site.rs`) with the system's `curl`, as packages are: only
+  paths of the catalog's form, with a size and time limit, and no redirect
+  off the host. It exists only behind `TrustRoot::production()`.
+- The authorization, download and final check are those of an install. The
+  copy replaced by the transaction (`.<folder>.previous`) is separate from
+  the one kept for later (`.<folder>.kept`, recorded as `kept`). Only once
+  the new version has answered (or is in place, for a plugin that is off,
+  which is never started) does the previous copy become the kept one, in
+  place of an older one. Until then a failure or a stop of Deckly
+  leaves the installed version, its global settings and the older kept copy.
+  "Keep the previous version" in Preferences (`keep_previous_plugins`) only
+  decides what happens at that last moment (`Host::keep_previous`): when it
+  is off, the previous copy and an older kept one are deleted once the new
+  version has answered. Until then nothing is different.
+- `kept_settings.rs` saves the plugin's global settings for the kept copy in
+  `plugin-previous/<plugin id>.d/` in the data folder. There are only
+  references to secrets in them, never values.
+- `Host::roll_back` puts the kept copy back by the same steps as an update.
+  All its files must match the record, and it must have the same publisher.
+  `Updates::may_go_back` is the one place in the app that can refuse a
+  version: one that was revoked. The global settings go back with it; keys, their settings and the secrets stay
+  as they are. There is one way back and none forward: the version left is
+  deleted, and is not counted as an update again until a later one appears,
+  but can be installed from its page.
+- Limits: what a newer version changed in its keys' settings, or outside
+  Deckly, is not undone. If Deckly is stopped between the last steps of a
+  second update, the older kept copy can be lost; the installed one is not.
+
+Many updates after one question (T22; how it holds up with 1,000 plugins and
+when things go wrong is in [stress-results.md](marketplace/stress-results.md)):
+
+- "Update all" in the Updates view (`marketplace/update_all.rs`) first
+  loads what each new release declares, three at a time, and compares it as
+  above. One question then lists what is updated, what needs a review by
+  itself, and what is left out with the reason: a version the user went back
+  from, a paused plugin, a release that does not work here, another
+  publisher, a revoked copy without a replacement, manual and kept copies,
+  development links. It says once that running plugins restart. Nothing that
+  needs a review is agreed to this way: each update compares again before
+  the download and before the files change, and ends as "to review".
+- Installs and updates stand in one line in `manage.rs`, whether they come
+  from "Update all" or from a plugin's page; the latter go first. At most
+  three threads work on the line, so at most three releases are downloaded
+  at a time. One release at a time is put in place, and the next one waits
+  until the plugin has answered. Going back waits for the same turn.
+- A failed update keeps its old version and the line goes on. Cancelling
+  drops what waits, downloads or is downloaded; the one that is being put in
+  place finishes. "Try failed again" takes only the failures, with the
+  releases of the current catalog. Updated, failed, cancelled, to review and
+  left out are kept apart.
+- The line and the last result belong to `Background`, not to a window, and
+  last until the user dismisses the result or Deckly ends. They are not
+  saved. When Deckly ends, what waits or downloads is dropped, the plugin
+  host undoes a replacement that was not finished, and the updates are on
+  offer after the next start. There is no list of old results.
+- Preferences > General > Plugin Updates has the daily check, when updates
+  were last looked for, and "Check Now" (`Updates::check_now`). It only
+  looks; there are no installs without a click. A notice in the editor names
+  each new version once (`Updates::news`, remembered in `updates.json`),
+  unless that is turned off there. "Clear Cache" deletes the saved details
+  and pictures; the catalog, the trust record and the revocations stay.
+
+Revoked, paused and unlisted plugins (T19):
+
+- A refresh of the trust store brings the catalog and the list of revoked
+  packages together, or neither. `Updates::look` refreshes right after
+  Deckly starts and then every four hours, whatever the user chose for
+  updates. `Source::refresh`, which every refresh passes, hands the list to
+  the plugin host with `Host::set_revoked`.
+- Packages are named by SHA-256, so a copy is known however it was
+  installed, as long as its install record has the hash of its package. A
+  folder or a backup has none: it is known when its manifest and program are
+  those of a copy that this computer has, or of a revoked one that it had.
+- The host stops a revoked copy, shows it as `Status::Blocked` with the
+  reason, and does not start it again. Install, restore, update and going
+  back refuse the package. Every start passes the same check. Keys, settings,
+  secrets and other plugins are not touched. Copies linked for development
+  are the user's own and not stopped.
+- The block is written into the plugin's install record (`blocked`), so it
+  holds after a restart without a network, with a damaged catalog, and once
+  the plugin was removed. Before the first plugin starts the host also reads
+  the saved catalog; that only adds blocks. Only a complete refresh ends
+  them, when the package is not on the list any more. The trust store accepts
+  a shorter list only from a new signer.
+- `listing::allowed` leaves out a release that the same snapshot revokes.
+- A paused plugin (`suspended`) is shown with the reason; nobody installs or
+  updates it, and installed copies go on. An unlisted one is not shown and
+  not installed anew, but its copies get updates
+  (`Source::authorize_update`). A deprecated one says why and names another
+  plugin if there is one.
+- Limits: a revoked plugin that comes as a folder or in a backup to a
+  computer that never had it is not known. A person who can write to
+  Deckly's folders can change the records, as for the rest of the install
+  record.
 
 ## Goals
 
@@ -326,6 +614,10 @@ The host starts the plugin with pipes on standard input and output.
 - When Deckly exits or crashes the pipe closes, the SDK's reader thread sees
   end of file and exits the process. No guard process per plugin. The host
   still kills a plugin that does not go away in time.
+- A program that the plugin started may have inherited its output, on Windows
+  always, so the host also waits for the exit of the process itself. On
+  Windows the process is in a job object, through which the host ends what
+  the plugin left running before it moves or deletes the plugin's folder.
 - Standard error is the plugin's log; the host writes it to the plugin's log
   file. Standard output belongs to the protocol: the SDK takes it over at
   start, and a stray `println!` is a protocol error that the host reports in

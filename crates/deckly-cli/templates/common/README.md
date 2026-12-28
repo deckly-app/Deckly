@@ -2,51 +2,22 @@
 
 %%description_text%%
 
-A plugin for [Deckly](https://github.com/deckly-app/Deckly), written with the
-[Deckly plugin SDK](https://deckly-app.github.io/Deckly/). Plugin id:
-`%%id_text%%`.
+<!-- One screen, pictures first. Make them with `deckly-cli screenshot`, then
+replace the title above with the banner and show the keys here:
+![%%name_text%%](marketplace/media/banner.png)
+![A deck with the plugin's keys](marketplace/media/keys.png)
 
-## Develop
+After the first release, put this button here. Take the file's address
+from the Releases page, and change it with each release:
+<a href="https://github.com/OWNER/REPO/releases/download/v0.0.1/%%id_text%%-0.0.1.decklyPlugin"><picture><source media="(prefers-color-scheme: dark)" srcset="https://deckly-app.github.io/marketplace/buttons/download-for-deckly-dark.svg"><img src="https://deckly-app.github.io/marketplace/buttons/download-for-deckly.svg" alt="Download for Deckly"></picture></a>
 
-```sh
-deckly-cli dev
-```
+Only when the plugin is in the Marketplace, use "Install in Deckly" instead:
+https://deckly-app.github.io/Deckly/publish/pictures.html
+-->
 
-Builds the plugin, links it into the Deckly running on this computer and
-restarts it there on every save. The plugin's log is printed as it grows.
-In Deckly, find **%%name_text%%** in the action list and drag an action onto a key.
-Ctrl+C stops; `deckly-cli unlink` removes the link.
+## Use it
 
-## Test
+1. Get [Deckly](https://github.com/deckly-app/Deckly) and add this plugin: **Plugins** tab, **Add File…**.
+2. Find **%%name_text%%** in the action list and drag an action onto a key.
 
-```sh
-cargo test
-deckly-cli validate
-```
-
-`cargo test` runs the tests in `src/main.rs` against the SDK's test harness,
-without Deckly or a device. `deckly-cli validate` checks the plugin folder
-and starts the plugin once, as Deckly does.
-
-## Pack
-
-```sh
-deckly-cli pack
-```
-
-Makes one `.decklyPlugin` file in `target/deckly` for this system. Install
-it in Deckly with **Add File…** in the Plugins tab, or drop it on the
-window.
-
-## Writing it with an AI agent
-
-`AGENTS.md` tells coding agents how to write this plugin: for Windows,
-macOS and Linux (X11 and Wayland) from the start, with the SDK's rules and
-the checks to run. `CLAUDE.md` points to it. Edit it to add your own rules.
-
-## Release
-
-`.github/workflows/check.yml` lints and tests the plugin on Linux, Windows
-and macOS on every push. Push a tag such as `v0.0.1`. The workflow in `.github/workflows/release.yml`
-packs the plugin on Linux, Windows and macOS, joins the files into one with
-`deckly-cli pack --merge`, and attaches it to a GitHub release.
+[Development](docs/development.md)

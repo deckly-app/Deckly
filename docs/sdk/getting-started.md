@@ -4,21 +4,19 @@ In about ten minutes you make a plugin with one action, run it in Deckly,
 change it while it runs, test it, and pack it into one file to share. The
 plugin tool, `deckly-cli`, does the setup; you write the action.
 
+Want an AI agent to do all of it? Give it
+[this guide](https://github.com/deckly-app/Deckly/blob/main/skills/create-deckly-plugin/SKILL.md)
+and say what the key should do.
+
 ## 1. What you need
 
 - **Rust** 1.95 or newer, from [rustup.rs](https://rustup.rs). A plugin is
   a Rust program.
-- **Deckly** that runs Deckly plugins. Until the next release that is a
-  build from the `dev` branch:
-
-  ```sh
-  git clone -b dev https://github.com/deckly-app/Deckly
-  cd Deckly
-  cargo dev --release
-  ```
-
-  The [Deckly README](https://github.com/deckly-app/Deckly#build) lists the
-  system libraries the build needs on Linux.
+  Rust also needs a linker: `gcc` on Linux, `xcode-select --install` on
+  macOS, the Visual Studio Build Tools on Windows (rustup offers them).
+- **Deckly** 0.0.6 or newer, from
+  [its README](https://github.com/deckly-app/Deckly#install). The ready-made
+  build is all you need: you compile only your plugin, never Deckly.
 - A Stream Deck to press the key. Without one you can still build, run and
   test the plugin; the editor shows the key.
 
@@ -32,6 +30,9 @@ cargo install deckly-cli
 
 The tool is also a Cargo subcommand: every
 `deckly-cli ...` below works as `cargo deckly ...` too.
+
+This page is for version 0.0.2, which that command installs. What newer
+builds add is in [Not released yet](reference/cli-unreleased.md).
 
 ## 3. Create the project
 
@@ -62,10 +63,8 @@ hello/
 ├── src/main.rs         the plugin: the example action and its tests
 ├── assets/             the plugin's icon and the action's icon (SVG)
 ├── README.md           how to develop, test, pack and release it
-├── AGENTS.md           instructions for AI coding agents; CLAUDE.md points here
 ├── LICENSE
 └── .github/workflows/
-    ├── check.yml       lints and tests on Linux, Windows and macOS on every push
     └── release.yml     packs it for every system on a tag
 ```
 
@@ -230,7 +229,8 @@ on the window.
 To ship one file for Windows, Linux and macOS, push a tag such as `v0.0.1`
 to GitHub: the workflow `create` wrote packs the plugin on each system,
 joins the files with `deckly-cli pack --merge`, and attaches the result to
-a GitHub release. See [Packaging and installing](guide/packaging.md).
+a GitHub release. That makes the plugin public; read
+[Publish a plugin](publish/overview.md) first.
 
 ## What the tool does for you
 
@@ -259,4 +259,6 @@ references describe each part.
 - [Drawing keys](guide/drawing.md): titles, faces, images and states.
 - [Settings forms](guide/forms.md): all field kinds.
 - [Packaging and installing](guide/packaging.md): icons, several
-  systems, sharing the plugin.
+  systems, one file for all.
+- [Publish a plugin](publish/overview.md): GitHub releases and the
+  Marketplace.

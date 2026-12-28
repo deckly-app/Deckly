@@ -74,6 +74,7 @@ settings fails the test right away.
 | `place(key, action, settings)` | A key in the editor only, with no device. |
 | `button(key, field)` | A button in the key's form. |
 | `choices(key, field, timeout)` | The form asks for a dynamic choice's options. |
+| `search(key, field, query, timeout)` | The user types into a search field; `plugin_search` in the plugin-wide form. |
 | `set_globals(settings)` | The user edits the global settings. |
 | `plugin_button(field)`, `plugin_choices(field, timeout)` | The same for the plugin-wide form. |
 | `send(message)` | Any protocol message. |
@@ -113,5 +114,5 @@ tests, or test the drawing code directly and leave the timer to one test.
 
 The example plugins in the Deckly repository also run under the real plugin
 host in Deckly's own tests
-([`examples/counter-plugin/tests/host.rs`](https://github.com/deckly-app/Deckly/blob/dev/examples/counter-plugin/tests/host.rs)).
+([`examples/counter-plugin/tests/host.rs`](https://github.com/deckly-app/Deckly/blob/main/examples/counter-plugin/tests/host.rs)).
 Plugin authors do not need that: the harness speaks the same protocol.

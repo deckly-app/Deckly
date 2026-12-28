@@ -105,7 +105,7 @@ Every part is optional. Builders on [`Face`]:
 | `progress(f32)` | A bar along the bottom, from 0.0 to 1.0. |
 | `icon(path)` | An image file inside the plugin folder (PNG, JPEG or SVG). |
 | `color(Color)` | The text colour; the user's title colour if not set. |
-| `background(Color)` | Fills the key; the key's own image shows if not set. |
+| `background(Color)` | Fills the key and hides the wallpaper. Use it only when the colour [says something](look.md) or the user chose it. |
 | `accent(Color)` | The progress bar's colour. |
 
 Text is cut to 32 characters and shrunk to fit the key. A title on the key
@@ -129,6 +129,7 @@ When a face is not enough, send an image:
 #     const ID: &'static str = "show"; const NAME: &'static str = "Art";
 #     type Settings = Empty;
 fn key_appear(&mut self, key: &Key<Self>) {
+    // Transparent around the circle, so the wallpaper shows.
     let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 144 144">
         <circle cx="72" cy="72" r="60" fill="#e84855"/>
     </svg>"##;

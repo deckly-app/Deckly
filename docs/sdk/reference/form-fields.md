@@ -14,6 +14,7 @@ Forms are built with [`Form`] in `Action::form` (a key's settings) and
 | `form.slider(key, label, a..=b)` | `slider` | number | A slider. Needs both bounds. |
 | `form.checkbox(key, label)` | `checkbox` | `true` / `false` | A check box, the label next to it. |
 | `form.choice(key, label)` | `choice` | string | A drop-down list. |
+| `form.search(key, label)` | `search` | string | A text box with results under it, from the plugin's `search` handler. |
 | `form.file(key, label)` | `file` | string | A path with a file picker. |
 | `form.folder(key, label)` | `folder` | string | A path with a folder picker. |
 | `form.color(key, label)` | `color` | `"#rrggbb"` | A colour picker. |
@@ -30,17 +31,19 @@ does not apply to the field's kind is ignored.
 | Method | Manifest field | Applies to | Does |
 | --- | --- | --- | --- |
 | `.help(text)` | `help` | all | A line under the field. |
-| `.placeholder(text)` | `placeholder` | text, secret | Shown while the field is empty. |
+| `.placeholder(text)` | `placeholder` | text, secret, search | Shown while the field is empty. |
 | `.default(value)` | `default` | fields with a value | Shown while the settings hold no value. Must pass the field's own checks. |
 | `.required()` | `required` | fields with a value | An empty value is refused. |
 | `.range(a..=b)` | `min`, `max`, `integer` | number, slider | Bounds. An integer range also sets `integer`. |
 | `.min(a)`, `.max(b)` | `min`, `max` | number, slider | One bound. |
 | `.step(s)` | `step` | number, slider | How far one step moves. |
 | `.integer()` | `integer` | number, slider | Whole numbers only. |
-| `.length(a..=b)` | `min_length`, `max_length` | text, secret | Length in characters. |
+| `.length(a..=b)` | `min_length`, `max_length` | text, secret, search | Length in characters; for a search, of what is typed. |
 | `.multiline()` | `multiline` | text | Several lines. |
 | `.option(value, label)` | `options` | choice | Adds a fixed option. |
+| `.shared(value, fields)` | `options[].shared` | choice in an action's form | Adds the option "Same for all keys", which stands for a field of the plugin-wide form; see [Global settings](../guide/global-settings.md#the-same-value-for-all-keys). At most 8 fields. |
 | `.dynamic()` | `dynamic` | choice | Options come from the plugin's `choices` handler each time the form opens. |
+| `.collapsed()` | `collapsed` | section | Hides its fields until the user opens it. |
 | `.extensions(&["wav", "ogg"])` | `extensions` | file | The file types offered, without the dot. |
 | `.visible_when(key, value)` | `visible_when` | all | Shown only while field `key` holds `value`. |
 
@@ -59,7 +62,7 @@ field. Input that fails stays in the field and is not saved.
 | `color` | Choose a colour. |
 | `hotkey` | Record a key combination. |
 
-A dynamic choice accepts any string. Hidden fields (see `visible_when`)
+A dynamic choice and a search accept any string. Hidden fields (see `visible_when`)
 keep their values and are not checked.
 
 ## Conditions

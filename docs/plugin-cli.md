@@ -28,6 +28,103 @@ Where the build differs from the proposal below:
 - A project made inside another Cargo workspace gets its own `[workspace]`
   table; without it Cargo refuses to build it.
 
+- `release` (T15) and `publish` (T16), not in a published version yet, go
+  further than the "tag to release" of section 8: see "Release" and "Publish"
+  below.
+
+## Release
+
+The author's guide is `docs/sdk/publish/release.md`. Decisions behind it:
+
+- **Look, check a copy, show, ask, change.** The release commit is first made
+  in a temporary clone, tested and built there with `--locked`, and its git
+  tree is remembered. The real commit must have the same tree, so a hook or a
+  late edit cannot add something that was not in the preview. Before it
+  changes anything the tool also compares HEAD, the branch and GitHub's
+  branches and tags with what the preview used.
+- **Two approvals, each naming its object** (`--approve-repository
+  owner/name`, `--approve-release x.y.z`). There is no `--yes`: it would
+  approve things nobody has seen.
+- **Local first, then outward.** Commit, tag, repository, push. The branch
+  and tag are pushed atomically by commit and without force, so GitHub has
+  both or neither. Every stop leaves a state that the same command continues;
+  the version is not raised twice.
+- **git and gh are run as commands**, without input, with prompts off and a
+  time limit. The logins stay theirs. Settings that would push more (extra
+  tags, submodules, several addresses) are switched off or refused.
+- **The secret scan is our own small list of rules** (`src/secrets.rs`), so
+  authors need no other program. It fails closed: files over 32 MiB and Git
+  LFS files stop the release. It has no bypass; an author with a false
+  finding can still release with git and gh by hand.
+- **Version edits are text edits** of `Cargo.toml` and `Cargo.lock`, checked
+  by Cargo in the copy, instead of a TOML dependency.
+- The shared build's commit is `BUILDER` in `src/bump.rs`. Raise it when the
+  Marketplace approves a newer build.
+- Deckly's own plugins (`com.deckly.*`, or a `deckly-app` repository) take
+  `patch` only, by the version rule in AGENTS.md.
+- `release` never submits. That is `publish`, with its own consent.
+
+## Publish
+
+The author's guide is `docs/sdk/publish/submit.md`; the rules it has to
+satisfy are the registry's (`docs/registry.md` there). Decisions behind it:
+
+- **Everything comes from GitHub.** The package is the attached file, the
+  listing is read in a clone at the tag, and the release's identity comes from
+  the package's manifest. The author's folder only names the plugin and the
+  version, so a dirty tree cannot change a submission.
+- **The registry's address is one constant** (`REGISTRY` in
+  `src/registry.rs`). Without the repository, or without a `policy.json` in
+  it, the Marketplace is closed. There is no override, not even a hidden one:
+  the tests use a fake `gh` and git's own `insteadOf`.
+- **One branch per plugin** in the author's fork. Each candidate is a commit
+  on top of the branch with the registry's newest contents and the candidate's
+  files, so nothing is forced, an old candidate's files are gone, and the
+  registry can still list what was replaced. The commit names only the GitHub
+  account and its noreply address.
+- **GitHub is the only state.** Each run looks for the pull request, the
+  branch and the fork, in this order, and does what is missing. After a failed
+  request it looks again before it reports an error, since the answer may have
+  been lost.
+- **Whose pull request counts** follows the registry: an older one by an
+  account that may submit for the publisher stops the command (for a new ID,
+  by any confirmed publisher); one by a stranger is only mentioned.
+- **The checks here save a round trip and decide nothing.** The registry
+  repeats them and adds license, archive, program and dependency checks.
+- **Maintainers' decisions** (`states/<n>.json`) are read by number, up to the
+  last. A suspension stops the command, a revoked release is not "published",
+  and a kind of decision this version does not know is an error, never
+  ignored. A revoked package cannot come back under another version: the
+  version in it has to match.
+- The listing may group systems into several packages, but the shared build
+  makes one file, so the record has one package with all targets.
+- An image that changed under the same name gets part of its hash in the name:
+  the published release still uses the old file.
+- Open: the registry refuses a branch with 100 or more pushes, and this tool
+  keeps one branch for a plugin's whole life. It needs a second name by then.
+
+## After a version is on crates.io
+
+The book tells readers which commands the published version lacks. The tests
+know it from `crates/deckly-cli/tests/published/help.txt`, the help texts of
+that version. Publishing a crate needs the owner's approval; afterwards:
+
+1. Install it into a folder of its own:
+   `cargo install deckly-cli --locked --root <folder>`.
+2. `DECKLY_PUBLISHED_CLI=<folder>/bin/deckly-cli cargo test -p deckly-cli
+   --test docs -- --ignored` compares the file with that program and says how
+   to write it anew.
+3. `cargo test -p deckly-cli --test docs` then fails for each part of
+   `docs/sdk/reference/cli-unreleased.md` that is released now. Move it to
+   `cli.md`, change the version on both pages, and remove the notes on the
+   pages under `docs/sdk/publish`.
+
+Checked on 2026-12-25: the published version is 0.0.2 and lacks `doctor`,
+`marketplace init`, `validate --marketplace`, `release` and `publish`. Its
+`create` writes no `AGENTS.md`, `CLAUDE.md` or `check.yml`. The number in
+`crates/deckly-cli/Cargo.toml` is 0.0.2 as well, so it does not tell them
+apart.
+
 ## Install once, create anywhere
 
 The owner's main requirement: install the tool once, then run `create` in any

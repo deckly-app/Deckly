@@ -59,11 +59,31 @@ Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
 Name: "{autoprograms}\Deckly"; Filename: "{app}\deckly.exe"; IconFilename: "{app}\deckly.ico"
 Name: "{autodesktop}\Deckly"; Filename: "{app}\deckly.exe"; IconFilename: "{app}\deckly.ico"; Tasks: desktopicon
 
+[Registry]
+; deckly: links open Deckly on a plugin's Marketplace page. Deckly writes the
+; same values itself when it was not installed by this setup
+; (crates/deckly/src/os/scheme/windows.rs). Another program that has the
+; links already keeps them.
+Root: HKCU; Subkey: "Software\Classes\deckly"; ValueType: string; ValueData: "URL:Deckly"; Flags: uninsdeletekey; Check: LinksAreFree
+Root: HKCU; Subkey: "Software\Classes\deckly"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""; Check: LinksAreFree
+Root: HKCU; Subkey: "Software\Classes\deckly\DefaultIcon"; ValueType: string; ValueData: "{app}\deckly.ico"; Check: LinksAreFree
+; Last, as the check above reads it.
+Root: HKCU; Subkey: "Software\Classes\deckly\shell\open\command"; ValueType: string; ValueData: """{app}\deckly.exe"" ""%1"""; Check: LinksAreFree
+
 [Run]
 Filename: "{app}\deckly.exe"; Description: "{cm:LaunchProgram,Deckly}"; Flags: nowait postinstall skipifsilent
 Filename: "{app}\deckly.exe"; Flags: nowait; Check: LaunchAfterSilentInstall
 
 [Code]
+{ Whether no program opens deckly: links, or a Deckly does. }
+function LinksAreFree: Boolean;
+var
+  Command: String;
+begin
+  Result := not RegQueryStringValue(HKEY_CLASSES_ROOT, 'deckly\shell\open\command', '', Command)
+    or (Pos('\deckly.exe"', Lowercase(Command)) > 0);
+end;
+
 function LaunchAfterSilentInstall: Boolean;
 begin
   Result := WizardSilent and (ExpandConstant('{param:LAUNCH|0}') = '1');

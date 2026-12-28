@@ -34,6 +34,8 @@ pub enum Job {
     Offer(Box<Scan>),
     /// The import is read and waits for a go-ahead.
     Review(Box<Scan>),
+    /// The backup has plugins, and the user is asked about them.
+    Restore(Box<backup::Backup>),
     Done(Summary),
     /// An import ended.
     Imported(Outcome),
@@ -46,6 +48,8 @@ pub type SharedJob = Arc<Mutex<Job>>;
 pub struct Summary {
     pub title: String,
     pub lines: Vec<String>,
+    /// The profiles it brought in, by ID.
+    pub profiles: Vec<String>,
 }
 
 /// What an import did, for its result window.
@@ -55,6 +59,8 @@ pub struct Outcome {
     pub totals: Vec<(String, String)>,
     /// Worst first.
     pub sections: Vec<Section>,
+    /// The profiles it brought in, by ID.
+    pub profiles: Vec<String>,
 }
 
 /// One thing about an import that the user should know.
@@ -114,6 +120,15 @@ pub struct Progress {
 }
 
 impl Progress {
+    /// Shown nowhere.
+    #[cfg(test)]
+    pub fn unseen() -> Self {
+        Self {
+            job: SharedJob::default(),
+            ctx: egui::Context::default(),
+        }
+    }
+
     pub fn show(&self, text: &str) {
         self.set(Job::Busy(text.to_owned()));
     }
@@ -606,6 +621,8 @@ pub fn commit(
                 s.place_imported(&scan.order);
                 s.drop_placeholders();
                 s.save_settings();
+                let ids = scan.profiles.iter().map(|c| c.profile.id.clone());
+                outcome.profiles = ids.collect();
                 n
             }
             Err(e) => {
@@ -728,7 +745,7 @@ pub fn commit(
     }
     outcome
         .sections
-        .extend(report_sections(&report, crate::fonts::installed));
+        .extend(report_sections(&report, deckly_draw::fonts::installed));
     outcome.sections.sort_by_key(|section| section.tone);
     outcome
 }

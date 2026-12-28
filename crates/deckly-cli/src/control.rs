@@ -77,12 +77,11 @@ mod tests {
         let dir = folder("not-running");
         let reload = Control::Reload("com.example.a".into());
         assert_eq!(send(&dir, &reload), Ok(Answer::NotRunning));
-        // A port nobody listens on any more.
-        let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        // A port nobody listens on. This end of a connection holds it, so no
+        // other test can be given the same one meanwhile.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let held = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let port = held.local_addr().unwrap().port();
         std::fs::write(dir.join(PORT_FILE), port.to_string()).unwrap();
         assert_eq!(send(&dir, &reload), Ok(Answer::NotRunning));
     }

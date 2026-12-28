@@ -144,11 +144,16 @@ done
 ln -sf "$lib/deckly" "$prefix/bin/deckly"
 # Desktop sessions often lack ~/.local/bin on PATH: point the menu entry at
 # the program itself.
-sed "s|^Exec=deckly\$|Exec=\"$lib/deckly\"|" "$src/share/applications/deckly.desktop" \
+sed "s|^Exec=deckly\( %u\)\{0,1\}\$|Exec=\"$lib/deckly\"\1|" "$src/share/applications/deckly.desktop" \
     > "$prefix/share/applications/deckly.desktop"
 cp "$src/share/icons/hicolor/scalable/apps/deckly.svg" \
     "$prefix/share/icons/hicolor/scalable/apps/deckly.svg"
-has update-desktop-database && update-desktop-database "$prefix/share/applications" 2>/dev/null || true
+# Also makes deckly: links open Deckly.
+if has update-desktop-database; then
+    update-desktop-database "$prefix/share/applications" 2>/dev/null || true
+elif has xdg-mime && [ -z "$(xdg-mime query default x-scheme-handler/deckly 2>/dev/null)" ]; then
+    xdg-mime default deckly.desktop x-scheme-handler/deckly 2>/dev/null || true
+fi
 say "installed $lib"
 
 if [ "${DECKLY_NO_UDEV:-}" = 1 ]; then

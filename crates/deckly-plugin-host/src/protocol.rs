@@ -169,15 +169,21 @@ pub fn parse_command(text: &str) -> Result<Command, String> {
     })
 }
 
+pub(crate) const REGISTER_PLUGIN: &str = "registerPlugin";
+pub(crate) const REGISTER_INSPECTOR: &str = "registerPropertyInspector";
+
 /// Reads the registration message: `{"event": ..., "uuid": ...}`.
 pub fn parse_registration(text: &str) -> Option<(String, String)> {
     if text.len() > 4096 {
         return None;
     }
     let v: Value = serde_json::from_str(text).ok()?;
-    let event = v.get("event")?.as_str()?.to_owned();
+    let event = v.get("event")?.as_str()?;
+    if !matches!(event, REGISTER_PLUGIN | REGISTER_INSPECTOR) {
+        return None;
+    }
     let uuid = v.get("uuid")?.as_str()?.to_owned();
-    Some((event, uuid))
+    Some((event.to_owned(), uuid))
 }
 
 fn str_field(v: &Value, field: &str) -> String {
@@ -509,6 +515,14 @@ mod tests {
             Some(("registerPlugin".into(), "abc".into()))
         );
         assert_eq!(parse_registration(r#"{"event":"registerPlugin"}"#), None);
+        assert_eq!(
+            parse_registration(r#"{"event":"registerPropertyInspector","uuid":"abc"}"#),
+            Some(("registerPropertyInspector".into(), "abc".into()))
+        );
+        assert_eq!(
+            parse_registration(r#"{"event":"logMessage","uuid":"abc"}"#),
+            None
+        );
     }
 
     #[test]

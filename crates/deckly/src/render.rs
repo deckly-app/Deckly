@@ -6,14 +6,17 @@
 
 use crate::actions;
 use crate::animation::{self, Animation};
-use crate::fonts::{self, Face};
-use crate::plugins::{self, Mark, Overlay, PageTile, ShownFace};
+use crate::plugins::{self, Mark, Overlay, PageTile};
 use crate::protect::Look;
 use crate::timer;
-use ab_glyph::{Font, FontArc, PxScale, ScaleFont, point};
+use ab_glyph::{Font, FontArc, PxScale, point};
 use deckly_core::{
     DeviceModel, FeedbackMarks, ImageFormat, KeyConfig, KeyPress, MarkStyle, Orientation,
     RingStyle, Rotation, TitleAlign, TitleStyle, Turn, Wallpaper,
+};
+use deckly_draw::{
+    Align, Title, blend, composite_layer, draw_centred, draw_face, draw_outlined, draw_title,
+    fit_layer, fonts, premultiply,
 };
 use image::{ImageReader, Limits, Rgba, RgbaImage, imageops};
 use std::collections::HashMap;
@@ -32,7 +35,6 @@ const GUARD_COLOR: [u8; 3] = [0xF5, 0xA5, 0x24];
 const YES_COLOR: [u8; 3] = [0x3D, 0xD6, 0x8C];
 const NO_COLOR: [u8; 3] = [0xF2, 0x5C, 0x54];
 const MAX_IMAGE_FILE_BYTES: u64 = 32 * 1024 * 1024;
-const MAX_TITLE_LINES: usize = 5;
 /// Wallpapers are kept at most this large: more than any device panel or
 /// the editor's largest grid needs.
 pub const MAX_WALLPAPER_SIDE: u32 = 2048;
@@ -248,19 +250,27 @@ impl Renderer {
                 let [r, g, b] = bg.0;
                 img = RgbaImage::from_pixel(size, size, Rgba([r, g, b, 255]));
             }
-            draw_face(&mut img, face, &style, size, title_shown);
+            let icon = face.icon.as_ref().map(|icon| &icon.img);
+            draw_face(
+                &mut img,
+                &face.face,
+                icon,
+                &title_look(&style),
+                size,
+                title_shown,
+            );
         }
         if key.action == actions::TIMER {
             self.draw_timer(&mut img, key, live.timer, custom.is_none());
         }
-        if style.show
-            && !title.trim().is_empty()
-            && let Some(face) = fonts::face(&style.font, style.bold, style.italic)
-        {
-            draw_title(&mut img, &face, title, &style, size);
+        if title_shown {
+            draw_title(&mut img, title, &title_look(&style), size);
         }
         if let Some(percent) = self.shown_exit(key, live) {
             draw_ring(&mut img, percent, &self.marks.folder_exit);
+        }
+        if overlay.is_some_and(|o| o.setup) {
+            draw_setup_badge(&mut img);
         }
         // A picture that cannot be read keeps the fixed warning: it reports
         // a broken file, not how an action went.
@@ -577,36 +587,6 @@ impl Renderer {
     }
 }
 
-pub(crate) fn premultiply(img: &mut RgbaImage) {
-    for px in img.pixels_mut() {
-        let a = u32::from(px.0[3]);
-        for c in &mut px.0[..3] {
-            *c = ((u32::from(*c) * a + 127) / 255) as u8;
-        }
-    }
-}
-
-/// Resize a key's foreground without letting hidden colours bleed.
-fn fit_layer(src: &RgbaImage, size: u32) -> RgbaImage {
-    let mut layer = src.clone();
-    premultiply(&mut layer);
-    imageops::resize(&layer, size, size, imageops::FilterType::Lanczos3)
-}
-
-/// Places the premultiplied key contents on an opaque, stationary background.
-fn composite_layer(out: &mut RgbaImage, layer: &RgbaImage, offset: u32) {
-    for (x, y, s) in layer.enumerate_pixels() {
-        let Some(o) = out.get_pixel_mut_checked(x + offset, y + offset) else {
-            continue;
-        };
-        let keep = 255 - u32::from(s.0[3]);
-        for (dst, &src) in o.0[..3].iter_mut().zip(&s.0[..3]) {
-            let under = (u32::from(*dst) * keep + 127) / 255;
-            *dst = (u32::from(src.min(s.0[3])) + under).min(255) as u8;
-        }
-    }
-}
-
 /// The part of a picture of `src` pixels a wallpaper shows across a panel
 /// of `panel` pixels: left, top, width and height, in picture pixels.
 pub fn wallpaper_view(src: (u32, u32), wallpaper: &Wallpaper, panel: (u32, u32)) -> [f32; 4] {
@@ -764,6 +744,23 @@ fn page_tile(
     img
 }
 
+/// A title style as the drawing crate takes it.
+fn title_look(style: &TitleStyle) -> Title<'_> {
+    Title {
+        color: style.color,
+        size: style.size,
+        align: match style.align {
+            TitleAlign::Top => Align::Top,
+            TitleAlign::Middle => Align::Middle,
+            TitleAlign::Bottom => Align::Bottom,
+        },
+        font: &style.font,
+        bold: style.bold,
+        italic: style.italic,
+        underline: style.underline,
+    }
+}
+
 /// The user's title, else the one the key's plugin set.
 fn shown_title<'a>(key: &'a KeyConfig, overlay: Option<&'a Overlay>) -> &'a str {
     if key.title.trim().is_empty() {
@@ -771,98 +768,6 @@ fn shown_title<'a>(key: &'a KeyConfig, overlay: Option<&'a Overlay>) -> &'a str 
     } else {
         &key.title
     }
-}
-
-/// Draws a Deckly plugin's face with the key's title font: a label at the
-/// top (left out when the key shows a title, which takes its place), an
-/// icon, the value, a detail line and a progress bar. Parts keep their
-/// places whether or not the others are there, so a face does not jump.
-fn draw_face(img: &mut RgbaImage, shown: &ShownFace, style: &TitleStyle, size: u32, title: bool) {
-    const PROGRESS_COLOR: [u8; 3] = [0x4c, 0xc2, 0xff];
-    let f = &shown.face;
-    let k = size as f32 / 72.0;
-    let color = f.color.map_or(style.color, |c| c.0);
-    let regular = fonts::face(&style.font, style.bold, style.italic);
-    let bold = fonts::face(&style.font, true, style.italic);
-    let icon = shown.icon.as_ref();
-    let line = |img: &mut RgbaImage, face: &Option<fonts::Face>, text: &str, px: f32, base: f32| {
-        if let Some(face) = face
-            && !text.trim().is_empty()
-        {
-            draw_outlined(img, &face.font, text, px * k, base * k, color);
-        }
-    };
-    if !title && let Some(label) = &f.label {
-        line(img, &regular, label, 11.0, 14.0);
-    }
-    if let Some(icon) = icon {
-        let side = (22.0 * k).round().max(1.0) as u32;
-        let fitted = fit_box(&icon.img, side);
-        let x = i64::from((size - fitted.width()) / 2);
-        let y = (17.0 * k).round() as i64 + i64::from((side - fitted.height()) / 2);
-        imageops::overlay(img, &fitted, x, y);
-    }
-    let (value_px, value_base, detail_px, detail_base) = if icon.is_some() {
-        (15.0, 54.0, 9.0, 64.0)
-    } else {
-        (24.0, 44.0, 10.0, 59.0)
-    };
-    if let Some(value) = &f.value {
-        line(img, &bold, value, value_px, value_base);
-    }
-    if let Some(detail) = &f.detail {
-        line(img, &regular, detail, detail_px, detail_base);
-    }
-    if let Some(progress) = f.progress {
-        let accent = f.accent.map_or(PROGRESS_COLOR, |c| c.0);
-        let (x0, x1) = (6.0 * k, size as f32 - 6.0 * k);
-        let (y0, y1) = (65.0 * k, 68.0 * k);
-        let fill = x0 + (x1 - x0) * progress.clamp(0.0, 1.0);
-        for y in y0.round() as i32..y1.round() as i32 {
-            for x in x0.round() as i32..x1.round() as i32 {
-                let c = if (x as f32) < fill {
-                    accent
-                } else {
-                    RING_TRACK
-                };
-                blend(img, x, y, c, 1.0);
-            }
-        }
-    }
-}
-
-/// A line of text centred across the key, shrunk to fit its width, with a
-/// dark outline so it reads on any picture.
-fn draw_outlined(
-    img: &mut RgbaImage,
-    font: &FontArc,
-    text: &str,
-    px: f32,
-    baseline: f32,
-    color: [u8; 3],
-) {
-    let room = img.width() as f32 * 0.92;
-    let mut scale = PxScale::from(px.max(1.0));
-    let width = line_width(font, scale, text);
-    if width > room {
-        scale = PxScale::from((px * room / width).max(1.0));
-    }
-    let o = (img.width() as f32 / 72.0).max(1.0);
-    for (dx, dy) in [(-o, 0.0), (o, 0.0), (0.0, -o), (0.0, o)] {
-        draw_line(img, font, scale, text, (dx, baseline + dy), [0, 0, 0]);
-    }
-    draw_line(img, font, scale, text, (0.0, baseline), color);
-}
-
-/// Scales a picture to fit a square box, keeping its shape.
-fn fit_box(src: &RgbaImage, side: u32) -> RgbaImage {
-    let (w, h) = (src.width().max(1), src.height().max(1));
-    let scale = side as f32 / w.max(h) as f32;
-    let (nw, nh) = (
-        ((w as f32 * scale).round() as u32).clamp(1, side),
-        ((h as f32 * scale).round() as u32).clamp(1, side),
-    );
-    imageops::resize(src, nw, nh, imageops::FilterType::Triangle)
 }
 
 /// What of a wallpaper shows under a key, for its hash.
@@ -922,6 +827,37 @@ fn draw_mark(img: &mut RgbaImage, font: &FontArc, style: &MarkStyle) {
     let percent = style.size.clamp(MarkStyle::MIN_SIZE, MarkStyle::MAX_SIZE);
     let size = img.width() as f32 * f32::from(percent) / 100.0;
     draw_icon_colored(img, font, mark_glyph(&style.icon), size, style.color);
+}
+
+/// A small yellow badge with an exclamation mark in the top right corner:
+/// the key's plugin waits to be set up.
+fn draw_setup_badge(img: &mut RgbaImage) {
+    const YELLOW: [u8; 3] = [255, 196, 46];
+    const DARK: [u8; 3] = [38, 30, 8];
+    let size = img.width() as f32;
+    let radius = size * 0.13;
+    let (cx, cy) = (size - radius * 1.45, radius * 1.45);
+    let from = (cx - radius * 1.3).max(0.0) as u32;
+    let to = (cy + radius * 1.3).ceil() as u32;
+    for y in 0..to.min(img.height()) {
+        for x in from..img.width() {
+            let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
+            let away = (dx * dx + dy * dy).sqrt();
+            // How much of the pixel a shape covers, from its signed distance.
+            let cover = |distance: f32| (0.5 - distance).clamp(0.0, 1.0);
+            let bar = (dx.abs() - radius * 0.15).max((dy + radius * 0.2).abs() - radius * 0.38);
+            let dot = (dx * dx + (dy - radius * 0.5).powi(2)).sqrt() - radius * 0.18;
+            for (color, covered) in [
+                (DARK, cover(away - radius * 1.18)),
+                (YELLOW, cover(away - radius)),
+                (DARK, cover(bar.min(dot))),
+            ] {
+                if covered > 0.0 {
+                    blend(img, x as i32, y as i32, color, covered);
+                }
+            }
+        }
+    }
 }
 
 /// The glyph of a mark icon named in the settings; unknown names show the
@@ -1148,20 +1084,6 @@ pub(crate) fn load_title_font() -> Option<FontArc> {
     fonts::face("", true, false).map(|f| f.font)
 }
 
-fn blend(img: &mut RgbaImage, x: i32, y: i32, color: [u8; 3], coverage: f32) {
-    if x < 0 || y < 0 {
-        return;
-    }
-    let Some(px) = img.get_pixel_mut_checked(x as u32, y as u32) else {
-        return;
-    };
-    let a = coverage.clamp(0.0, 1.0);
-    for (dst, &src) in px.0.iter_mut().zip(color.iter()) {
-        *dst = (f32::from(src) * a + f32::from(*dst) * (1.0 - a)).round() as u8;
-    }
-    px.0[3] = (255.0 * a + f32::from(px.0[3]) * (1.0 - a)).round() as u8;
-}
-
 fn draw_icon(img: &mut RgbaImage, font: &FontArc, glyph: &str, px: f32) {
     draw_icon_colored(img, font, glyph, px, ICON_COLOR);
 }
@@ -1188,233 +1110,6 @@ fn draw_number(img: &mut RgbaImage, font: &FontArc, number: usize) {
     let text = number.to_string();
     let px = img.width() as f32 * if text.len() > 2 { 0.36 } else { 0.48 };
     draw_centred(img, font, &text, px, ICON_COLOR);
-}
-
-/// Digits in the middle of the image.
-fn draw_centred(img: &mut RgbaImage, font: &FontArc, text: &str, px: f32, color: [u8; 3]) {
-    let scale = PxScale::from(px);
-    let sf = font.as_scaled(scale);
-    // Centre the digits' height (ascent only; digits have no descent).
-    let baseline = (img.width() as f32 + sf.ascent() * 0.72) / 2.0;
-    draw_line(img, font, scale, text, (0.0, baseline), color);
-}
-
-fn line_width(font: &FontArc, scale: PxScale, line: &str) -> f32 {
-    let sf = font.as_scaled(scale);
-    let mut width = 0.0;
-    let mut prev = None;
-    for c in line.chars() {
-        let id = sf.glyph_id(c);
-        if let Some(p) = prev {
-            width += sf.kern(p, id);
-        }
-        width += sf.h_advance(id);
-        prev = Some(id);
-    }
-    width
-}
-
-fn draw_line(
-    img: &mut RgbaImage,
-    font: &FontArc,
-    scale: PxScale,
-    line: &str,
-    (dx, baseline): (f32, f32),
-    color: [u8; 3],
-) {
-    let sf = font.as_scaled(scale);
-    let mut x = (img.width() as f32 - line_width(font, scale, line)) / 2.0 + dx;
-    let mut prev = None;
-    for c in line.chars() {
-        let id = sf.glyph_id(c);
-        if let Some(p) = prev {
-            x += sf.kern(p, id);
-        }
-        let g = id.with_scale_and_position(scale, point(x, baseline));
-        if let Some(outline) = font.outline_glyph(g) {
-            let b = outline.px_bounds();
-            let (bx, by) = (b.min.x as i32, b.min.y as i32);
-            outline.draw(|gx, gy, cov| blend(img, bx + gx as i32, by + gy as i32, color, cov));
-        }
-        x += sf.h_advance(id);
-        prev = Some(id);
-    }
-}
-
-fn draw_title(img: &mut RgbaImage, face: &Face, title: &str, style: &TitleStyle, size: u32) {
-    let font = &face.font;
-    let k = size as f32 / 72.0;
-    let scale = PxScale::from(f32::from(style.size) * 1.2 * k);
-    let sf = font.as_scaled(scale);
-    let lines: Vec<&str> = title.lines().take(MAX_TITLE_LINES).collect();
-    let line_height = sf.height() + sf.line_gap();
-    let block = line_height * lines.len() as f32 - sf.line_gap();
-    let pad = 4.0 * k;
-    let top = match style.align {
-        TitleAlign::Top => pad,
-        TitleAlign::Middle => (size as f32 - block) / 2.0,
-        TitleAlign::Bottom => size as f32 - pad - block,
-    };
-    let ink = Ink {
-        embolden: if face.embolden {
-            (scale.y / 24.0).max(0.5)
-        } else {
-            0.0
-        },
-        slant: if face.slant { SLANT } else { 0.0 },
-        underline: style.underline,
-    };
-    let o = k.max(1.0) as i32;
-    let mut mask = Coverage::new(img.width(), img.height());
-    for (i, line) in lines.iter().enumerate() {
-        let baseline = top + sf.ascent() + line_height * i as f32;
-        mask.clear();
-        mask.line(font, scale, line, baseline, ink);
-        // A dark outline keeps titles readable on any image.
-        for (dx, dy) in [(-o, 0), (o, 0), (0, -o), (0, o)] {
-            mask.blend_onto(img, dx, dy, [0, 0, 0]);
-        }
-        mask.blend_onto(img, 0, 0, style.color);
-    }
-}
-
-/// How far a slanted title leans: horizontal pixels per pixel of height.
-const SLANT: f32 = 0.21;
-
-/// What a title adds to its font's glyphs.
-#[derive(Clone, Copy, Default)]
-struct Ink {
-    /// Extra stroke width in pixels, for a font without a bold face.
-    embolden: f32,
-    /// Shear for a font without an italic face.
-    slant: f32,
-    underline: bool,
-}
-
-/// How much of each pixel a line of text covers, so that its outline,
-/// bolder strokes and underline are drawn once each.
-struct Coverage {
-    width: u32,
-    height: u32,
-    cover: Vec<f32>,
-}
-
-impl Coverage {
-    fn new(width: u32, height: u32) -> Self {
-        Self {
-            width,
-            height,
-            cover: vec![0.0; width as usize * height as usize],
-        }
-    }
-
-    fn clear(&mut self) {
-        self.cover.fill(0.0);
-    }
-
-    fn put(&mut self, x: i32, y: i32, cover: f32) {
-        if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
-            return;
-        }
-        let i = y as usize * self.width as usize + x as usize;
-        if let Some(v) = self.cover.get_mut(i) {
-            *v = v.max(cover.clamp(0.0, 1.0));
-        }
-    }
-
-    /// One line of text, centred across the image.
-    fn line(&mut self, font: &FontArc, scale: PxScale, line: &str, baseline: f32, ink: Ink) {
-        let sf = font.as_scaled(scale);
-        let width = line_width(font, scale, line) + ink.embolden;
-        let start = (self.width as f32 - width) / 2.0;
-        let mut x = start;
-        let mut prev = None;
-        for c in line.chars() {
-            let id = sf.glyph_id(c);
-            if let Some(p) = prev {
-                x += sf.kern(p, id);
-            }
-            let g = id.with_scale_and_position(scale, point(x, baseline));
-            if let Some(outline) = font.outline_glyph(g) {
-                let b = outline.px_bounds();
-                let (bx, by) = (b.min.x as i32, b.min.y as i32);
-                outline.draw(|gx, gy, cov| self.put(bx + gx as i32, by + gy as i32, cov));
-            }
-            x += sf.h_advance(id);
-            prev = Some(id);
-        }
-        self.embolden(ink.embolden);
-        // The shear turns around the middle of lowercase letters.
-        self.shear(ink.slant, baseline - sf.ascent() * 0.35);
-        if ink.underline {
-            let thickness = (scale.y * 0.06).max(1.0);
-            let top = baseline + (scale.y * 0.1).max(1.0);
-            let (first, last) = (start.floor() as i32, (start + width).ceil() as i32);
-            for y in top.floor() as i32..(top + thickness).ceil() as i32 {
-                let row = (y as f32 + 1.0).min(top + thickness) - (y as f32).max(top);
-                for x in first..last {
-                    let column = (x as f32 + 1.0).min(start + width) - (x as f32).max(start);
-                    self.put(x, y, row.clamp(0.0, 1.0) * column.clamp(0.0, 1.0));
-                }
-            }
-        }
-    }
-
-    /// Widens strokes to the right by `amount` pixels, in steps of at most
-    /// one pixel so that fractions stay smooth.
-    fn embolden(&mut self, amount: f32) {
-        if amount <= 0.0 {
-            return;
-        }
-        let steps = amount.ceil().max(1.0);
-        let step = amount / steps;
-        let w = self.width as usize;
-        for _ in 0..steps as u32 {
-            for row in self.cover.chunks_mut(w.max(1)) {
-                for x in (1..row.len()).rev() {
-                    let moved = row[x] * (1.0 - step) + row[x - 1] * step;
-                    row[x] = row[x].max(moved);
-                }
-            }
-        }
-    }
-
-    /// Leans the text right by `slant` pixels per pixel above `pivot`.
-    fn shear(&mut self, slant: f32, pivot: f32) {
-        if slant == 0.0 {
-            return;
-        }
-        let w = self.width as usize;
-        let mut source = vec![0.0; w];
-        for (y, row) in self.cover.chunks_mut(w.max(1)).enumerate() {
-            let shift = (pivot - (y as f32 + 0.5)) * slant;
-            let whole = shift.floor();
-            let part = shift - whole;
-            source.copy_from_slice(row);
-            for (x, out) in row.iter_mut().enumerate() {
-                let at = |i: f32| {
-                    let i = x as f32 - whole - i;
-                    if i >= 0.0 && i < w as f32 {
-                        source[i as usize]
-                    } else {
-                        0.0
-                    }
-                };
-                *out = at(0.0) * (1.0 - part) + at(1.0) * part;
-            }
-        }
-    }
-
-    /// Paints `color` where the text is, moved by `dx`, `dy`.
-    fn blend_onto(&self, img: &mut RgbaImage, dx: i32, dy: i32, color: [u8; 3]) {
-        for (i, &cover) in self.cover.iter().enumerate() {
-            if cover > 0.0 {
-                let x = (i % self.width as usize) as i32 + dx;
-                let y = (i / self.width as usize) as i32 + dy;
-                blend(img, x, y, color, cover);
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1471,7 +1166,7 @@ mod tests {
 
     fn faced(face: deckly_plugin_host::Face, icon: Option<plugins::Image>) -> Overlay {
         Overlay {
-            face: Some(Arc::new(ShownFace { face, icon })),
+            face: Some(Arc::new(plugins::ShownFace { face, icon })),
             ..Overlay::default()
         }
     }
@@ -1583,6 +1278,34 @@ mod tests {
     }
 
     #[test]
+    fn pictures_of_plugins_look_as_their_keys_do_here() {
+        let style = TitleStyle::default();
+        let (ours, theirs) = (title_look(&style), Title::default());
+        assert_eq!(format!("{ours:?}"), format!("{theirs:?}"));
+
+        let mut r = Renderer::new();
+        let key = KeyConfig::new("com.example.a.b".to_owned(), json!({}));
+        let face = deckly_plugin_host::Face::new().label("CPU").value("42%");
+        let overlay = Overlay {
+            title: Some("Load".into()),
+            face: Some(Arc::new(plugins::ShownFace {
+                face: face.clone(),
+                icon: None,
+            })),
+            ..Overlay::default()
+        };
+        let shown = deckly_draw::Shown {
+            face: Some(&face),
+            title: "Load",
+            ..Default::default()
+        };
+        assert_eq!(
+            r.render(Some(&key), 144, Live::default(), Some(&overlay)),
+            deckly_draw::draw_key(RgbaImage::from_pixel(144, 144, EMPTY), &shown)
+        );
+    }
+
+    #[test]
     fn a_missing_font_family_draws_with_the_default_font() {
         let mut r = Renderer::new();
         let default = titled(TitleStyle::default());
@@ -1599,32 +1322,6 @@ mod tests {
             r.key_hash(Some(&missing), Live::default(), None),
             r.key_hash(Some(&default), Live::default(), None)
         );
-    }
-
-    #[test]
-    fn synthetic_bold_and_slant_stay_inside_the_key() {
-        let face = fonts::face("", false, false).unwrap();
-        let synthetic = Face {
-            embolden: true,
-            slant: true,
-            ..face.clone()
-        };
-        let style = TitleStyle {
-            size: TitleStyle::MAX_SIZE,
-            underline: true,
-            ..TitleStyle::default()
-        };
-        let long = "WWWWWWWWWWWWWWWWWWWW\nW\nW\nW\nW\nW\nW";
-        for size in [8, 72, 1024] {
-            let mut plain = RgbaImage::from_pixel(size, size, EMPTY);
-            draw_title(&mut plain, &face, long, &style, size);
-            let mut bold = RgbaImage::from_pixel(size, size, EMPTY);
-            draw_title(&mut bold, &synthetic, long, &style, size);
-            assert_eq!(bold.dimensions(), (size, size));
-            if size >= 72 {
-                assert!(lit(&bold) > lit(&plain));
-            }
-        }
     }
 
     #[test]
@@ -2455,6 +2152,33 @@ mod tests {
         r.marks.failure.visible = false;
         assert!(r.shown_mark(Some(&marked(Mark::Alert))).is_none());
         assert!(r.shown_mark(Some(&marked(Mark::Ok))).is_some());
+    }
+
+    #[test]
+    fn a_key_whose_plugin_is_not_set_up_shows_a_badge() {
+        let mut r = Renderer::new();
+        let key = KeyConfig::new(actions::HOTKEY, json!({}));
+        let live = Live::default();
+        let (plain, waiting) = (
+            Overlay::default(),
+            Overlay {
+                setup: true,
+                ..Overlay::default()
+            },
+        );
+        let hash = |r: &Renderer, o| r.key_hash(Some(&key), live, Some(o));
+        assert_ne!(hash(&r, &plain), hash(&r, &waiting));
+        for size in [8, 72, 96, 144] {
+            let before = r.render(Some(&key), size, live, Some(&plain));
+            let after = r.render(Some(&key), size, live, Some(&waiting));
+            assert_ne!(before, after);
+            // Only the corner changes.
+            for (x, y, px) in after.enumerate_pixels() {
+                if x < size / 2 || y > size / 2 {
+                    assert_eq!(px, before.get_pixel(x, y));
+                }
+            }
+        }
     }
 
     #[test]

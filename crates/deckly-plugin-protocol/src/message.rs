@@ -53,12 +53,16 @@ pub enum HostMessage {
     /// The computer woke from sleep.
     SystemWake,
     /// Asks for the options of a choice field marked `dynamic`, when its
-    /// form opens. The plugin answers with `choices` and the same request
+    /// form opens, or for what a search field finds. The plugin answers with `choices` and the same request
     /// number; Deckly gives up waiting after a few seconds.
     GetChoices {
         request: u64,
         /// The field's key.
         field: String,
+        /// What the user typed into a search field. Without it, a search
+        /// field asks for the option of its saved value, to show its label.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
         /// The key whose form asks; none for the plugin-wide form.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<KeyInfo>,
@@ -488,7 +492,18 @@ impl Validate for HostMessage {
             | HostMessage::KeyUp { key }
             | HostMessage::Settings { key } => key.validate(),
             HostMessage::GlobalSettings { settings } => check_settings(settings),
-            HostMessage::GetChoices { field, key, .. } | HostMessage::Button { field, key } => {
+            HostMessage::GetChoices {
+                field, key, query, ..
+            } => {
+                if !crate::form::valid_field_key(field) {
+                    return Err("bad field key".into());
+                }
+                if let Some(query) = query {
+                    check_chars("a search", query, MAX_QUERY_CHARS)?;
+                }
+                key.as_ref().map_or(Ok(()), Validate::validate)
+            }
+            HostMessage::Button { field, key } => {
                 if !crate::form::valid_field_key(field) {
                     return Err("bad field key".into());
                 }

@@ -85,12 +85,13 @@ plugin reads the type's default in that case.
 | `slider` | A slider between two numbers | number |
 | `checkbox` | On or off | `true` / `false` |
 | `choice` | One option of a list | string (the option's value) |
+| `search` | Something found by typing its name, see [below](#something-found-by-name) | string (the option's value) |
 | `file` | A file's path, with `.extensions(&["wav"])` | string |
 | `folder` | A folder's path | string |
 | `color` | A colour | `"#rrggbb"` |
 | `hotkey` | A key combination | object, see [Form fields](../reference/form-fields.md#hotkey) |
 | `button` | Calls the action's `button` handler | none |
-| `section` | A heading over the fields after it | none |
+| `section` | A heading over the fields after it, with `.collapsed()` closed at first | none |
 | `note` | A line of text | none |
 
 Every builder and property is in the [Form fields](../reference/form-fields.md)
@@ -98,7 +99,8 @@ reference.
 
 ## Checking input
 
-- `.required()`: an empty value is refused.
+- `.required()`: an empty value is refused. In the plugin-wide form, Deckly
+  also [asks the user to set the plugin up](global-settings.md#what-the-plugin-cannot-do-without).
 - `.range(a..=b)`, `.min(a)`, `.max(b)`, `.step(s)`: number bounds. An
   integer range (`1..=100`) also makes the field whole numbers only, so it
   never stores `2.5` in a `u32`.
@@ -155,6 +157,73 @@ impl Action for Scene {
 - An `Err` is shown to the user in the form. Write it for them.
 - `Choice::new(value, label)`: the settings keep `value`; the user sees
   `label`.
+
+## Something found by name
+
+Cities, songs, channels: when the list is too long to show, use a `search`
+field. The user types, results appear under the field, and a click or the
+arrow keys and Enter pick one. The action's `search` handler answers:
+
+```rust
+# use deckly_sdk::prelude::*;
+# #[derive(Clone, Default, Serialize, Deserialize)] struct CitySettings { city: String }
+# struct Town { id: String, name: String }
+# fn find_towns(_: &str) -> Result<Vec<Town>, String> { Ok(vec![]) }
+# fn town(_: &str) -> Option<Town> { None }
+# #[derive(Default)] struct Clock;
+impl Action for Clock {
+#     const ID: &'static str = "clock"; const NAME: &'static str = "Clock";
+#     type Settings = CitySettings;
+    // ...
+    fn form(form: &mut Form) {
+        form.search("city", "City")
+            .placeholder("Type a city")
+            .length(2..=80)
+            .required();
+    }
+
+    fn search(
+        _field: &str,
+        query: &str,
+        _settings: &CitySettings,
+        _globals: &Globals,
+    ) -> Result<Vec<Choice>, String> {
+        let towns = find_towns(query).map_err(|_| "No connection. Try again.")?;
+        Ok(towns.into_iter().map(|t| Choice::new(t.id, t.name)).collect())
+    }
+
+    // The label of the saved value, for when the form opens.
+    fn choices(
+        _field: &str,
+        settings: &CitySettings,
+        _globals: &Globals,
+    ) -> Result<Vec<Choice>, String> {
+        let town = town(&settings.city).ok_or("unknown city")?;
+        Ok(vec![Choice::new(town.id, town.name)])
+    }
+}
+# fn main() {}
+```
+
+- Deckly asks when the user stops typing for a moment, and drops answers to
+  older text. `search` runs on the thread that `choices` uses.
+- **Always use this field for what people look up by name.** Do not build a
+  search from a text field, a list and a refresh button.
+- Leaving the field without picking keeps the saved value. The field always
+  shows what is really used.
+- Find what people really type: `Vilnius City`, `vilnius`, `Kaunas
+  Lithuania`. If the exact words find nothing, try again with less.
+- An empty list shows as "Nothing found". Say anything else in the `Err`, in
+  plain words: no connection, a missing key.
+
+For the plugin-wide form use `Plugin::on_search`.
+
+## Settings few people need
+
+`form.section("Advanced").collapsed()` hides the fields after it, up to the
+next section, until the user opens it. Show first what most people change,
+and put API keys, limits and intervals there. The section opens by itself
+when one of its fields needs attention.
 
 ## Buttons
 

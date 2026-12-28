@@ -5,14 +5,14 @@ use crate::key::{KeyInner, Output, TimerCtl};
 use crate::shared::{Running, Store, Waker};
 use crate::{
     Action, ButtonHandler, ChoicesHandler, Error, Globals, GlobalsHandler, Key, Plugin, Result,
-    SDK_VERSION,
+    SDK_VERSION, SearchHandler,
 };
 use deckly_plugin_protocol::limits::{MAX_CHOICES, MAX_ERROR_CHARS};
 use deckly_plugin_protocol::{
     Choice, HostMessage, KeyInfo, MIN_PROTOCOL, PROTOCOL, PluginMessage, Reader, Received, truncate,
 };
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -38,6 +38,7 @@ enum Event {
 pub(crate) struct Common {
     out: Arc<Output>,
     timers: Sender<TimerCtl>,
+    timer_ids: Arc<AtomicU64>,
     globals: Globals,
     store: Arc<Store>,
     waker: Arc<Waker>,
@@ -59,6 +60,7 @@ pub(crate) trait Slot: Send {
     fn discard(&mut self);
 }
 
+type SearchFn = fn(&str, &str, &Value, &Globals) -> std::result::Result<Vec<Choice>, String>;
 type ChoicesFn = fn(&str, &Value, &Globals) -> std::result::Result<Vec<Choice>, String>;
 
 /// What the SDK knows of one action type.
@@ -68,6 +70,7 @@ pub(crate) struct Maker {
     id: String,
     make: fn(KeyInfo, &Common, bool) -> Box<dyn Slot>,
     choices: ChoicesFn,
+    search: SearchFn,
 }
 
 pub(crate) fn maker<A: Action>(id: String) -> Maker {
@@ -75,7 +78,18 @@ pub(crate) fn maker<A: Action>(id: String) -> Maker {
         id,
         make: make::<A>,
         choices: choices_of::<A>,
+        search: search_of::<A>,
     }
+}
+
+fn search_of<A: Action>(
+    field: &str,
+    query: &str,
+    settings: &Value,
+    globals: &Globals,
+) -> std::result::Result<Vec<Choice>, String> {
+    let (settings, _) = crate::settings::read(settings);
+    A::search(field, query, &settings, globals)
 }
 
 fn choices_of<A: Action>(
@@ -96,6 +110,7 @@ fn make<A: Action>(info: KeyInfo, shared: &Common, shown: bool) -> Box<dyn Slot>
         alive: AtomicBool::new(true),
         shown,
         timer: AtomicU64::new(0),
+        timer_ids: shared.timer_ids.clone(),
         out: shared.out.clone(),
         timers: shared.timers.clone(),
         globals: shared.globals.clone(),
@@ -265,6 +280,7 @@ where
         let answerer = Answerer {
             makers: plugin.makers.clone(),
             plugin: plugin.on_choices.clone(),
+            search: plugin.on_search.clone(),
             globals: globals.clone(),
             out: out.clone(),
         };
@@ -293,6 +309,7 @@ where
     let shared = Common {
         out,
         timers,
+        timer_ids: Arc::new(AtomicU64::new(0)),
         globals,
         store,
         waker,
@@ -306,11 +323,23 @@ where
     Ok(())
 }
 
-/// A request for the options of a dynamic choice.
+/// A request for the options of a dynamic choice or a search.
 struct Ask {
     request: u64,
     field: String,
+    query: Option<String>,
     key: Option<KeyInfo>,
+}
+
+impl Ask {
+    /// Whether `later` searches the same field again.
+    fn replaced_by(&self, later: &Ask) -> bool {
+        let context = |ask: &Ask| ask.key.as_ref().map(|key| key.context.clone());
+        self.query.is_some()
+            && later.query.is_some()
+            && self.field == later.field
+            && context(self) == context(later)
+    }
 }
 
 /// Answers choice requests on a thread of its own, so a slow handler (a
@@ -318,13 +347,28 @@ struct Ask {
 struct Answerer {
     makers: Vec<Maker>,
     plugin: Option<ChoicesHandler>,
+    search: Option<SearchHandler>,
     globals: Globals,
     out: Arc<Output>,
 }
 
 impl Answerer {
     fn run(self, rx: Receiver<Ask>) {
-        while let Ok(ask) = rx.recv() {
+        let mut waiting = VecDeque::new();
+        loop {
+            let ask = match waiting.pop_front() {
+                Some(ask) => ask,
+                None => match rx.recv() {
+                    Ok(ask) => ask,
+                    Err(_) => return,
+                },
+            };
+            waiting.extend(rx.try_iter());
+            // While a slow search ran, the user typed on: only the last text
+            // of a field matters.
+            if waiting.iter().any(|later| ask.replaced_by(later)) {
+                continue;
+            }
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.list(&ask)))
                 .unwrap_or_else(|_| Err("the plugin failed while listing the options".into()));
             self.out.send(&choices_answer(ask.request, result), None);
@@ -339,11 +383,15 @@ impl Answerer {
                     .iter()
                     .find(|m| m.id == key.action)
                     .ok_or("the plugin has no such action")?;
-                (maker.choices)(&ask.field, &key.settings, &self.globals)
+                match &ask.query {
+                    Some(query) => (maker.search)(&ask.field, query, &key.settings, &self.globals),
+                    None => (maker.choices)(&ask.field, &key.settings, &self.globals),
+                }
             }
-            None => match &self.plugin {
-                Some(handler) => handler(&ask.field, &self.globals),
-                None => Err(format!("no options for {}", ask.field)),
+            None => match (&ask.query, &self.search, &self.plugin) {
+                (Some(query), Some(handler), _) => handler(&ask.field, query, &self.globals),
+                (None, _, Some(handler)) => handler(&ask.field, &self.globals),
+                _ => Err(format!("no options for {}", ask.field)),
             },
         }
     }
@@ -522,11 +570,13 @@ fn dispatch(makers: &[Maker], shared: &Common, handlers: &Handlers, rx: Receiver
             Event::Host(HostMessage::GetChoices {
                 request,
                 field,
+                query,
                 key,
             }) => {
                 let _ = handlers.asks.send(Ask {
                     request,
                     field,
+                    query,
                     key,
                 });
             }

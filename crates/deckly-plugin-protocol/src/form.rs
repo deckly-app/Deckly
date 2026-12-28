@@ -23,7 +23,7 @@ pub struct Form {
 ///
 /// | Kind | Value |
 /// | --- | --- |
-/// | `text`, `secret`, `choice`, `file`, `folder` | a string |
+/// | `text`, `secret`, `choice`, `search`, `file`, `folder` | a string |
 /// | `number`, `slider` | a number |
 /// | `checkbox` | `true` or `false` |
 /// | `color` | `"#rrggbb"` |
@@ -42,6 +42,9 @@ pub enum FieldKind {
     Slider,
     Checkbox,
     Choice,
+    /// One option of a list too long to show, found by typing: the plugin
+    /// answers what is typed (`get_choices` with a `query`).
+    Search,
     File,
     Folder,
     Color,
@@ -104,7 +107,8 @@ pub struct Field {
     /// Whole numbers only.
     #[serde(default, skip_serializing_if = "is_false")]
     pub integer: bool,
-    /// Text and secret length, in characters.
+    /// Text and secret length, in characters; for a search, how much must
+    /// and can be typed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_length: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -119,6 +123,9 @@ pub struct Field {
     /// (`get_choices`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub dynamic: bool,
+    /// A section whose fields stay hidden until the user opens it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub collapsed: bool,
     /// File name extensions a file field offers, without the dot.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extensions: Vec<String>,
@@ -135,6 +142,11 @@ pub struct Choice {
     /// What the user sees; the value when empty.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub label: String,
+    /// Set on the option of a key's field that means "as in the plugin-wide
+    /// form": the keys of the fields there that hold the value. The host
+    /// shows the first of them that is visible, with a way to change it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared: Vec<String>,
 }
 
 impl Choice {
@@ -144,6 +156,7 @@ impl Choice {
         Self {
             value: cut_bytes(value.as_ref(), MAX_CHOICE_VALUE_BYTES).to_owned(),
             label: truncate(label.as_ref(), MAX_LABEL_CHARS).to_owned(),
+            shared: Vec::new(),
         }
     }
 
@@ -279,6 +292,7 @@ impl Field {
                 }
                 Ok(())
             }
+            FieldKind::Search => value.as_str().map(drop).ok_or("Choose a result.".into()),
             FieldKind::Color => {
                 let s = value.as_str().ok_or("Choose a colour.")?;
                 Color::try_from(s.to_owned())
@@ -364,6 +378,34 @@ impl Form {
                     .map(|e| (f.key.clone(), e))
             })
             .collect()
+    }
+
+    /// The required fields shown with these settings that are not filled in:
+    /// what the user still has to enter. A secret counts as filled in when
+    /// the settings hold anything for it, such as the host's reference.
+    pub fn missing(&self, settings: &Value) -> Vec<&Field> {
+        self.fields
+            .iter()
+            .enumerate()
+            .filter(|(i, f)| f.required && f.kind.has_value() && self.is_visible(*i, settings))
+            .filter(|(_, f)| match self.value(settings, &f.key) {
+                Some(Value::Object(_)) if f.kind == FieldKind::Secret => false,
+                value => is_empty(value),
+            })
+            .map(|(_, f)| f)
+            .collect()
+    }
+
+    /// The plugin-wide field an option stands for ([`Choice::shared`]): the
+    /// first of them this form shows with these settings.
+    pub fn shared_field(&self, option: &Choice, settings: &Value) -> Option<&Field> {
+        option.shared.iter().find_map(|key| {
+            let at = self
+                .fields
+                .iter()
+                .position(|f| f.kind.has_value() && f.key == *key)?;
+            self.is_visible(at, settings).then(|| &self.fields[at])
+        })
     }
 
     /// The keys of the secret fields.
@@ -471,7 +513,12 @@ impl Validate for Field {
 impl Validate for Choice {
     fn validate(&self) -> Result<(), String> {
         check_bytes("a choice value", &self.value, MAX_CHOICE_VALUE_BYTES)?;
-        check_chars("a choice label", &self.label, MAX_LABEL_CHARS)
+        check_chars("a choice label", &self.label, MAX_LABEL_CHARS)?;
+        check_count("shared fields", self.shared.len(), MAX_SHARED_FIELDS)?;
+        match self.shared.iter().find(|key| !valid_field_key(key)) {
+            Some(key) => Err(format!("bad shared field key {:?}", truncate(key, 32))),
+            None => Ok(()),
+        }
     }
 }
 

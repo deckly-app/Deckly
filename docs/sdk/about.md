@@ -1,7 +1,7 @@
 # About these docs
 
 These docs are Markdown files in
-[`docs/sdk`](https://github.com/deckly-app/Deckly/tree/dev/docs/sdk) of
+[`docs/sdk`](https://github.com/deckly-app/Deckly/tree/main/docs/sdk) of
 the Deckly repository. The same files make:
 
 - this site, built with [mdBook](https://rust-lang.github.io/mdBook/);
@@ -30,7 +30,7 @@ cargo dev book
 
 Every page has an edit button at the top right. Changes go through the
 usual Deckly workflow (see
-[CONTRIBUTING.md](https://github.com/deckly-app/Deckly/blob/dev/CONTRIBUTING.md)).
+[CONTRIBUTING.md](https://github.com/deckly-app/Deckly/blob/main/CONTRIBUTING.md)).
 
 The Rust examples on these pages are tested:
 
@@ -44,5 +44,10 @@ The Rust examples on these pages are tested:
 - `cargo test -p xtask` checks that every page is in `SUMMARY.md`, that
   links between pages work, that every page is tested, that every code
   block names its language, and that copied examples match their source.
+
+- `cargo test -p deckly-cli` checks that every `deckly-cli` command and flag
+  on these pages exists, and that a page which names one that is not in the
+  published version links to [Not released yet](reference/cli-unreleased.md).
+  It also puts the example listing, record and workflow through the tool.
 
 Write short pages, code first, and keep one topic per page.

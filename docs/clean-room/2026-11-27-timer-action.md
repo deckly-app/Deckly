@@ -23,6 +23,10 @@ Deckly's Timer action (`com.deckly.system.timer`): `timer.rs`,
 - Marketplace has many third-party timer and countdown plugins (start,
   pause, add time, reset), which suggests the built-in one is basic.
 
+- Added 2026-12-28, from the [walk through 8.0](2026-12-28-app-8-audit.md): the
+  official Timer's settings are the seconds (30 at first) and a sound: none,
+  one of four built-in ones, or a file. Deckly has one chime, on or off.
+
 ## Inferred
 
 - The built-in action is a countdown set in its settings and started from

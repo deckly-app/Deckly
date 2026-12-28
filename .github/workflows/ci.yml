@@ -13,9 +13,16 @@ on:
 permissions:
   contents: read
 
+env:
+  # Errors keep their file and line; the rest of the debug information is only
+  # for debuggers, and slow to build and link.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+# Clippy and the two halves of the tests run on machines of their own, so none
+# waits for another.
 jobs:
-  check:
-    name: Check ${{ matrix.os }}
+  lint:
+    name: Lint ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -44,6 +51,38 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+  test:
+    name: Test ${{ matrix.part }} ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest, macos-latest]
+        # Together these are the whole workspace: a new crate lands in `rest`.
+        part: [app, rest]
+        include:
+          - part: app
+            packages: --package deckly
+          - part: rest
+            packages: --workspace --exclude deckly
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Install Linux build libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libxkbcommon-dev libasound2-dev
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.part }}
+
       - name: Tests
         # Runs every test binary, so one run shows all failures.
-        run: cargo test --workspace --locked --no-fail-fast
+        run: cargo test ${{ matrix.packages }} --locked --no-fail-fast

@@ -10,25 +10,25 @@
 use crate::actions;
 use crate::os;
 use crate::render;
-use crate::runtime::{self, Msg, Repaint, Shared, State};
+use crate::runtime::{self, Msg, NOTICE_TIME, Repaint, Shared, State};
 use crate::secrets;
 use crate::store;
 use deckly_core::{DeviceKind, FeedbackMarks, KeyConfig, MarkStyle, Page};
 use deckly_device::ConnectedDevice;
+use deckly_draw::{SVG_SIZE, render_svg};
 use deckly_plugin_host::manifest::{image_file, safe_join};
 use deckly_plugin_host::proto::Form;
-use deckly_plugin_host::{Command, Face, Host, HostEvent, ImageFormat, Instance, Status, protocol};
+use deckly_plugin_host::{Command, Face, Host, HostEvent, Instance, Origin, Status, protocol};
 use image::RgbaImage;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::{Duration, Instant};
 
 /// Plugin images are decoded at the largest key size used today.
-const IMAGE_SIZE: u32 = 144;
 const MAX_IMAGE_DATA: usize = 4 * 1024 * 1024;
 const MAX_GLOBAL_SETTINGS_BYTES: usize = 1024 * 1024;
 
@@ -77,6 +77,8 @@ pub struct Overlay {
     pub page: Option<PageTile>,
     /// What a Deckly plugin asked to draw on the key.
     pub face: Option<Arc<ShownFace>>,
+    /// The plugin waits for settings the user has to enter first.
+    pub setup: bool,
 }
 
 /// A face a Deckly plugin shows, with its icon decoded.
@@ -108,6 +110,7 @@ impl Hash for Overlay {
         self.title.hash(h);
         self.page.hash(h);
         self.face.hash(h);
+        self.setup.hash(h);
     }
 }
 
@@ -255,7 +258,7 @@ impl State {
             .filter(|(_, until)| *until > Instant::now())
             .map(|(m, _)| m);
         let plugin = self.catalog.action(&key.action);
-        let Some((_, action)) = plugin.filter(|_| key.groups.is_empty()) else {
+        let Some((owner, action)) = plugin.filter(|_| key.groups.is_empty()) else {
             return mark.map(|mark| Overlay {
                 mark: Some(mark),
                 ..Overlay::default()
@@ -280,7 +283,21 @@ impl State {
             title,
             mark,
             face,
+            setup: !self.missing_settings(owner, action, key).is_empty(),
             ..Overlay::default()
+        })
+    }
+
+    /// The labels of the plugin's own settings a key waits for: required and
+    /// not filled in, and not replaced by a value of the key's own.
+    pub fn missing_settings(
+        &self,
+        plugin: &CatalogPlugin,
+        action: &CatalogAction,
+        key: &KeyConfig,
+    ) -> Vec<String> {
+        self.shared.get(&plugin.id).map_or_else(Vec::new, |shared| {
+            shared.missing_for(action.form.as_deref(), &key.settings)
         })
     }
 
@@ -439,6 +456,38 @@ impl State {
         k
     }
 
+    /// Forgets what plugins drew on their keys once they are turned off or
+    /// gone from `next`, so a key does not go on showing something old.
+    fn forget_stopped(&mut self, next: &[Arc<CatalogPlugin>]) {
+        let off = |p: &CatalogPlugin| matches!(p.status, Status::Disabled | Status::Blocked(_));
+        let runs = |id: &str| {
+            let plugin = next.iter().find(|p| p.id == id);
+            plugin.is_some_and(|p| !off(p))
+        };
+        let stopped: HashSet<&str> = self
+            .catalog
+            .plugins
+            .iter()
+            .filter(|p| !off(p) && !runs(&p.id))
+            .flat_map(|p| p.actions.iter().map(|a| a.uuid.as_str()))
+            .collect();
+        if stopped.is_empty() {
+            return;
+        }
+        let gone: Vec<String> = self
+            .plugin_keys
+            .keys()
+            .filter(|context| {
+                self.key_at(context)
+                    .is_some_and(|key| stopped.contains(key.action.as_str()))
+            })
+            .cloned()
+            .collect();
+        for context in gone {
+            self.plugin_keys.remove(&context);
+        }
+    }
+
     fn states_of(&self, key: &KeyConfig) -> usize {
         self.catalog
             .action(&key.action)
@@ -461,6 +510,9 @@ pub fn start(
             host,
             repaint,
             face_icons: HashMap::new(),
+            refused: HashSet::new(),
+            blocked: Vec::new(),
+            blocked_at: None,
         };
         worker.rebuild_catalog();
         while let Ok(event) = events.recv() {
@@ -475,6 +527,110 @@ pub fn start(
     }
 }
 
+/// After another version of a plugin took its place: keeps the settings of
+/// the one before, or puts those back that belong to this one. Before
+/// anything this version sends is handled.
+pub fn settle_settings(host: &Host, state: &Shared, id: &str) {
+    let Some(plugin) = host.plugins().into_iter().find(|p| p.id == id) else {
+        return;
+    };
+    let form = global_form(state, id);
+    match crate::kept_settings::settle(&plugin, form.as_deref()) {
+        Ok(false) => {}
+        Ok(true) => runtime::lock(state).globals_version += 1,
+        Err(e) => runtime::lock(state).notify(format!(
+            "The settings that belong to this version of {id} could not be put back: {e}"
+        )),
+    }
+}
+
+/// What a plugin's own settings hold, for the keys that use them. Secrets are
+/// references here, as in the file.
+#[derive(Debug, Default, PartialEq)]
+pub struct SharedSettings {
+    pub settings: Value,
+    /// Key and label of each required field that is not filled in.
+    missing: Vec<(String, String)>,
+}
+
+impl SharedSettings {
+    fn new(form: &Form, settings: Value) -> Self {
+        let missing = form.missing(&settings);
+        let missing = missing
+            .into_iter()
+            .map(|f| (f.key.clone(), f.label.clone()))
+            .collect();
+        Self { settings, missing }
+    }
+
+    /// The labels of what a key with this form and these settings waits for.
+    fn missing_for(&self, form: Option<&Form>, settings: &Value) -> Vec<String> {
+        // A choice that could use the shared value, but holds another.
+        let replaced = |key: &str| {
+            form.is_some_and(|form| {
+                form.fields.iter().any(|f| {
+                    let shares = |o: &&deckly_plugin_host::proto::Choice| {
+                        o.shared.iter().any(|shared| shared == key)
+                    };
+                    f.options.iter().find(shares).is_some_and(|option| {
+                        form.value(settings, &f.key).and_then(Value::as_str)
+                            != Some(option.value.as_str())
+                    })
+                })
+            })
+        };
+        self.missing
+            .iter()
+            .filter(|(key, _)| !replaced(key))
+            .map(|(_, label)| label.clone())
+            .collect()
+    }
+}
+
+/// Reads the own settings of `only`, or of every plugin with a form for
+/// them, into [`runtime::State::shared`]; true when that changed anything.
+/// A copy that has not started or may not use them has none, and does not
+/// count as waiting for any.
+pub fn refresh_shared(host: &Host, state: &Shared, only: Option<&str>) -> bool {
+    // One at a time, so an older reading never replaces a newer one.
+    static READING: Mutex<()> = Mutex::new(());
+    let _reading = READING.lock().unwrap_or_else(PoisonError::into_inner);
+    let plugins = runtime::lock(state).catalog.plugins.clone();
+    let mut changed = false;
+    if only.is_none() {
+        let has_form = |id: &String| plugins.iter().any(|p| p.id == *id && p.form.is_some());
+        let shared = &mut runtime::lock(state).shared;
+        let before = shared.len();
+        shared.retain(|id, _| has_form(id));
+        changed = shared.len() != before;
+    }
+    for plugin in plugins.iter().filter(|p| only.is_none_or(|id| p.id == id)) {
+        let Some(form) = &plugin.form else {
+            continue;
+        };
+        let origin = host.origin(&plugin.id);
+        let owner = secrets::Owner::new(&plugin.id, origin.as_ref());
+        let next = if origin.is_some() && secrets::withheld(owner).is_none() {
+            SharedSettings::new(form, load_global(owner))
+        } else {
+            SharedSettings::default()
+        };
+        let shared = &mut runtime::lock(state).shared;
+        if shared.get(&plugin.id).is_none_or(|old| **old != next) {
+            shared.insert(plugin.id.clone(), Arc::new(next));
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// The form of a plugin's own settings, as the catalog knows it.
+pub fn global_form(state: &Shared, id: &str) -> Option<Arc<deckly_plugin_host::proto::Form>> {
+    let s = runtime::lock(state);
+    let plugin = s.catalog.plugins.iter().find(|p| p.id == id);
+    plugin.and_then(|p| p.form.clone())
+}
+
 struct Worker {
     state: Shared,
     runtime: Sender<Msg>,
@@ -482,6 +638,47 @@ struct Worker {
     repaint: Repaint,
     /// Face icons by plugin and path, decoded once.
     face_icons: HashMap<(String, String), Option<Image>>,
+    /// Plugins whose settings were refused since their last start, to say
+    /// so once in their log.
+    refused: HashSet<String>,
+    /// The plugins that the notice about revoked versions names: ID, name
+    /// and reason.
+    blocked: Vec<(String, String, String)>,
+    /// When the last of them was stopped.
+    blocked_at: Option<Instant>,
+}
+
+/// Plugins that a notice about revoked versions names; more are counted.
+const MAX_BLOCKED_NAMES: usize = 5;
+/// Longest name or reason when a notice has several.
+const MAX_BLOCKED_CHARS: usize = 60;
+
+/// What the editor says about plugins (ID, name and reason) whose versions
+/// were revoked.
+fn blocked_notice(blocked: &[(String, String, String)]) -> String {
+    let what_to_do = "The Marketplace window lists what you can do, under Installed";
+    if let [(_, name, reason)] = blocked {
+        return format!(
+            "{name} was stopped: its version was revoked ({reason}). Its keys and settings stay. \
+             {what_to_do}"
+        );
+    }
+    let short = |text: &str| match text.char_indices().nth(MAX_BLOCKED_CHARS) {
+        Some((end, _)) => format!("{}…", text.get(..end).unwrap_or_default().trim_end()),
+        None => text.to_owned(),
+    };
+    let named = blocked.iter().take(MAX_BLOCKED_NAMES);
+    let named = named.map(|(_, name, why)| format!("{} ({})", short(name), short(why)));
+    let mut names = named.collect::<Vec<_>>().join(", ");
+    let more = blocked.len().saturating_sub(MAX_BLOCKED_NAMES);
+    if more > 0 {
+        names.push_str(&format!(" and {more} more"));
+    }
+    format!(
+        "{} plugins were stopped because their versions were revoked: {names}. Their keys and \
+         settings stay. {what_to_do}",
+        blocked.len()
+    )
 }
 
 /// Face icons kept decoded; more start the cache over.
@@ -496,15 +693,46 @@ impl Worker {
     fn handle(&mut self, event: HostEvent) {
         match event {
             HostEvent::Changed => self.rebuild_catalog(),
+            HostEvent::Blocked { plugin, reason } => {
+                // Several come one after another, and there is one notice.
+                let shown = self.blocked_at.is_some_and(|at| at.elapsed() < NOTICE_TIME);
+                if !shown {
+                    self.blocked.clear();
+                }
+                self.blocked_at = Some(Instant::now());
+                self.blocked.retain(|(id, ..)| *id != plugin);
+                let mut state = runtime::lock(&self.state);
+                let name = state.catalog.plugins.iter().find(|p| p.id == plugin);
+                let name = name.map_or_else(|| plugin.clone(), |p| p.name.clone());
+                self.blocked.push((plugin, name, reason));
+                state.notify(blocked_notice(&self.blocked));
+            }
             HostEvent::Started(id) => {
+                self.refused.remove(&id);
+                settle_settings(&self.host, &self.state, &id);
                 let _ = self.runtime.send(Msg::PluginStarted(id));
             }
-            HostEvent::Command { plugin, command } => self.command(&plugin, command),
+            HostEvent::Command {
+                plugin,
+                origin,
+                withheld,
+                command,
+            } => {
+                if !self.refuses(&plugin, origin.as_ref(), withheld, &command) {
+                    self.command(&plugin, origin.as_ref(), command);
+                }
+            }
             HostEvent::InspectorCommand {
                 plugin,
+                origin,
+                withheld,
                 instance,
                 command,
-            } => self.inspector_command(&plugin, &instance, command),
+            } => {
+                if !self.refuses(&plugin, origin.as_ref(), withheld, &command) {
+                    self.inspector_command(&plugin, origin.as_ref(), &instance, command);
+                }
+            }
         }
     }
 
@@ -609,11 +837,46 @@ impl Worker {
                 source,
             }));
         }
-        runtime::lock(&self.state).catalog = Catalog { plugins };
+        let mut state = runtime::lock(&self.state);
+        state.forget_stopped(&plugins);
+        state.catalog = Catalog { plugins };
+        drop(state);
+        refresh_shared(&self.host, &self.state, None);
         self.redraw();
     }
 
-    fn command(&mut self, plugin: &str, command: Command) {
+    /// Whether a command would store settings from a copy that may not have
+    /// the plugin's, or from a process started (`withheld`) before the copy
+    /// was allowed them. It got empty ones, and storing what it makes of
+    /// them would lose the ones there are.
+    fn refuses(
+        &mut self,
+        plugin: &str,
+        origin: Option<&Origin>,
+        withheld: bool,
+        command: &Command,
+    ) -> bool {
+        let stores = matches!(
+            command,
+            Command::SetSettings { .. } | Command::SetGlobalSettings { .. }
+        );
+        if !stores || (!withheld && secrets::may_use(secrets::Owner::new(plugin, origin))) {
+            return false;
+        }
+        if self.refused.insert(plugin.to_owned()) {
+            self.log(
+                plugin,
+                "its settings are not stored until you let this copy use the keys' settings \
+                 and it has started again",
+            );
+        }
+        true
+    }
+
+    /// `origin` is that of the copy that sent the command: the settings and
+    /// secrets in what it sends are that copy's.
+    fn command(&mut self, plugin: &str, origin: Option<&Origin>, command: Command) {
+        let owner = secrets::Owner::new(plugin, origin);
         match command {
             Command::SetTitle {
                 context,
@@ -678,7 +941,7 @@ impl Worker {
                 {
                     return;
                 }
-                let image = match decode_image_data(format, data) {
+                let image = match deckly_draw::decode_plugin_image(format, data, SVG_SIZE) {
                     Ok(img) => key_image(img),
                     Err(e) => {
                         self.log(plugin, &format!("set_image: {e}"));
@@ -728,7 +991,7 @@ impl Worker {
             Command::ShowAlert { context } => self.mark(plugin, &context, Mark::Alert),
             Command::ShowOk { context } => self.mark(plugin, &context, Mark::Ok),
             Command::SetSettings { context, settings } => {
-                if let Some(instance) = self.store_settings(plugin, &context, settings) {
+                if let Some(instance) = self.store_settings(plugin, origin, &context, settings) {
                     self.host
                         .send_to_inspector(&context, instance.event("didReceiveSettings"));
                 }
@@ -742,11 +1005,14 @@ impl Worker {
                 }
             }
             Command::SetGlobalSettings { mut settings } => {
-                if let Err(e) = keep_global_secrets(&self.state, plugin, &mut settings) {
+                if let Err(e) = keep_global_secrets(&self.state, owner, &mut settings) {
                     self.log(plugin, &format!("a secret was not stored: {e}"));
                 }
-                self.save_global(plugin, &settings);
+                self.save_global(owner, &settings);
                 runtime::lock(&self.state).globals_version += 1;
+                if refresh_shared(&self.host, &self.state, Some(plugin)) {
+                    self.redraw();
+                }
                 (self.repaint)();
                 if self
                     .host
@@ -760,7 +1026,7 @@ impl Worker {
                 }
             }
             Command::GetGlobalSettings => {
-                let msg = protocol::did_receive_global_settings(&load_global(plugin));
+                let msg = protocol::did_receive_global_settings(&load_global(owner));
                 self.host.send(plugin, msg);
             }
             Command::OpenUrl { url } => self.open_url(plugin, &url),
@@ -852,11 +1118,18 @@ impl Worker {
         Ok(())
     }
 
-    fn inspector_command(&mut self, plugin: &str, instance: &Instance, command: Command) {
+    fn inspector_command(
+        &mut self,
+        plugin: &str,
+        origin: Option<&Origin>,
+        instance: &Instance,
+        command: Command,
+    ) {
+        let owner = secrets::Owner::new(plugin, origin);
         let context = &instance.context;
         match command {
             Command::SetSettings { settings, .. } => {
-                if let Some(updated) = self.store_settings(plugin, context, settings) {
+                if let Some(updated) = self.store_settings(plugin, origin, context, settings) {
                     self.host.send(plugin, updated.event("didReceiveSettings"));
                 }
             }
@@ -869,12 +1142,12 @@ impl Worker {
                 }
             }
             Command::SetGlobalSettings { settings } => {
-                self.save_global(plugin, &settings);
+                self.save_global(owner, &settings);
                 self.host
                     .send(plugin, protocol::did_receive_global_settings(&settings));
             }
             Command::GetGlobalSettings => {
-                let msg = protocol::did_receive_global_settings(&load_global(plugin));
+                let msg = protocol::did_receive_global_settings(&load_global(owner));
                 self.host.send_to_inspector(context, msg);
             }
             Command::OpenUrl { url } => self.open_url(plugin, &url),
@@ -932,7 +1205,13 @@ impl Worker {
 
     /// Saves new settings into the key's profile; returns the updated key
     /// as its plugin sees it.
-    fn store_settings(&self, plugin: &str, context: &str, mut settings: Value) -> Option<Instance> {
+    fn store_settings(
+        &self,
+        plugin: &str,
+        origin: Option<&Origin>,
+        context: &str,
+        mut settings: Value,
+    ) -> Option<Instance> {
         let s = runtime::lock(&self.state);
         let own = s.own_key(plugin, context)?;
         let form = s
@@ -946,7 +1225,7 @@ impl Worker {
         if let Some(form) = form.filter(|f| f.secrets().next().is_some())
             && let Err(e) = secrets::keep(
                 secrets::vault(),
-                plugin,
+                secrets::Owner::new(plugin, origin),
                 &form,
                 &own.settings,
                 &mut settings,
@@ -976,13 +1255,9 @@ impl Worker {
         Some(s.instance(context, &key))
     }
 
-    fn save_global(&self, plugin: &str, settings: &Value) {
-        // Not a valid plugin id: nowhere to keep them.
-        if global_settings_file(plugin).is_none() {
-            return;
-        }
-        if let Err(e) = store_global(plugin, settings) {
-            self.log(plugin, &format!("cannot save global settings: {e}"));
+    fn save_global(&self, owner: secrets::Owner<'_>, settings: &Value) {
+        if let Err(e) = store_global(owner, settings) {
+            self.log(owner.plugin, &format!("cannot save global settings: {e}"));
         }
     }
 
@@ -1073,19 +1348,19 @@ fn set_for_states<T: Clone>(slots: &mut [Option<T>], state: Option<usize>, value
 
 /// Takes the secrets out of global settings a Deckly plugin sent, keeping
 /// references in the file instead.
-fn keep_global_secrets(state: &Shared, plugin: &str, settings: &mut Value) -> Result<(), String> {
-    let form = runtime::lock(state)
-        .catalog
-        .plugins
-        .iter()
-        .find(|p| p.id == plugin)
-        .and_then(|p| p.form.clone());
+fn keep_global_secrets(
+    state: &Shared,
+    owner: secrets::Owner<'_>,
+    settings: &mut Value,
+) -> Result<(), String> {
+    let plugin = owner.plugin;
+    let form = global_form(state, plugin);
     match form.filter(|f| f.secrets().next().is_some()) {
         Some(form) => secrets::keep(
             secrets::vault(),
-            plugin,
+            owner,
             &form,
-            &load_global(plugin),
+            &load_global(owner),
             settings,
             &secrets::global_id,
         ),
@@ -1093,27 +1368,129 @@ fn keep_global_secrets(state: &Shared, plugin: &str, settings: &mut Value) -> Re
     }
 }
 
-/// Saves a plugin's global settings, as its plugin-wide form edits them.
-pub fn store_global(plugin: &str, settings: &Value) -> Result<(), String> {
-    let path = global_settings_file(plugin).ok_or("no configuration folder")?;
+/// Saves the global settings of a plugin's copy, as its plugin-wide form
+/// edits them; refused for a copy that may not use what the plugin saved.
+/// Written next to the old ones and swapped in, so a write that fails or is
+/// interrupted leaves those whole.
+pub fn store_global(owner: secrets::Owner<'_>, settings: &Value) -> Result<(), String> {
+    let path = global_settings_file(owner)?;
     let text = settings.to_string();
     if text.len() > MAX_GLOBAL_SETTINGS_BYTES {
         return Err("the settings are too large".into());
     }
-    path.parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|()| std::fs::write(&path, text))
+    let dir = path.parent().ok_or("no configuration folder")?;
+    std::fs::create_dir_all(dir)
+        .and_then(|()| tempfile::NamedTempFile::new_in(dir))
+        .and_then(|mut file| {
+            // The form saves on every edit. Write the entire temporary
+            // file before the atomic rename, without an fsync per keystroke.
+            std::io::Write::write_all(&mut file, text.as_bytes())?;
+            swap_in(file, &path)
+        })
         .map_err(|e| e.to_string())
 }
 
-fn global_settings_file(plugin: &str) -> Option<PathBuf> {
-    deckly_plugin_host::manifest::valid_uuid(plugin)
-        .then(|| store::config_dir().map(|d| d.join("plugin-data").join(format!("{plugin}.json"))))
-        .flatten()
+/// Held while a file with global settings is read or swapped: Windows does
+/// not replace a file that is open.
+static GLOBAL_FILES: RwLock<()> = RwLock::new(());
+
+/// Puts the written file in the place of the old one. Another program, such
+/// as a virus scanner, may have that open for a moment.
+fn swap_in(mut file: tempfile::NamedTempFile, path: &Path) -> std::io::Result<()> {
+    const TRIES: u32 = 20;
+    let _swapping = GLOBAL_FILES.write().unwrap_or_else(PoisonError::into_inner);
+    for _ in 1..TRIES {
+        match file.persist(path) {
+            Err(e) if cfg!(windows) && e.error.kind() == std::io::ErrorKind::PermissionDenied => {
+                file = e.file;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            done => return done.map(drop).map_err(|e| e.error),
+        }
+    }
+    file.persist(path).map(drop).map_err(|e| e.error)
 }
 
-pub fn load_global(plugin: &str) -> Value {
-    global_settings_file(plugin)
+/// The folder in the configuration folder that holds global settings.
+pub const GLOBALS_FOLDER: &str = "plugin-data";
+/// The folder in there for those with a scope, `<plugin id>.d/<scope>.json`.
+/// The suffixes keep names apart that differ only in a dot at the end,
+/// which Windows drops.
+const BY_ORIGIN: &str = "by-origin";
+
+/// Where the global settings of a plugin's copy are, or why the copy may
+/// not have any.
+fn global_settings_file(owner: secrets::Owner<'_>) -> Result<PathBuf, String> {
+    let scope = secrets::global_scope(owner)?;
+    global_settings_path(owner.plugin, scope)
+}
+
+fn global_settings_path(plugin: &str, scope: Option<String>) -> Result<PathBuf, String> {
+    let dir = store::config_dir()
+        .ok_or("no configuration folder")?
+        .join(GLOBALS_FOLDER);
+    Ok(match scope {
+        None => dir.join(format!("{plugin}.json")),
+        Some(scope) => dir
+            .join(BY_ORIGIN)
+            .join(format!("{plugin}.d"))
+            .join(format!("{scope}.json")),
+    })
+}
+
+/// Whether the plugin's copy from `origin` has global settings. If that
+/// cannot be told, it may have some.
+pub fn has_global(plugin: &str, origin: &Origin) -> bool {
+    secrets::kept_under(plugin, origin)
+        .and_then(|scope| global_settings_path(plugin, scope))
+        .map_or(true, |path| path.try_exists().unwrap_or(true))
+}
+
+/// Deletes the global settings of the plugin's copy from `origin`; those of
+/// other copies and the settings of its keys stay.
+pub fn forget_global(plugin: &str, origin: &Origin) -> Result<(), String> {
+    let path = global_settings_path(plugin, secrets::kept_under(plugin, origin)?)?;
+    match std::fs::remove_file(&path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("cannot delete {}: {e}", path.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Whether `name`, inside [`GLOBALS_FOLDER`], is a file Deckly keeps global
+/// settings in.
+pub fn is_global_settings_name(name: &str) -> bool {
+    use deckly_plugin_host::manifest::valid_uuid;
+    let Some(name) = name.strip_suffix(".json") else {
+        return false;
+    };
+    let mut parts = name.split('/');
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(id), None, None, None) => valid_uuid(id),
+        (Some(BY_ORIGIN), Some(folder), Some(scope), None) => {
+            folder.strip_suffix(".d").is_some_and(valid_uuid) && secrets::valid_scope(scope)
+        }
+        _ => false,
+    }
+}
+
+/// Whether there are global settings of a plugin (a valid id) under the
+/// name from before origins were told apart.
+pub fn has_older_global(plugin: &str) -> bool {
+    store::config_dir().is_some_and(|d| {
+        d.join(GLOBALS_FOLDER)
+            .join(format!("{plugin}.json"))
+            .is_file()
+    })
+}
+
+/// The global settings of a plugin's copy; none for one that may not use
+/// what the plugin saved.
+pub fn load_global(owner: secrets::Owner<'_>) -> Value {
+    let path = global_settings_file(owner);
+    let _reading = GLOBAL_FILES.read().unwrap_or_else(PoisonError::into_inner);
+    path.ok()
         .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.len() <= MAX_GLOBAL_SETTINGS_BYTES as u64))
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
@@ -1144,7 +1521,7 @@ pub fn decode_picture(path: &Path) -> Result<RgbaImage, String> {
     }
     std::fs::read(path)
         .map_err(|e| e.to_string())
-        .and_then(|bytes| render_svg(&bytes))
+        .and_then(|bytes| render_svg(&bytes, SVG_SIZE))
 }
 
 /// Decodes what a plugin sends with `setImage`: a data URL (PNG, JPEG, SVG;
@@ -1166,7 +1543,7 @@ pub fn decode_plugin_image(data: &str, dir: &Path) -> Result<RgbaImage, String> 
         percent_decode(payload)
     };
     if meta.starts_with("image/svg") {
-        render_svg(&bytes)
+        render_svg(&bytes, SVG_SIZE)
     } else {
         let img = image::load_from_memory(&bytes).map_err(|e| e.to_string())?;
         if img.width() > 2048 || img.height() > 2048 {
@@ -1174,58 +1551,6 @@ pub fn decode_plugin_image(data: &str, dir: &Path) -> Result<RgbaImage, String> 
         }
         Ok(img.into_rgba8())
     }
-}
-
-/// Decodes image bytes a Deckly plugin sent as a blob.
-fn decode_image_data(format: ImageFormat, data: Vec<u8>) -> Result<RgbaImage, String> {
-    match format {
-        ImageFormat::Svg => render_svg(&data),
-        ImageFormat::Rgba { width, height } => {
-            RgbaImage::from_raw(width, height, data).ok_or_else(|| "wrong raw image size".into())
-        }
-        ImageFormat::Png | ImageFormat::Jpeg => {
-            let kind = if format == ImageFormat::Png {
-                image::ImageFormat::Png
-            } else {
-                image::ImageFormat::Jpeg
-            };
-            let mut reader = image::ImageReader::with_format(std::io::Cursor::new(data), kind);
-            let mut limits = image::Limits::default();
-            limits.max_image_width = Some(2048);
-            limits.max_image_height = Some(2048);
-            limits.max_alloc = Some(64 * 1024 * 1024);
-            reader.limits(limits);
-            reader
-                .decode()
-                .map(|img| img.into_rgba8())
-                .map_err(|e| e.to_string())
-        }
-    }
-}
-
-fn render_svg(bytes: &[u8]) -> Result<RgbaImage, String> {
-    use resvg::{tiny_skia, usvg};
-    let options = usvg::Options {
-        fontdb: crate::fonts::system(),
-        ..Default::default()
-    };
-    let tree = usvg::Tree::from_data(bytes, &options).map_err(|e| e.to_string())?;
-    let size = IMAGE_SIZE;
-    let mut pixmap = tiny_skia::Pixmap::new(size, size).ok_or("cannot allocate image")?;
-    let s = tree.size();
-    let scale = (size as f32 / s.width()).min(size as f32 / s.height());
-    let (dx, dy) = (
-        (size as f32 - s.width() * scale) / 2.0,
-        (size as f32 - s.height() * scale) / 2.0,
-    );
-    let transform = tiny_skia::Transform::from_row(scale, 0.0, 0.0, scale, dx, dy);
-    resvg::render(&tree, transform, &mut pixmap.as_mut());
-    let mut img = RgbaImage::new(size, size);
-    for (dst, src) in img.pixels_mut().zip(pixmap.pixels()) {
-        let c = src.demultiply();
-        *dst = image::Rgba([c.red(), c.green(), c.blue(), c.alpha()]);
-    }
-    Ok(img)
 }
 
 fn base64(text: &str) -> Option<Vec<u8>> {
@@ -1274,6 +1599,301 @@ fn percent_decode(text: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_waits_only_for_settings_it_uses() {
+        let own: Form = serde_json::from_value(json!({"fields": [
+            {"kind": "text", "key": "address", "label": "Address", "required": true},
+            {"kind": "secret", "key": "password", "label": "Password", "required": true}
+        ]}))
+        .unwrap();
+        let shared = SharedSettings::new(&own, json!({}));
+        assert_eq!(
+            shared.missing_for(None, &json!({})),
+            ["Address", "Password"]
+        );
+        // A key with a connection of its own does not wait for the shared one.
+        let form: Form = serde_json::from_value(json!({"fields": [
+            {"kind": "choice", "key": "at", "label": "Connection", "default": "inherit",
+             "options": [
+                {"value": "inherit", "shared": ["address", "password"]},
+                {"value": "own", "label": "Another"}
+             ]}
+        ]}))
+        .unwrap();
+        assert_eq!(shared.missing_for(Some(&form), &json!({})).len(), 2);
+        assert!(
+            shared
+                .missing_for(Some(&form), &json!({"at": "own"}))
+                .is_empty()
+        );
+        // Filled in, the secret by its reference.
+        let filled =
+            json!({"address": "localhost", "password": {"deckly_secret": "global.password"}});
+        assert!(
+            SharedSettings::new(&own, filled)
+                .missing_for(None, &json!({}))
+                .is_empty()
+        );
+    }
+
+    /// Regression: the settings file was cut short first and written after,
+    /// so a full disk emptied it.
+    #[cfg(unix)]
+    #[test]
+    fn global_settings_survive_a_write_that_fails_halfway() {
+        // A file size limit fails the write as a full disk does; it is set
+        // for a process of its own.
+        let done = std::process::Command::new("sh")
+            .args(["-c", "trap '' XFSZ; ulimit -f 8; exec \"$@\"", "sh"])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", "plugins::tests::on_a_small_file_limit"])
+            .args(["--ignored", "--nocapture"])
+            .env("DECKLY_SMALL_FILE_LIMIT", "1")
+            // Not inherited: when this output goes to a file that is over
+            // the limit already, the other process could not write there.
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "{done:?}");
+    }
+
+    #[test]
+    #[ignore = "run by another test, with a file size limit"]
+    fn on_a_small_file_limit() {
+        if std::env::var_os("DECKLY_SMALL_FILE_LIMIT").is_none() {
+            return;
+        }
+        let plugin = secrets::Owner::new("com.example.halfway", Some(&Origin::Manual));
+        let old = json!({"city": "Vilnius"});
+        store_global(plugin, &old).unwrap();
+        let large = json!({"city": "x".repeat(64 * 1024)});
+        store_global(plugin, &large).unwrap_err();
+        assert_eq!(load_global(plugin), old);
+    }
+
+    /// Regression: on Windows, settings that something else in Deckly was
+    /// reading at that moment could not be replaced.
+    #[test]
+    fn settings_are_saved_while_they_are_read() {
+        let plugin = secrets::Owner::new("com.example.busy", Some(&Origin::Manual));
+        store_global(plugin, &json!({"n": 0})).unwrap();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| {
+                    while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                        assert!(load_global(plugin)["n"].is_number());
+                    }
+                });
+            }
+            let saved = (1..=200).try_for_each(|n| store_global(plugin, &json!({"n": n})));
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            saved.unwrap();
+        });
+        assert_eq!(load_global(plugin), json!({"n": 200}));
+    }
+
+    /// Regression: global settings were kept by plugin id alone, so a copy
+    /// from elsewhere read the tokens another had saved and could replace
+    /// them, and so it was with the settings of keys.
+    #[test]
+    fn a_copy_from_elsewhere_neither_reads_nor_replaces_what_a_plugin_saved() {
+        let plugin = "com.example.globals";
+        let root = store::config_dir().unwrap().join("globals-test");
+        let (tx, _events) = std::sync::mpsc::channel();
+        let host = Host::start(
+            deckly_plugin_host::Config {
+                plugins_dir: root.join("plugins"),
+                logs_dir: root.join("logs"),
+                web_helper: None,
+                node: None,
+                wine: None,
+                runtimes_dir: root.join("runtimes"),
+                provenance_dir: root.join("installs"),
+                guard: None,
+                app: deckly_plugin_host::AppInfo {
+                    language: "en".into(),
+                    platform_version: String::new(),
+                    font: String::new(),
+                },
+                dev: None,
+                revoked: None,
+            },
+            tx,
+        )
+        .unwrap();
+        let mut state = State::new(vec![], deckly_core::Settings::default());
+        let action = CatalogAction {
+            uuid: format!("{plugin}.a"),
+            name: "A".into(),
+            tooltip: String::new(),
+            icon: None,
+            states: vec![],
+            automatic_states: true,
+            has_inspector: false,
+            visible: true,
+            in_multi_actions: true,
+            in_key_logic: true,
+            form: None,
+        };
+        state.catalog.plugins.push(Arc::new(CatalogPlugin {
+            id: plugin.into(),
+            name: plugin.into(),
+            version: String::new(),
+            author: String::new(),
+            category: String::new(),
+            category_icon: None,
+            icon: None,
+            actions: vec![action],
+            status: Status::Running,
+            dir: PathBuf::new(),
+            official_only: false,
+            form: None,
+            dev_source: None,
+            source: 0,
+        }));
+        let mut profile = deckly_core::Profile::new("Globals", DeviceKind::Mk2);
+        let key = context(&profile.pages[0].id, 0);
+        profile.pages[0]
+            .keys
+            .insert(0, KeyConfig::new(format!("{plugin}.a"), json!({})));
+        state.profiles.push(profile);
+        let (runtime, _msgs) = std::sync::mpsc::channel();
+        let mut worker = Worker {
+            state: Arc::new(std::sync::Mutex::new(state)),
+            runtime,
+            host,
+            repaint: Arc::new(|| {}),
+            face_icons: HashMap::new(),
+            refused: HashSet::new(),
+            blocked: Vec::new(),
+            blocked_at: None,
+        };
+        let key_settings = |w: &Worker| {
+            let s = runtime::lock(&w.state);
+            s.key_at(&key).unwrap().settings
+        };
+        // `withheld`: from a process started without settings.
+        let save = |w: &mut Worker, origin: &Origin, withheld: bool, token: &str| {
+            let settings = json!({"token": token});
+            let command = Command::SetGlobalSettings {
+                settings: settings.clone(),
+            };
+            let sent = |command| HostEvent::Command {
+                plugin: plugin.into(),
+                origin: Some(origin.clone()),
+                withheld,
+                command,
+            };
+            w.handle(sent(command));
+            let command = Command::SetSettings {
+                context: key.clone(),
+                settings: settings.clone(),
+            };
+            w.handle(sent(command));
+            // And from its settings page.
+            let instance = {
+                let s = runtime::lock(&w.state);
+                s.instance(&key, &s.key_at(&key).unwrap())
+            };
+            w.handle(HostEvent::InspectorCommand {
+                plugin: plugin.into(),
+                origin: Some(origin.clone()),
+                withheld,
+                instance,
+                command: Command::SetGlobalSettings { settings },
+            });
+        };
+        let acme = Origin::marketplace("acme").unwrap();
+        let old = secrets::Owner::new(plugin, Some(&Origin::Manual));
+        let new = secrets::Owner::new(plugin, Some(&acme));
+
+        // The copy that was there before goes on with the file from before.
+        store_global(old, &json!({"token": "before"})).unwrap();
+        assert!(has_older_global(plugin));
+        save(&mut worker, &Origin::Manual, false, "old");
+        assert_eq!(load_global(old), json!({"token": "old"}));
+        assert_eq!(key_settings(&worker), json!({"token": "old"}));
+
+        assert_eq!(load_global(new), json!({}));
+        save(&mut worker, &acme, true, "new");
+        assert_eq!(load_global(old), json!({"token": "old"}));
+        assert_eq!(key_settings(&worker), json!({"token": "old"}));
+
+        // Allowed, it starts without global settings; the other copy's are
+        // there when that one comes back.
+        secrets::allow(new).unwrap();
+        assert_eq!(load_global(new), json!({}));
+        assert_eq!(load_global(old), json!({}));
+        // Until it restarts, it still works with the empty settings it got.
+        save(&mut worker, &acme, true, "too soon");
+        assert_eq!(load_global(new), json!({}));
+        assert_eq!(key_settings(&worker), json!({"token": "old"}));
+        save(&mut worker, &acme, false, "new");
+        assert_eq!(load_global(new), json!({"token": "new"}));
+        assert_eq!(key_settings(&worker), json!({"token": "new"}));
+        // What the first copy sent before it was replaced comes too late.
+        save(&mut worker, &Origin::Manual, false, "late");
+        assert_eq!(key_settings(&worker), json!({"token": "new"}));
+        // The same when that copy comes back.
+        secrets::allow(old).unwrap();
+        save(&mut worker, &Origin::Manual, true, "too soon");
+        assert_eq!(load_global(old), json!({"token": "old"}));
+        assert_eq!(key_settings(&worker), json!({"token": "new"}));
+        worker.host.shutdown();
+    }
+
+    #[test]
+    fn only_files_of_global_settings_are_taken_from_a_backup() {
+        for good in [
+            "com.example.a.json",
+            "by-origin/com.example.a.d/marketplace.acme.json",
+            "by-origin/com.example.a.d/development.json",
+        ] {
+            assert!(is_global_settings_name(good), "{good}");
+        }
+        for bad in [
+            "com.example.a.txt",
+            "x/com.example.a.json",
+            "by-origin/com.example.a.json",
+            "by-origin/com.example.a/manual.json",
+            "by-origin/../manual.json",
+            "by-origin/com.example.a.d/other.json",
+            "by-origin/com.example.a.d/manual/x.json",
+        ] {
+            assert!(!is_global_settings_name(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_notice_names_every_revoked_plugin_up_to_a_limit() {
+        let blocked = |n: usize| -> Vec<_> {
+            let one = |n| {
+                (
+                    format!("com.example.p{n}"),
+                    format!("P{n}"),
+                    "It is bad".into(),
+                )
+            };
+            (1..=n).map(one).collect()
+        };
+        let one = blocked_notice(&blocked(1));
+        assert!(one.starts_with("P1 was stopped: its version was revoked (It is bad)."));
+        let two = blocked_notice(&blocked(2));
+        assert!(two.starts_with("2 plugins were stopped"), "{two}");
+        assert!(
+            two.contains("P1 (It is bad), P2 (It is bad). Their keys"),
+            "{two}"
+        );
+        let many = blocked_notice(&blocked(1000));
+        assert!(many.contains("P5 (It is bad) and 995 more."), "{many}");
+        assert!(!many.contains("P6"), "{many}");
+        // However long the texts are.
+        let long: Vec<_> = (0..1000)
+            .map(|n| (n.to_string(), "ä".repeat(500), "ö".repeat(500)))
+            .collect();
+        assert!(blocked_notice(&long).chars().count() < 1000);
+    }
 
     #[test]
     fn contexts_round_trip() {
@@ -1388,7 +2008,7 @@ mod tests {
         let svg = "data:image/svg+xml;charset=utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' \
                    width='72' height='72'%3E%3Crect width='72' height='72' fill='%23ff0000'/%3E%3C/svg%3E";
         let img = decode_plugin_image(svg, dir).unwrap();
-        assert_eq!(img.dimensions(), (IMAGE_SIZE, IMAGE_SIZE));
+        assert_eq!(img.dimensions(), (SVG_SIZE, SVG_SIZE));
         assert_eq!(img.get_pixel(70, 70).0, [255, 0, 0, 255]);
         // A 1x1 green PNG in base64.
         let mut png = Vec::new();
@@ -1428,44 +2048,6 @@ mod tests {
         assert_eq!(base64("aGVsbG8=").unwrap(), b"hello");
         assert_eq!(base64("aGVs\nbG8").unwrap(), b"hello");
         assert_eq!(percent_decode("a%20b%zz"), b"a b%zz");
-    }
-
-    #[test]
-    fn image_blobs_decode_by_their_format() {
-        let rgba = decode_image_data(
-            ImageFormat::Rgba {
-                width: 2,
-                height: 1,
-            },
-            vec![9; 8],
-        )
-        .unwrap();
-        assert_eq!(rgba.dimensions(), (2, 1));
-        assert!(
-            decode_image_data(
-                ImageFormat::Rgba {
-                    width: 2,
-                    height: 2
-                },
-                vec![9; 8]
-            )
-            .is_err()
-        );
-        let mut png = Vec::new();
-        RgbaImage::from_pixel(3, 4, image::Rgba([1, 2, 3, 255]))
-            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-            .unwrap();
-        assert_eq!(
-            decode_image_data(ImageFormat::Png, png.clone())
-                .unwrap()
-                .dimensions(),
-            (3, 4)
-        );
-        // Bytes that do not match the format are an error, not a crash.
-        assert!(decode_image_data(ImageFormat::Jpeg, png).is_err());
-        assert!(decode_image_data(ImageFormat::Png, b"junk".to_vec()).is_err());
-        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 4 4"><rect width="4" height="4" fill="red"/></svg>"#;
-        assert!(decode_image_data(ImageFormat::Svg, svg.to_vec()).is_ok());
     }
 
     #[test]

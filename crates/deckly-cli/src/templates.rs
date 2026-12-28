@@ -48,6 +48,10 @@ pub fn files(a: &Answers, year: i32) -> Vec<File> {
             text: render(include_str!("../templates/common/README.md")),
         },
         File {
+            path: "docs/development.md",
+            text: render(include_str!("../templates/common/development.md")),
+        },
+        File {
             path: "AGENTS.md",
             text: render(include_str!("../templates/common/AGENTS.md")),
         },
@@ -261,7 +265,7 @@ mod tests {
         let get = |p: &str| &files.iter().find(|f| f.path == p).unwrap().text;
         assert!(get("Cargo.toml").contains(r#"authors = ["Ada \\ Lovelace"]"#));
         assert!(get("Cargo.toml").contains(r#"license = "MIT OR Apache-2.0""#));
-        assert!(get("Cargo.toml").contains(r#"deckly-sdk = "0.0.2""#));
+        assert!(get("Cargo.toml").contains(r#"deckly-sdk = "0.0.4""#));
         assert!(
             get("src/main.rs")
                 .contains(r#"plugin!("com.ada.clock", "Ada's \"Clock\"", [Counter])"#)
@@ -292,6 +296,26 @@ mod tests {
         assert!(cargo.contains(r#"{ git = "https://example.com/deckly", branch = "dev" }"#));
         assert!(!cargo.contains("license ="));
         assert!(cargo.contains("\n[workspace]\n"));
+    }
+
+    /// A Windows checkout must not turn the embedded templates into CRLF:
+    /// `.gitattributes` keeps `crates/deckly-cli/templates/**` LF.
+    #[test]
+    fn templates_have_lf_line_endings() {
+        for example in Example::ALL {
+            for ci in [true, false] {
+                let mut a = answers();
+                a.example = example;
+                a.ci = ci;
+                for file in files(&a, 2026) {
+                    assert!(
+                        !file.text.contains('\r'),
+                        "{} has CRLF line endings; check .gitattributes",
+                        file.path
+                    );
+                }
+            }
+        }
     }
 
     #[test]

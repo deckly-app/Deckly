@@ -48,6 +48,18 @@ Planned features, chosen by the project owner on 2026-11-02.
 - [ ] Play Audio
 - [ ] Soundboard
 
+## Plugins
+
+- [x] Publish the SDK, protocol, draw and cli crates, then let Weather use the
+      SDK from crates.io again.
+      Done on 2026-12-27: SDK and CLI 0.0.3, protocol 0.0.2, draw 0.0.1.
+- [x] A plugin's banner is cut at the top and bottom on its Marketplace page.
+      Done: the page shows the whole banner, up to 320 points high.
+- [x] Shorten and restyle the warning that another copy of a plugin may not
+      use the saved settings. Chosen by the project owner on 2026-12-27.
+      Done: the plugin's settings window asks one question instead, with
+      **Allow** and **Not Now**; the details are under **More**.
+
 ## Input and editing
 
 Chosen by the project owner on 2026-11-14.
@@ -191,7 +203,13 @@ A static registry, with no server or accounts. Built together with the SDK
       checked by CI; a signed index is published on GitHub Pages.
 - [ ] Browse, search, install and update from the Plugins tab, using the
       existing install path.
-- [ ] `deckly://install/<id>` links for one-click install from a website.
+- [x] `deckly://install/<id>` links: a README's "Install in Deckly" button leads
+      to the plugin's web page, which opens it in Deckly. Install is pressed
+      there, never by the link.
+- [ ] Take files dropped on the window on Wayland. winit 0.30 does not, and
+      compositors such as Hyprland tell only a program's first data device about
+      them, which is the clipboard's (smithay-clipboard). So both have to come
+      from one place, or from a newer winit.
 - [ ] An install dialog showing the plugin's author and source. Plugins run with
       the user's rights, so "verified" means reviewed, not safe.
 - [ ] Deckly's own plugins in Rust, so the catalog does not start empty: audio

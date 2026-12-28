@@ -11,7 +11,10 @@
 //! user asks for the window. macOS needs the event loop for its tray, so
 //! there the first window starts hidden.
 
-use crate::os::instance::Instance;
+#[cfg(target_os = "macos")]
+use crate::link::Link;
+use crate::os::activation::Raiser;
+use crate::os::instance::{Instance, Start};
 use crate::os::main_thread;
 use crate::os::tray::{self, Command};
 use crate::runtime::{self, Msg, Shared};
@@ -54,6 +57,7 @@ struct Wake {
     window: Arc<Mutex<Option<egui::Context>>>,
     /// With no window open, `main` waits on the main thread.
     main: main_thread::Waker,
+    raiser: Raiser,
 }
 
 impl Wake {
@@ -70,21 +74,28 @@ impl Wake {
     fn send(&self, command: Command) {
         let _ = self.commands.send(command);
         match self.window() {
-            Some(window) => window.request_repaint(),
+            Some(window) => crate::marketplace::wake(&window),
             None => self.main.wake(),
         }
     }
 
+    /// The program was started again, or this is the first start and it
+    /// brought a link.
+    fn started(&self, start: Start) {
+        self.raiser.raise(start.activation);
+        self.send(start.link.map_or(Command::Show, Command::Link));
+    }
+
     fn repaint(&self) {
         if let Some(window) = self.window() {
-            window.request_repaint();
+            crate::marketplace::wake(&window);
         }
     }
 
     /// With no window open, `main` is the one to update the tray menu.
     fn changed(&self) {
         match self.window() {
-            Some(window) => window.request_repaint(),
+            Some(window) => crate::marketplace::wake(&window),
             None => {
                 let _ = self.commands.send(Command::Refresh);
                 self.main.wake();
@@ -111,6 +122,8 @@ pub struct Background {
     reopens_window: bool,
     /// Update checks and downloads; outlives each window.
     pub updater: Updater,
+    /// Finds, installs and updates plugins; outlives each window too.
+    pub plugin_manager: crate::marketplace::Manager,
     /// The window is closing to come back later, not to quit.
     closing_to_tray: Cell<bool>,
 }
@@ -152,6 +165,7 @@ impl Background {
             commands: commands_tx,
             window: Arc::default(),
             main: main_thread::Waker::for_this_thread(),
+            raiser: Raiser::default(),
         };
         let state: Shared = Arc::new(Mutex::new(state));
         // What the runtime reports can change the tray menu, so it reaches a
@@ -171,7 +185,8 @@ impl Background {
                 }
             })
         };
-        let (host, host_events) = start_host();
+        let marketplace = crate::marketplace::source();
+        let (host, host_events) = start_host(marketplace.clone());
         if host.is_none() {
             runtime::lock(&state).notify("Plugins could not be started");
         }
@@ -179,7 +194,7 @@ impl Background {
             let wake = wake.clone();
             let host = host.clone();
             instance.listen(
-                move || wake.send(Command::Show),
+                move |start| wake.started(start),
                 move |control| {
                     let host = host.as_ref().ok_or("plugins could not be started")?;
                     match control {
@@ -192,6 +207,7 @@ impl Background {
                 },
             );
         }
+        let repaint_updates = repaint.clone();
         let runtime = runtime::start(state.clone(), repaint, host.clone());
         let updater = Updater::new(store::config_dir(), {
             let wake = wake.clone();
@@ -201,6 +217,15 @@ impl Background {
             let state = state.clone();
             updater.start_daily(move || runtime::lock(&state).settings.check_updates);
         }
+        let plugin_updates =
+            crate::marketplace::Updates::new(marketplace, state.clone(), repaint_updates);
+        plugin_updates.start();
+        let plugin_manager = crate::marketplace::Manager::new(
+            host.clone(),
+            state.clone(),
+            plugin_updates,
+            plugin_repaint.clone(),
+        );
         if let (Some(host), Some(events)) = (&host, host_events) {
             plugins::start(
                 state.clone(),
@@ -222,13 +247,15 @@ impl Background {
             reopens_window: REOPENS_WINDOW,
             closing_to_tray: Cell::new(false),
             updater,
+            plugin_manager,
         })
     }
 
     /// Connects a new window. Returns whether a tray can keep Deckly running
     /// once that window is closed.
-    pub fn attach(&self, ctx: &egui::Context) -> bool {
-        self.wake.set_window(Some(ctx.clone()));
+    pub fn attach(&self, cc: &eframe::CreationContext<'_>) -> bool {
+        self.wake.set_window(Some(cc.egui_ctx.clone()));
+        self.wake.raiser.attach(cc);
         self.start_tray()
     }
 
@@ -297,8 +324,33 @@ impl Background {
         }
     }
 
+    /// Call before the window is gone.
     pub fn detach(&self) {
+        self.wake.raiser.detach();
         self.wake.set_window(None);
+    }
+
+    /// What this process was started with.
+    pub fn started(&self, start: Start) {
+        if start.link.is_some() {
+            self.wake.started(start);
+        } else {
+            self.wake.raiser.raise(start.activation);
+        }
+    }
+
+    /// Opens a link that the system brings while Deckly runs.
+    #[cfg(target_os = "macos")]
+    pub fn link_opener(&self) -> impl Fn(Link) + Send + Sync + 'static {
+        let wake = Mutex::new(self.wake.clone());
+        move |link| {
+            let wake = wake.lock().unwrap_or_else(|p| p.into_inner());
+            wake.send(Command::Link(link));
+        }
+    }
+
+    pub fn raiser(&self) -> &Raiser {
+        &self.wake.raiser
     }
 
     pub fn send(&self, command: Command) {
@@ -360,8 +412,8 @@ impl Background {
             self.refresh_tray();
             match main_thread::recv(&self.commands) {
                 Ok(Command::Show) => return true,
-                Ok(Command::Preferences) => {
-                    self.send(Command::Preferences);
+                Ok(command @ (Command::Preferences | Command::Link(_))) => {
+                    self.send(command);
                     return true;
                 }
                 Ok(Command::Profile { serial, id }) => self.switch_profile(&serial, id),
@@ -388,11 +440,18 @@ impl Background {
     #[cfg(test)]
     pub fn idle(reopens_window: bool) -> Rc<Self> {
         let (commands_tx, commands) = channel();
+        let state: Shared = Arc::new(Mutex::new(runtime::State::new(
+            Vec::new(),
+            Default::default(),
+        )));
         Rc::new(Self {
-            state: Arc::new(Mutex::new(runtime::State::new(
-                Vec::new(),
-                Default::default(),
-            ))),
+            plugin_manager: crate::marketplace::Manager::new(
+                None,
+                state.clone(),
+                crate::marketplace::Updates::new(None, state.clone(), Arc::new(|| {})),
+                Arc::new(|| {}),
+            ),
+            state,
             runtime: channel().0,
             host: None,
             hidden: Arc::default(),
@@ -400,6 +459,7 @@ impl Background {
                 commands: commands_tx,
                 window: Arc::default(),
                 main: main_thread::Waker::for_this_thread(),
+                raiser: Raiser::default(),
             },
             commands,
             tray: OnceCell::new(),
@@ -412,8 +472,11 @@ impl Background {
 }
 
 /// Starts the plugin host; plugins live in the config folder and run with
-/// the `deckly-web` helper installed next to Deckly.
-fn start_host() -> (
+/// the `deckly-web` helper installed next to Deckly. Those that the
+/// Marketplace revoked do not.
+fn start_host(
+    marketplace: Option<crate::marketplace::Source>,
+) -> (
     Option<Host>,
     Option<Receiver<deckly_plugin_host::HostEvent>>,
 ) {
@@ -436,6 +499,11 @@ fn start_host() -> (
         wine: std::env::var_os("DECKLY_WINE").map(PathBuf::from),
         guard: std::env::current_exe().ok(),
         runtimes_dir: dir.join("runtimes"),
+        provenance_dir: dir.join("plugin-installs"),
+        revoked: marketplace.clone().map(|m| {
+            let revoked: Box<dyn FnOnce() -> _ + Send> = Box::new(move || m.revoked());
+            revoked
+        }),
         dev: Some(deckly_plugin_host::DevConfig {
             links: dir.join(deckly_plugin_host::proto::dev::LINKS_FILE),
             run_dir: dir.join("dev-run"),
@@ -451,11 +519,20 @@ fn start_host() -> (
         },
     };
     let (tx, rx) = channel();
-    match Host::start(config, tx) {
+    // Only the copy whose origin may use what the plugin saved gets settings.
+    let gate = std::sync::Arc::new(|plugin: &str, origin: &deckly_plugin_host::Origin| {
+        crate::secrets::may_use(crate::secrets::Owner::new(plugin, Some(origin)))
+    });
+    match Host::start_gated(config, tx, gate) {
         Ok(host) => {
-            // Deckly plugins get their secrets back in place of references.
-            host.set_settings_filter(std::sync::Arc::new(|plugin, settings| {
-                crate::secrets::reveal(crate::secrets::vault(), plugin, settings);
+            if let Some(marketplace) = marketplace {
+                marketplace.protect(&host);
+            }
+            // A Deckly plugin's settings also get its own secrets back in
+            // place of references.
+            host.set_settings_filter(std::sync::Arc::new(|plugin, origin, settings| {
+                let owner = crate::secrets::Owner::new(plugin, Some(origin));
+                crate::secrets::send(crate::secrets::vault(), owner, settings);
             }));
             crate::secrets::init();
             (Some(host), Some(rx))
@@ -496,6 +573,32 @@ mod tests {
         background.send(Command::Preferences);
         assert!(background.wait_for_window());
         assert_eq!(background.next_command(), Some(Command::Preferences));
+    }
+
+    #[test]
+    fn a_link_waits_for_the_new_window() {
+        let background = Background::idle(true);
+        background.set_closing_to_tray(true);
+        let link = crate::link::Link::Plugin("com.example.a".into());
+        background.wake.started(Start {
+            link: Some(link.clone()),
+            ..Default::default()
+        });
+        assert!(background.wait_for_window());
+        assert_eq!(background.next_command(), Some(Command::Link(link)));
+    }
+
+    #[test]
+    fn only_a_link_is_a_command_at_the_first_start() {
+        let background = Background::idle(true);
+        background.started(Start::default());
+        assert_eq!(background.next_command(), None);
+        background.started(Start {
+            link: Some(crate::link::Link::Bad),
+            ..Default::default()
+        });
+        let bad = Command::Link(crate::link::Link::Bad);
+        assert_eq!(background.next_command(), Some(bad));
     }
 
     #[test]
