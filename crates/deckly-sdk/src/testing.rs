@@ -87,10 +87,13 @@ impl Harness {
                     match &m.message {
                         PluginMessage::GetGlobalSettings => {
                             let settings = lock(&globals).clone();
-                            if let Some(w) = lock(&input).as_mut() {
-                                let _ = w.write_message(&HostMessage::GlobalSettings { settings });
+                            let mut input = lock(&input);
+                            let Some(w) = input.as_mut() else { break };
+                            if w.write_message(&HostMessage::GlobalSettings { settings })
+                                .is_err()
+                            {
+                                break;
                             }
-                            continue;
                         }
                         PluginMessage::SetGlobalSettings { settings } => {
                             lock(&globals).clone_from(settings);
@@ -133,6 +136,12 @@ impl Harness {
             "the plugin answered hello with {:?}",
             ready.message
         );
+        // The SDK requests globals immediately after Ready. Queue the reply
+        // before a test can show a key or overwrite the initial settings.
+        let request = harness
+            .recv(Duration::from_secs(10))
+            .expect("initial global settings request");
+        assert!(matches!(request.message, PluginMessage::GetGlobalSettings));
         harness.ready = Some(ready.message);
         harness
     }

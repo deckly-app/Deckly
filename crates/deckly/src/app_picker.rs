@@ -244,7 +244,7 @@ impl Picker {
                 ui.label(RichText::new(error).color(WARNING));
             } else if self.matches.is_empty() {
                 ui.label(if self.query.trim().is_empty() {
-                    "No applications found. You can choose a file in the Open action."
+                    "No applications found. You can choose a file instead."
                 } else {
                     "No matching applications. Try another name."
                 });

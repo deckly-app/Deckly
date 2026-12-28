@@ -111,6 +111,13 @@ pub(in crate::os) fn identify(window: HWND) -> Vec<String> {
     names
 }
 
+/// The app id of a packaged process, by which Microsoft Store apps are known.
+pub(in crate::os) fn app_id(pid: u32) -> Option<String> {
+    // SAFETY: as in `identify`; the guard closes the handle.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) };
+    process_app_id(&Process(process.ok()?))
+}
+
 struct Process(HANDLE);
 
 impl Drop for Process {
