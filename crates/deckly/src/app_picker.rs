@@ -61,14 +61,16 @@ impl Picker {
     }
 
     fn filter(&mut self) {
-        let query = self.query.to_lowercase();
-        self.matches = self
+        let mut ranked: Vec<(u8, usize)> = self
             .catalog
             .applications
             .iter()
             .enumerate()
-            .filter_map(|(index, app)| app.matches(&query).then_some(index))
+            .filter_map(|(index, app)| Some((app.rank(&self.query)?, index)))
             .collect();
+        // Equally good ones stay in the catalog's order, by name.
+        ranked.sort_unstable();
+        self.matches = ranked.into_iter().map(|(_, index)| index).collect();
         self.selected = 0;
         self.reset_scroll = true;
     }
@@ -435,6 +437,54 @@ mod tests {
             frame(&ctx, &mut picker, vec![key_event(egui::Key::Escape)]),
             Selection::Cancelled
         ));
+    }
+
+    /// "dis" once put btop++ first, for the "disks" in its description.
+    #[test]
+    fn names_come_before_descriptions_in_the_results() {
+        let mut picker = ready();
+        picker.catalog.applications = [
+            ("btop++", "shows memory, disks and network"),
+            ("Discord", ""),
+            ("Displays Settings", ""),
+            ("Equibop", "a Discord client"),
+            ("GNOME Disks", ""),
+            ("Redist", ""),
+        ]
+        .map(|(name, keywords)| Application {
+            name: name.into(),
+            target: format!("/apps/{name}.desktop"),
+            process: String::new(),
+            detail: String::new(),
+            keywords: keywords.into(),
+            icon: String::new(),
+        })
+        .into();
+        let mut found = |query: &str| -> Vec<String> {
+            picker.query = query.into();
+            picker.filter();
+            let apps = &picker.catalog.applications;
+            picker
+                .matches
+                .iter()
+                .map(|&i| apps[i].name.clone())
+                .collect()
+        };
+        assert_eq!(
+            found("Dis"),
+            [
+                "Discord",
+                "Displays Settings",
+                "GNOME Disks",
+                "Redist",
+                "btop++",
+                "Equibop"
+            ]
+        );
+        assert_eq!(found("discord "), ["Discord", "Equibop"]);
+        // Nothing typed: everything, in the catalog's order.
+        assert_eq!(found(" ").first().map(String::as_str), Some("btop++"));
+        assert_eq!(found("").len(), 6);
     }
 
     #[test]
