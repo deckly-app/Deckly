@@ -1,7 +1,6 @@
 # After it is published
 
-> This describes Deckly's Marketplace window as it is in the source code now.
-> Deckly 0.0.6 does not have it, and there is no public catalog yet.
+> The Marketplace needs Deckly 0.0.7 or newer.
 
 ## What users see
 
@@ -12,7 +11,9 @@
   account, and that a review can miss things.
 - **Your texts**: description, access, paid services and release notes.
 - **A web page** at `https://deckly-app.github.io/marketplace/plugins/<plugin id>/`
-  with your picture and the summary. It opens the plugin in Deckly.
+  with your pictures and texts, and a card on the
+  [Marketplace website](https://deckly-app.github.io/marketplace/). Both come
+  with the catalog; you do nothing for them.
 
 ## Change the button in your README
 

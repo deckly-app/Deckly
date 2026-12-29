@@ -14,7 +14,7 @@ The product name is written `Deckly` in user-facing text; crates, binaries, and 
 
 ## 2. Core requirements
 
-- Write all first-party application, device-protocol, plugin-host, CLI, build, and test code in Rust. Do not add JavaScript, TypeScript, Python, C, or C++ application code, Electron, or a webview to the main application UI.
+- Write all first-party application, device-protocol, plugin-host, CLI, build, and test code in Rust. Do not add JavaScript, TypeScript, Python, C, or C++ application code, Electron, or a webview to the main application UI. The one exception is the Marketplace website in `deckly-app/marketplace`: it may use web languages in the browser, while its pages are generated in Rust.
 - Use egui for UI, eframe for the native shell, and wgpu as the renderer. Use the framework renderer; avoid custom low-level wgpu code unless a measured requirement calls for it.
 - Prefer pure-Rust dependencies and keep the tree small. Use OS libraries or FFI only for device access or desktop integration (HID, input injection, tray, autostart); isolate that code in small platform modules and explain why it is needed.
 - Windows, Linux, and macOS are first-class. Keep shared logic portable. Do not silently make a feature Windows-only; a platform that lacks a feature returns a clear "unsupported" error. "Unsupported" is allowed only when the operating system itself offers no way to do it, not when another approach is just more work or untested; the task report names what the OS lacks.
