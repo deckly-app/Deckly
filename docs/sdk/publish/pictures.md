@@ -87,7 +87,7 @@ There are two, and a plugin has one of them:
 | Button | For | Leads to |
 | --- | --- | --- |
 | **Download for Deckly** | A plugin that is not in the Marketplace | The `.decklyPlugin` file of your GitHub release |
-| **Install in Deckly** | A plugin that is in the Marketplace | The plugin's web page, which opens it in Deckly |
+| **Install in Deckly** | A plugin that is in the Marketplace | A web page that opens the plugin in Deckly |
 
 Start with **Download for Deckly**, once the first release is there. Copy
 the file's address from the Releases page. Its name has the version in it, so
@@ -105,11 +105,13 @@ When the plugin is in the Marketplace, put this in its place. It never changes
 again:
 
 ```markdown
-[![Install in Deckly](https://deckly-app.github.io/marketplace/buttons/install-in-deckly.svg)](https://deckly-app.github.io/marketplace/plugins/PLUGIN-ID/)
+[![Install in Deckly](https://deckly-app.github.io/marketplace/buttons/install-in-deckly.svg)](https://deckly-app.github.io/marketplace/install/PLUGIN-ID/)
 ```
 
-You make no web page: every listed plugin gets one, and it has this line ready
-to copy. The page opens the plugin in Deckly, where the user presses Install.
+You make no web page. Every listed plugin has one at
+`https://deckly-app.github.io/marketplace/plugins/PLUGIN-ID/`, with this line
+ready to copy. The button opens the plugin in Deckly, where the user presses
+Install.
 Never use this button for a plugin that is not listed; its page does not exist.
 
 > The pictures and pages are not online yet, and Deckly 0.0.6 does not open
