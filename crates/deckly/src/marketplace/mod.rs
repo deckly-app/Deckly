@@ -310,6 +310,8 @@ struct Window {
     focus_back: bool,
     /// A web address to open.
     link: Option<String>,
+    /// When the address of the shown plugin was copied, in the time of egui.
+    copied: Option<f64>,
     /// The user closed the window.
     closed: bool,
     /// From when on it may have any size.
@@ -369,6 +371,7 @@ impl Window {
             focus_search: false,
             focus_back: false,
             link: None,
+            copied: None,
             closed: false,
             flexible: None,
         };
@@ -719,6 +722,7 @@ impl Window {
         self.pictures.clear();
         self.enlarged = None;
         self.details = None;
+        self.copied = None;
     }
 
     fn show_category(&mut self, category: Option<String>) {

@@ -17,6 +17,12 @@ use std::time::Duration;
 /// Deckly like the production root, and nothing that is downloaded can
 /// change it.
 const ADDRESS: &str = "https://deckly-app.github.io/marketplace/";
+
+/// The plugin's page on the website, where every plugin of the catalog has one.
+pub fn web_page(id: &str) -> String {
+    format!("{ADDRESS}plugins/{id}/")
+}
+
 /// The longest one file may take. A connection has 20 seconds of it, and one
 /// that hardly sends anything ends after 30.
 const MAX_TIME: Duration = Duration::from_secs(3 * 60);

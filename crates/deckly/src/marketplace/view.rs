@@ -47,6 +47,8 @@ const BANNER_HEIGHT: f32 = 320.0;
 /// The banner `deckly-cli screenshot` makes; its room is kept while one loads.
 const BANNER_SHAPE: Vec2 = vec2(1600.0, 560.0);
 const MAX_QUERY_CHARS: usize = 200;
+/// How long the button says that the link was copied.
+const COPIED_SECONDS: f64 = 2.0;
 /// Where the registry takes reports. The page also leads to the private way
 /// for security problems.
 const REPORT: &str = "https://github.com/deckly-app/marketplace/issues/new/choose";
@@ -571,7 +573,18 @@ impl Window {
                         View::Updates => "Back to Updates",
                         View::Missing => "Back to Missing",
                     };
-                    let back = button(ui, icon::ARROW_LEFT, to);
+                    let back = ui
+                        .horizontal(|ui| {
+                            let back = button(ui, icon::ARROW_LEFT, to);
+                            // A test catalog has no website.
+                            if self.source.as_ref().is_some_and(|s| !s.test) {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    self.share(ui, &plugin.id);
+                                });
+                            }
+                            back
+                        })
+                        .inner;
                     if std::mem::take(&mut self.focus_back) {
                         back.request_focus();
                     }
@@ -619,6 +632,27 @@ impl Window {
                     self.details = details;
                 });
             });
+    }
+
+    /// The plugin's page on the website: to open it, and to send to somebody.
+    fn share(&mut self, ui: &mut Ui, id: &str) {
+        let address = super::site::web_page(id);
+        let now = ui.input(|i| i.time);
+        let left = self.copied.map_or(0.0, |at| at + COPIED_SECONDS - now);
+        let (glyph, label) = if left > 0.0 {
+            ui.ctx().request_repaint_after_secs(left as f32);
+            (icon::CHECK, "Link copied")
+        } else {
+            (icon::LINK, "Copy link")
+        };
+        if button(ui, glyph, label).on_hover_text(&address).clicked() {
+            ui.ctx().copy_text(address.clone());
+            self.copied = Some(now);
+        }
+        let open = button(ui, icon::GLOBE, "Open on the web");
+        if open.on_hover_text(&address).clicked() {
+            self.link = Some(address);
+        }
     }
 
     /// What the maintainers decided about the plugin.

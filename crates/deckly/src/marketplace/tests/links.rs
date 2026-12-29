@@ -83,3 +83,65 @@ fn a_bad_link_is_said_so_in_an_open_marketplace() {
     assert_has(&texts, &["Deckly can't open that link", "Browse plugins"]);
     assert!(!texts.contains(NOT_LISTED), "{texts}");
 }
+
+/// Presses the button whose text ends with `label`.
+fn press(screen: &mut Screen, label: &str) {
+    fn find(shape: &Shape, label: &str) -> Option<egui::Pos2> {
+        match shape {
+            Shape::Text(t) if t.galley.text().ends_with(label) => {
+                Some(t.visual_bounding_rect().center())
+            }
+            Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, label)),
+            _ => None,
+        }
+    }
+    let shapes = screen.shapes(Vec::new());
+    let at = shapes.iter().find_map(|s| find(s, label));
+    let at = at.unwrap_or_else(|| panic!("no {label:?} to press"));
+    let button = |pressed| Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    screen.frame(vec![Event::PointerMoved(at)]);
+    screen.frame(vec![button(true)]);
+    screen.frame(vec![button(false)]);
+}
+
+#[test]
+fn a_plugins_web_page_can_be_opened_and_copied() {
+    const SKY: &str = "https://deckly-app.github.io/marketplace/plugins/com.example.sky/";
+    let host = TestHost::new(5);
+    let mut source = host.source();
+    source.test = false;
+    let mut screen = Screen::new(Some(source));
+    screen.settle();
+    screen.open("com.example.sky");
+    press(&mut screen, "Open on the web");
+    assert_eq!(screen.window.link.take().as_deref(), Some(SKY));
+    assert_eq!(screen.copied, None);
+
+    press(&mut screen, "Copy link");
+    assert_eq!(screen.copied.as_deref(), Some(SKY));
+    assert_eq!(screen.window.link, None);
+    assert_has(&screen.frame(Vec::new()), &["Link copied"]);
+    screen.time += 3.0;
+    assert_has(&screen.frame(Vec::new()), &["Copy link"]);
+
+    // Another plugin's link was not copied.
+    press(&mut screen, "Copy link");
+    let texts = screen.open("com.example.dice");
+    assert!(!texts.contains("Link copied"), "{texts}");
+}
+
+#[test]
+fn a_test_catalog_has_no_web_pages() {
+    let host = TestHost::new(5);
+    let mut source = host.source();
+    source.test = true;
+    let mut screen = Screen::new(Some(source));
+    screen.settle();
+    let texts = screen.open("com.example.sky");
+    assert!(!texts.contains("Open on the web") && !texts.contains("Copy link"));
+}
