@@ -12,6 +12,8 @@ struct Screen {
     window: Window,
     size: egui::Vec2,
     time: f64,
+    /// What was copied last.
+    copied: Option<String>,
 }
 
 impl Screen {
@@ -31,6 +33,7 @@ impl Screen {
             window,
             size: SIZE.into(),
             time: 0.0,
+            copied: None,
         }
     }
 
@@ -60,6 +63,11 @@ impl Screen {
         let window = &mut self.window;
         let mut output = self.ctx.run_ui(input, |ui| window.contents(ui));
         output.textures_delta.clear();
+        for command in &output.platform_output.commands {
+            if let egui::OutputCommand::CopyText(text) = command {
+                self.copied = Some(text.clone());
+            }
+        }
         output.shapes.into_iter().map(|s| s.shape).collect()
     }
 
