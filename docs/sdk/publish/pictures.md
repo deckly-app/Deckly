@@ -114,5 +114,4 @@ ready to copy. The button opens the plugin in Deckly, where the user presses
 Install.
 Never use this button for a plugin that is not listed; its page does not exist.
 
-> The pictures and pages are not online yet, and Deckly 0.0.6 does not open
-> such links.
+> Deckly 0.0.7 or newer opens such links.

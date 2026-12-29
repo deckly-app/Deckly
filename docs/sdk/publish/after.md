@@ -1,7 +1,6 @@
 # After it is published
 
-> This describes Deckly's Marketplace window as it is in the source code now.
-> Deckly 0.0.6 does not have it, and there is no public catalog yet.
+> The Marketplace needs Deckly 0.0.7 or newer.
 
 ## What users see
 
