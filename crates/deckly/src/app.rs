@@ -4029,17 +4029,27 @@ impl App {
                             .selectable_label(mode == id || (mode.is_empty() && id == "up"), text)
                             .clicked()
                         {
-                            actions::set_setting(s, "mode", json!(id));
+                            actions::set_brightness_mode(s, id);
                         }
                     }
-                    let mut v = actions::int_setting(s, "value", 10).clamp(0, 100);
-                    if ui
-                        .add(egui::Slider::new(&mut v, 0..=100).suffix("%"))
-                        .changed()
-                    {
-                        actions::set_setting(s, "value", json!(v));
-                    }
                 });
+                ui.end_row();
+                // The same number means two things, so it says which.
+                let level = actions::str_setting(s, "mode") == "set";
+                let (name, hint) = if level {
+                    ("Level", "How bright the keys become")
+                } else {
+                    ("Step", "How much one press changes the brightness")
+                };
+                label(ui, name);
+                let mut v = actions::int_setting(s, "value", 10).clamp(0, 100);
+                if ui
+                    .add(egui::Slider::new(&mut v, 0..=100).suffix("%"))
+                    .on_hover_text(hint)
+                    .changed()
+                {
+                    actions::set_setting(s, "value", json!(v));
+                }
                 ui.end_row();
             }
             actions::CREATE_FOLDER => {
@@ -7608,6 +7618,16 @@ mod clipboard_tests {
         assert_eq!(form.setting("long_press"), json!("force_quit"));
         assert!(form.shows("not saved in it is lost"));
         assert_eq!(form.setting("path"), json!("notepad"));
+    }
+
+    #[test]
+    fn the_inspector_tells_a_brightness_step_from_a_level() {
+        let mut form = Form::new(actions::BRIGHTNESS, json!({"mode": "set", "value": 100}));
+        assert!(form.shows("Level") && !form.shows("Step"));
+        form.click("Decrease");
+        assert_eq!(form.setting("mode"), json!("down"));
+        assert_eq!(form.setting("value"), json!(10));
+        assert!(form.shows("Step") && !form.shows("Level"));
     }
 
     #[test]

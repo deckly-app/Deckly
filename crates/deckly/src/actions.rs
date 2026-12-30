@@ -409,6 +409,18 @@ pub fn hotkey_label(hotkey: &Hotkey) -> String {
     parts.join(" + ")
 }
 
+/// Changes what a Brightness key does. Its number is a step for Increase and
+/// Decrease but a level for Set to; a level of 100% taken over as a step
+/// would turn the keys fully dark or bright with one press.
+pub fn set_brightness_mode(settings: &mut Value, mode: &str) {
+    let level = |mode: &str| mode == "set";
+    if level(str_setting(settings, "mode")) != level(mode) {
+        let value = if level(mode) { 70 } else { 10 };
+        set_setting(settings, "value", json!(value));
+    }
+    set_setting(settings, "mode", json!(mode));
+}
+
 /// Where a Website key takes its address.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum WebsiteMode {
@@ -794,6 +806,22 @@ mod tests {
             ]
         );
         assert!(!runs_while_locked("com.example.plugin"));
+    }
+
+    #[test]
+    fn a_brightness_level_never_becomes_a_step() {
+        let mut s = json!({"mode": "set", "value": 100});
+        set_brightness_mode(&mut s, "down");
+        assert_eq!(s, json!({"mode": "down", "value": 10}));
+        set_setting(&mut s, "value", json!(25));
+        set_brightness_mode(&mut s, "up");
+        assert_eq!(s, json!({"mode": "up", "value": 25}));
+        set_brightness_mode(&mut s, "set");
+        assert_eq!(s, json!({"mode": "set", "value": 70}));
+        // Choosing what is chosen changes nothing.
+        set_setting(&mut s, "value", json!(40));
+        set_brightness_mode(&mut s, "set");
+        assert_eq!(s, json!({"mode": "set", "value": 40}));
     }
 
     #[test]

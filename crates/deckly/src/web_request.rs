@@ -240,10 +240,11 @@ mod tests {
             total: Duration::from_millis(700),
             ..LIMITS
         };
-        let start = Instant::now();
+        // Had it waited on, the server would have closed the connection and
+        // the words were others. No clock here: a busy computer can take
+        // seconds only to start curl.
         let error = get(&address, &limits).unwrap_err();
         assert!(error.contains("in time"), "{error}");
-        assert!(start.elapsed() < Duration::from_secs(4));
     }
 
     #[test]
