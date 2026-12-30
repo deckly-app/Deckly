@@ -391,6 +391,14 @@ impl Harness {
         })
     }
 
+    /// The next state the plugin moves a key to.
+    pub fn state(&self, context: &str, timeout: Duration) -> Option<u8> {
+        self.wait_for(timeout, |m| match &m.message {
+            PluginMessage::SetState { context: c, state } if c == context => Some(*state),
+            _ => None,
+        })
+    }
+
     /// The next title the plugin sets on a key.
     pub fn title(&self, context: &str, timeout: Duration) -> Option<String> {
         self.wait_for(timeout, |m| match &m.message {

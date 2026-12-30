@@ -50,8 +50,6 @@ pub struct Report {
     pub plugins: BTreeMap<String, (String, usize)>,
     /// Actions on dials and touch strips, which Deckly does not show.
     pub dials: usize,
-    /// Keys whose states had different pictures or titles; one was kept.
-    pub state_variants: usize,
     /// Hotkey keys with no Deckly name, or more than one hotkey in a row.
     pub hotkeys_changed: usize,
     /// Pictures a key names but the source does not hold.
@@ -485,8 +483,9 @@ impl Run<'_> {
         }
     }
 
-    /// Deckly has one title and picture per key, so the current state's are
-    /// used, or those of the first state that has any.
+    /// Titles and pictures that differ between the states of a plugin's key
+    /// stay with their state. Else the current state's are used, or those of
+    /// the first state that has any.
     fn appearance(&mut self, key: &mut KeyConfig, source: &Value, page: &str) {
         let states = list(source, "States");
         let current = number(source, "State")
@@ -528,16 +527,39 @@ impl Run<'_> {
         if styled.is_some_and(|s| s.get("OutlineThickness").is_some()) {
             self.report.outlines += 1;
         }
-        let variants = |field: &str| {
-            let values: HashSet<&str> = states
+        // Deckly's own actions have one state.
+        if states.len() < 2 || actions::find(&key.action).is_some() {
+            return;
+        }
+        let values = |field: &str| {
+            states
                 .iter()
                 .map(|s| text(s, field))
-                .filter(|v| !v.is_empty())
-                .collect();
-            values.len() > 1
+                .collect::<HashSet<_>>()
         };
-        if variants("Image") || variants("Title") {
-            self.report.state_variants += 1;
+        if values("Image").len() > 1 {
+            for (i, state) in states.iter().enumerate() {
+                let picture = text(state, "Image");
+                let image = match picture {
+                    "" => None,
+                    picture => (self.image)(page, picture),
+                };
+                // The one picked above was counted there.
+                if !picture.is_empty() && image.is_none() && picture != pick("Image") {
+                    self.report.missing_images += 1;
+                }
+                key.set_image(i, states.len(), image);
+            }
+        }
+        if values("Title").iter().filter(|t| !t.is_empty()).count() > 1 {
+            key.unlink_titles(states.len());
+            for (i, state) in states.iter().enumerate() {
+                let (title, style) = key.title_mut(i);
+                text(state, "Title").clone_into(title);
+                if state.get("FontSize").is_some() {
+                    *style = Some(title_style(state));
+                }
+            }
         }
     }
 
@@ -1543,7 +1565,11 @@ mod tests {
         }));
         // The current state has no title of its own.
         assert_eq!(key.title, "Off");
-        assert_eq!(key.image, Some(format!("{PAGE_A}/Images/on.png").into()));
+        // Each state keeps its picture.
+        let picture = |name: &str| Some(format!("{PAGE_A}/Images/{name}.png").into());
+        assert_eq!(key.image, picture("off"));
+        assert_eq!(key.in_state(1).image, picture("on"));
+        assert_eq!(key.in_state(1).title, "Off");
         let style = key.title_style.unwrap();
         assert_eq!(style.size, 18);
         assert_eq!(style.color, [0xFF, 0x80, 0x00]);
@@ -1555,7 +1581,19 @@ mod tests {
         let c = run(json!({"0,0": {"UUID": "com.example.a",
             "States": [{"Image": "Images/missing.png"}, {"Image": "Images/b.png"}]}}));
         assert_eq!(c.report.missing_images, 1);
-        assert_eq!(c.report.state_variants, 1);
+
+        let key = one(json!({
+            "UUID": "com.example.toggle",
+            "States": [
+                {"Title": "Off", "FontSize": 10},
+                {"Title": "On", "FontSize": 20, "Image": "Images/on.png"},
+            ],
+        }));
+        assert_eq!((key.title.as_str(), &key.image), ("Off", &None));
+        let on = key.in_state(1);
+        assert_eq!((on.title.as_str(), &on.image), ("On", &picture("on")));
+        assert_eq!(on.title_style.as_ref().unwrap().size, 20);
+        assert_eq!(key.title_style.as_ref().unwrap().size, 10);
     }
 
     #[test]

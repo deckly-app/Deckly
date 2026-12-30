@@ -7,7 +7,7 @@ A key can show four things, from simple to free-form:
 | **Title** | A word or two of text. |
 | **Face** | A value with a label, a detail line, an icon or a progress bar. Deckly draws it in the user's style. Use this for most keys. |
 | **Image** | A picture you make yourself: PNG, JPEG, SVG or raw pixels. |
-| **State** | A key with a few fixed looks, such as on and off. |
+| **State** | A key that is one of a few things, such as on or off. Users can give each state a picture and title of their own. |
 
 A face can come from the action's `face` method, which the SDK asks after
 every event. Everything else, and faces from another thread, are methods on
@@ -37,14 +37,15 @@ typed in Deckly wins over the plugin's.
 
 A face is a description, not a picture: Deckly lays it out and draws it
 with the key's title font and colour, so plugins look at home on every
-user's deck.
+user's deck. The icon, the value and the detail line stand together in the
+middle of the key; the title's place is the user's choice.
 
 ```text
 ┌──────────────┐
-│    label     │  small line at the top
 │    [icon]    │  an image from the plugin folder
-│    value     │  large text in the middle
+│    value     │  large text
 │    detail    │  small line under the value
+│    label     │  the title, where the user has titles
 │ ▬▬▬▬▬▬▬───── │  progress bar, 0 to 1
 └──────────────┘
 ```
@@ -99,8 +100,8 @@ Every part is optional. Builders on [`Face`]:
 
 | Builder | Shows |
 | --- | --- |
-| `label(text)` | A small line at the top. |
-| `value(text)` | The large text in the middle. |
+| `label(text)` | The key's title while the user has not typed one: the same place, size and font, and hidden with it. |
+| `value(text)` | The large text. |
 | `detail(text)` | A small line under the value. |
 | `progress(f32)` | A bar along the bottom, from 0.0 to 1.0. |
 | `icon(path)` | An image file inside the plugin folder (PNG, JPEG or SVG). |
@@ -157,39 +158,67 @@ the encoding is your cost.
 
 ## States
 
-An action with states has a fixed title and image for each one, given in
-the manifest. Deckly shows them before the plugin draws anything, and the
-editor shows the first one.
+Give an action states when its key is one of a few things: off or on,
+stopped, recording or paused. Name them all, up to 16, and say which one the
+key is in:
 
 ```rust
 # use deckly_sdk::prelude::*;
 # #[derive(Clone, Default, Serialize, Deserialize)] struct Empty {}
 #[derive(Default)]
-struct Light;
+struct Record {
+    running: bool,
+    paused: bool,
+}
 
-impl Action for Light {
-    const ID: &'static str = "light";
-    const NAME: &'static str = "Light";
+impl Action for Record {
+    const ID: &'static str = "record";
+    const NAME: &'static str = "Record";
     type Settings = Empty;
 
     fn states() -> Vec<State> {
         vec![
-            State { title: "Off".into(), image: "assets/light-off.svg".into() },
-            State { title: "On".into(), image: "assets/light-on.svg".into() },
+            State::new("Stopped").icon("assets/record.svg"),
+            State::new("Recording")
+                .icon("assets/recording.svg")
+                .background(Color::rgb(0xe5, 0x39, 0x35)),
+            State::new("Paused").icon("assets/paused.svg"),
         ]
     }
 
-    fn key_down(&mut self, key: &Key<Self>) {
-        // Deckly never flips states by itself: the plugin decides.
-        let next = if key.state() == Some(1) { 0 } else { 1 };
-        key.set_state(next);
+    fn state(&self, _key: &Key<Self>) -> Option<u8> {
+        Some(match (self.running, self.paused) {
+            (false, _) => 0,
+            (true, false) => 1,
+            (true, true) => 2,
+        })
+    }
+
+    fn key_down(&mut self, _key: &Key<Self>) {
+        self.running = !self.running;
     }
 }
 # fn main() {}
 ```
 
-`key.state()` is the state Deckly last reported. An action has at most 16
-states.
+The editor shows a dot for each state under the key's picture. There the
+user can look at every state, not only the current one, and give each its own
+picture and title. You get this for free, so use states rather than drawing
+on and off yourself.
+
+- `State::new` takes the name, which is the tip of the dot. Say what is true
+  in the state, such as "Recording", not what a press does.
+- `icon` is drawn as the icon of a face. A [face](#faces) you show gets the
+  icon and `background` of its state where it has none of its own, so a face
+  only needs what changes, such as the time.
+- `title` is the title in that state, and `image` a picture for the whole key
+  in place of an icon.
+- `state` is asked after every event, like `face`. From elsewhere, such as
+  another thread, use `key.set_state(1)`.
+
+A picture from the user takes the place of the icon and the background.
+Do not add, remove or reorder states after a release without need: profiles
+remember the user's pictures by the number of the state.
 
 ## Feedback marks
 

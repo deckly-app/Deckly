@@ -26,16 +26,7 @@ impl Action for Repeater {
     type Settings = Text;
 
     fn states() -> Vec<State> {
-        vec![
-            State {
-                title: "Off".into(),
-                image: String::new(),
-            },
-            State {
-                title: "On".into(),
-                image: String::new(),
-            },
-        ]
+        vec![State::new("Off").title("Off"), State::new("On").title("On")]
     }
 
     fn key_appear(&mut self, key: &Key<Self>) {
@@ -57,10 +48,40 @@ impl Action for Repeater {
     }
 }
 
+/// On and off, as `state` says; the face leaves the icon to the state.
+#[derive(Default)]
+struct Switch {
+    on: bool,
+}
+
+impl Action for Switch {
+    const ID: &'static str = "switch";
+    const NAME: &'static str = "Switch";
+    type Settings = Text;
+
+    fn states() -> Vec<State> {
+        vec![
+            State::new("Off").icon("assets/off.svg"),
+            State::new("On")
+                .icon("assets/on.svg")
+                .background(Color::rgb(1, 2, 3)),
+        ]
+    }
+
+    fn state(&self, _: &Key<Self>) -> Option<u8> {
+        Some(u8::from(self.on))
+    }
+
+    fn key_down(&mut self, _: &Key<Self>) {
+        self.on = !self.on;
+    }
+}
+
 fn plugin() -> Plugin {
     Plugin::new("com.example.test", "Test")
         .version("1.2.3")
         .action::<Repeater>()
+        .action::<Switch>()
 }
 
 fn kind(m: &PluginMessage) -> &'static str {
@@ -148,6 +169,20 @@ fn unknown_actions_and_messages_are_ignored() {
 }
 
 #[test]
+fn a_key_moves_to_the_state_its_action_says() {
+    let mut deck = Harness::start(plugin());
+    deck.appear("k", "switch", json!({}));
+    assert_eq!(deck.state("k", WAIT), Some(0));
+    deck.press("k");
+    assert_eq!(deck.state("k", WAIT), Some(1));
+    // Letting go changed nothing.
+    assert!(deck.recv(QUIET).is_none());
+    deck.press("k");
+    assert_eq!(deck.state("k", WAIT), Some(0));
+    deck.finish().unwrap();
+}
+
+#[test]
 fn closing_input_ends_the_plugin() {
     let mut deck = Harness::start(plugin());
     deck.appear("k", Repeater::ID, json!({}));
@@ -173,6 +208,12 @@ fn the_manifest_describes_the_plugin() {
     assert_eq!(back.protocol, 1);
     assert_eq!(back.actions[0].id, Repeater::ID);
     assert_eq!(back.actions[0].states[1].title, "On");
+    let on = &back.actions[1].states[1];
+    assert_eq!(
+        (on.name.as_str(), on.icon.as_str()),
+        ("On", "assets/on.svg")
+    );
+    assert_eq!(on.background, Some(Color::rgb(1, 2, 3)));
     let target = deckly_sdk::protocol::current_target();
     assert!(back.program_for(&target).is_some(), "{:?}", back.programs);
 }

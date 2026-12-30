@@ -152,9 +152,12 @@ impl<A: Action> Instance<A> {
         *mine = KeyInfo { settings, ..info };
     }
 
-    /// Shows what [`Action::face`] draws now; the key skips a face equal
-    /// to the one shown.
+    /// Shows the state the key is in and what [`Action::face`] draws now; the
+    /// key skips what it shows already.
     fn draw(&self) {
+        if let Some(state) = self.action.state(&self.key) {
+            self.key.set_state(state);
+        }
         if let Some(face) = self.action.face(&self.key) {
             self.key.set_face(face);
         }

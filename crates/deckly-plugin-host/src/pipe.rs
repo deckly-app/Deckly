@@ -65,6 +65,9 @@ pub fn describe(m: proto::Manifest) -> Manifest {
                 .states
                 .iter()
                 .map(|s| State {
+                    name: s.name.clone(),
+                    icon: s.icon.clone(),
+                    background: s.background,
                     image: s.image.clone(),
                     title: s.title.clone(),
                     show_title: true,

@@ -90,6 +90,9 @@ pub fn check_folder(dir: &Path) -> Result<Manifest, Vec<String>> {
             if !s.image.is_empty() {
                 files.push(("a state image", &s.image));
             }
+            if !s.icon.is_empty() {
+                files.push(("a state icon", &s.icon));
+            }
         }
     }
     for (what, rel) in files {

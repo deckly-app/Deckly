@@ -808,7 +808,6 @@ fn write_profiles(
 fn merge_report(into: &mut Report, from: &Report) {
     into.keys += from.keys;
     into.dials += from.dials;
-    into.state_variants += from.state_variants;
     into.hotkeys_changed += from.hotkeys_changed;
     into.missing_images += from.missing_images;
     into.outlines += from.outlines;
@@ -935,11 +934,6 @@ fn report_sections(report: &Report, installed: impl Fn(&str) -> bool) -> Vec<Sec
     }
     let notes = [
         (report.dials, "dial action", "not imported."),
-        (
-            report.state_variants,
-            "key",
-            "had different pictures or titles per state and kept one of them.",
-        ),
         (
             report.hotkeys_changed,
             "hotkey",

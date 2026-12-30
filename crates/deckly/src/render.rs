@@ -256,14 +256,16 @@ impl Renderer {
                 let [r, g, b] = bg.0;
                 img = RgbaImage::from_pixel(size, size, Rgba([r, g, b, 255]));
             }
-            let icon = face.icon.as_ref().map(|icon| &icon.img);
+            // It takes the place of the plugin's icon as well.
+            let own = custom.is_some() && !broken;
+            let icon = face.icon.as_ref().filter(|_| !own).map(|icon| &icon.img);
             draw_face(
                 &mut img,
                 &face.face,
                 icon,
                 &title_look(&style),
                 size,
-                title_shown,
+                style.show.then_some(title),
             );
         }
         if key.action == actions::TIMER {
@@ -274,7 +276,8 @@ impl Renderer {
                 title_shown.then_some(style.align),
             );
         }
-        if title_shown {
+        // A face came with its title.
+        if title_shown && face.is_none() {
             if key.action == actions::TIMER {
                 draw_title_in_ring(&mut img, title, &title_look(&style), size);
             } else {
@@ -1308,26 +1311,38 @@ mod tests {
     }
 
     #[test]
-    fn a_title_takes_the_place_of_the_face_label() {
+    fn a_face_label_follows_the_title_style_until_the_user_types_a_title() {
         use deckly_plugin_host::Face;
         let mut r = Renderer::new();
-        let mut key = KeyConfig::new("com.example.counter.count", json!({}));
         let labelled = faced(Face::new().label("LABEL"), None);
-        let label_only = r.render(Some(&key), 72, Live::default(), Some(&labelled));
-        key.title = "T".into();
-        key.title_style = Some(TitleStyle {
-            align: TitleAlign::Bottom,
-            ..TitleStyle::default()
-        });
-        let titled = r.render(Some(&key), 72, Live::default(), Some(&labelled));
-        let top = |img: &RgbaImage| {
-            (0..72)
-                .flat_map(|x| (0..20).map(move |y| (x, y)))
-                .filter(|&(x, y)| img.get_pixel(x, y).0[0] > 128)
-                .count()
+        let bare = faced(Face::new(), None);
+        let mut draw = |title: &str, align, show, overlay: &Overlay| {
+            let mut key = KeyConfig::new("com.example.counter.count", json!({}));
+            key.title = title.into();
+            key.title_style = Some(TitleStyle {
+                align,
+                show,
+                ..TitleStyle::default()
+            });
+            r.render(Some(&key), 72, Live::default(), Some(overlay))
         };
-        assert!(top(&label_only) > 0);
-        assert_eq!(top(&titled), 0);
+        for align in TitleAlign::ALL {
+            let label = draw("", align, true, &labelled);
+            assert_eq!(label, draw("LABEL", align, true, &bare));
+            assert_ne!(label, draw("", align, true, &bare));
+            assert_eq!(
+                draw("T", align, true, &labelled),
+                draw("T", align, true, &bare)
+            );
+            assert_eq!(
+                draw("", align, false, &labelled),
+                draw("", align, false, &bare)
+            );
+        }
+        assert_ne!(
+            draw("", TitleAlign::Top, true, &labelled),
+            draw("", TitleAlign::Bottom, true, &labelled)
+        );
     }
 
     #[test]

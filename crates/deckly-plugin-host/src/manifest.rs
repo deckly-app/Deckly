@@ -68,6 +68,11 @@ pub struct Action {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct State {
+    /// What a Deckly plugin calls it.
+    pub name: String,
+    /// A Deckly plugin's icon for it, drawn as a face's.
+    pub icon: String,
+    pub background: Option<crate::proto::Color>,
     pub image: String,
     pub title: String,
     pub show_title: bool,
@@ -458,6 +463,9 @@ fn parse_action(v: &Value) -> Option<Action> {
             list.iter()
                 .take(MAX_STATES)
                 .map(|s| State {
+                    name: text(s, "Name"),
+                    icon: String::new(),
+                    background: None,
                     image: text(s, "Image"),
                     title: text(s, "Title"),
                     show_title: flag(s, "ShowTitle", true),
