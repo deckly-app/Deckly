@@ -25,6 +25,30 @@ pub fn open_url(target: &str) -> Result<(), String> {
     launch(command).map_err(|e| format!("cannot open \"{target}\": {e}"))
 }
 
+/// Opens a web address in the chosen browser: an application bundle, a
+/// desktop file or a program. The address is one argument, never a command.
+pub fn open_url_with(browser: &str, url: &str) -> Result<(), String> {
+    let program = home_path(browser.trim().trim_matches('"'));
+    let command = browser_command(&program, url);
+    launch(command).map_err(|e| format!("cannot open the browser \"{browser}\": {e}"))
+}
+
+fn browser_command(program: &Path, url: &str) -> Command {
+    let is = |ending: &str| program.extension().is_some_and(|e| e == ending);
+    let mut command;
+    if cfg!(target_os = "macos") && is("app") {
+        command = Command::new("open");
+        command.arg("-a").arg(program);
+    } else if cfg!(target_os = "linux") && is("desktop") {
+        command = Command::new("gio");
+        command.arg("launch").arg(program);
+    } else {
+        command = Command::new(program);
+    }
+    command.arg(url);
+    command
+}
+
 /// Runs what the user wrote in an Open action: a URL, a path to a file,
 /// folder or program, or a command line with arguments.
 pub fn open(target: &str) -> Result<(), String> {
@@ -191,6 +215,42 @@ mod tests {
             dir.canonicalize().unwrap().to_str().unwrap()
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_chosen_browser_gets_the_address_as_one_argument() {
+        let dir = scratch("browser");
+        let out = dir.join("out");
+        let tool = script(
+            &dir,
+            "my browser",
+            &format!("printf '%s|' \"$@\" > {}", out.display()),
+        );
+        let url = "https://example.com/?a=1&b=$(id) 2";
+        open_url_with(tool.to_str().unwrap(), url).unwrap();
+        assert_eq!(wait_for(&out), format!("{url}|"));
+        assert!(open_url_with("/no/such/deckly/browser", url).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_picked_browser_is_started_the_way_the_desktop_does() {
+        let line = |program: &str| {
+            let command = browser_command(Path::new(program), "https://example.com");
+            let args = command.get_args().map(|a| a.to_string_lossy().into_owned());
+            std::iter::once(command.get_program().to_string_lossy().into_owned())
+                .chain(args)
+                .collect::<Vec<_>>()
+        };
+        let url = "https://example.com";
+        assert_eq!(line("/usr/bin/firefox"), ["/usr/bin/firefox", url]);
+        if cfg!(target_os = "macos") {
+            let app = "/Applications/Firefox.app";
+            assert_eq!(line(app), ["open", "-a", app, url]);
+        } else {
+            let entry = "/usr/share/applications/firefox.desktop";
+            assert_eq!(line(entry), ["gio", "launch", entry, url]);
+        }
     }
 
     #[test]

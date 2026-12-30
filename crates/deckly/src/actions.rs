@@ -121,7 +121,7 @@ pub const ACTIONS: &[ActionDef] = &[
         name: "Website",
         category: Category::System,
         icon: icon::GLOBE,
-        tooltip: "Open a URL in the default browser",
+        tooltip: "Open a URL in a browser, or request it in the background",
         defaults: || json!({ "url": "https://" }),
     },
     ActionDef {
@@ -153,7 +153,7 @@ pub const ACTIONS: &[ActionDef] = &[
         name: "Text",
         category: Category::System,
         icon: icon::TEXT_T,
-        tooltip: "Type a piece of text",
+        tooltip: "Type or paste a piece of text",
         defaults: || json!({ "text": "", "enter": false }),
     },
     ActionDef {
@@ -187,7 +187,7 @@ pub const ACTIONS: &[ActionDef] = &[
         category: Category::Navigation,
         icon: icon::DOTS_NINE,
         tooltip: "Switch this device to another profile",
-        defaults: || json!({ "profile": "" }),
+        defaults: || json!({ "profile": "", "next": true }),
     },
     ActionDef {
         uuid: PREVIOUS_PAGE,
@@ -409,6 +409,168 @@ pub fn hotkey_label(hotkey: &Hotkey) -> String {
     parts.join(" + ")
 }
 
+/// Where a Website key takes its address.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WebsiteMode {
+    #[default]
+    DefaultBrowser,
+    /// The program in the `browser` setting.
+    Browser,
+    /// No browser: a GET request whose answer is thrown away.
+    Request,
+}
+
+impl WebsiteMode {
+    pub const ALL: [WebsiteMode; 3] = [
+        WebsiteMode::DefaultBrowser,
+        WebsiteMode::Browser,
+        WebsiteMode::Request,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            WebsiteMode::DefaultBrowser => "",
+            WebsiteMode::Browser => "browser",
+            WebsiteMode::Request => "get",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            WebsiteMode::DefaultBrowser => "Default browser",
+            WebsiteMode::Browser => "Chosen browser",
+            WebsiteMode::Request => "Background request (GET)",
+        }
+    }
+
+    pub fn of(settings: &Value) -> Self {
+        let id = str_setting(settings, "open");
+        Self::ALL
+            .into_iter()
+            .find(|mode| mode.id() == id)
+            .unwrap_or_default()
+    }
+}
+
+/// What an Open key does when it is held instead of pressed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LongPress {
+    #[default]
+    Nothing,
+    Quit,
+    ForceQuit,
+}
+
+impl LongPress {
+    pub const ALL: [LongPress; 3] = [LongPress::Nothing, LongPress::Quit, LongPress::ForceQuit];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            LongPress::Nothing => "",
+            LongPress::Quit => "quit",
+            LongPress::ForceQuit => "force_quit",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            LongPress::Nothing => "Do nothing",
+            LongPress::Quit => "Quit",
+            LongPress::ForceQuit => "Force quit",
+        }
+    }
+
+    pub fn of(settings: &Value) -> Self {
+        let id = str_setting(settings, "long_press");
+        Self::ALL
+            .into_iter()
+            .find(|press| press.id() == id)
+            .unwrap_or_default()
+    }
+}
+
+/// Whether a key waits to see how long it is held. All others run as soon as
+/// they are pressed.
+pub fn has_long_press(key: &KeyConfig) -> bool {
+    key.action == OPEN && LongPress::of(&key.settings) != LongPress::Nothing
+}
+
+/// The names under which an Open key's application may run, best first: what
+/// the picker or an import stored, and the program in its path. Empty for a
+/// link or a folder.
+pub fn running_names(settings: &Value) -> Vec<String> {
+    let app = str_setting(settings, "app").trim();
+    let program = os::program_of(str_setting(settings, "path"));
+    let mut names: Vec<String> = Vec::new();
+    for name in [Some(app.to_owned()), program].into_iter().flatten() {
+        if !name.is_empty() && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// Runs what holding a key does.
+pub fn run_held(key: &KeyConfig) -> Result<Outcome, String> {
+    let how = match LongPress::of(&key.settings) {
+        _ if key.action != OPEN => return Ok(Outcome::Done),
+        LongPress::Nothing => return Ok(Outcome::Done),
+        LongPress::Quit => os::close::How::Ask,
+        LongPress::ForceQuit => os::close::How::Force,
+    };
+    os::close::quit(&running_names(&key.settings), how).map(|_| Outcome::Done)
+}
+
+/// Brings a running application to the front if the key asks for that, or
+/// opens it.
+fn open(s: &Value) -> Result<Outcome, String> {
+    let path = str_setting(s, "path");
+    if bool_setting(s, "front") && os::close::bring_to_front(&running_names(s))? {
+        return Ok(Outcome::Done);
+    }
+    os::placement::open(path, &os::placement::Placement::from_settings(s)).map(|_| Outcome::Done)
+}
+
+fn website(s: &Value) -> Result<Outcome, String> {
+    let url = str_setting(s, "url").trim();
+    let known = url.starts_with("http://") || url.starts_with("https://");
+    if !known || url.len() < 10 || url.contains(char::is_control) {
+        return Err(format!("not a web address: \"{url}\""));
+    }
+    match WebsiteMode::of(s) {
+        WebsiteMode::DefaultBrowser => os::open_url(url)?,
+        WebsiteMode::Browser => {
+            let browser = str_setting(s, "browser").trim();
+            if browser.is_empty() {
+                return Err("no browser chosen".into());
+            }
+            os::open_url_with(browser, url)?;
+        }
+        WebsiteMode::Request => return Ok(Outcome::Request(url.to_owned())),
+    }
+    Ok(Outcome::Done)
+}
+
+fn text(s: &Value) -> Result<Outcome, String> {
+    let mut text = str_setting(s, "text").to_owned();
+    let enter = bool_setting(s, "enter");
+    if text.is_empty() && !enter {
+        return Err("no text entered".into());
+    }
+    if bool_setting(s, "paste") && !text.is_empty() {
+        os::paste_text(&text)?;
+        // A line break in pasted text is no Enter key in many programs.
+        text.clear();
+    }
+    if enter {
+        text.push('\n');
+    }
+    if !text.is_empty() {
+        os::type_text(&text)?;
+    }
+    Ok(Outcome::Done)
+}
+
 /// What the runtime must do after an action ran.
 #[derive(Debug, PartialEq)]
 pub enum Outcome {
@@ -418,6 +580,11 @@ pub enum Outcome {
     /// Zero-based page index.
     GoToPage(usize),
     SwitchProfile(String),
+    /// The profile after the one shown, among those for the same model.
+    NextProfile,
+    /// A web address to ask for without a browser; the runtime does it on a
+    /// thread of its own, so that no key waits for a server.
+    Request(String),
     OpenFolder(String),
     ParentFolder,
     Brightness(BrightnessChange),
@@ -453,29 +620,10 @@ pub fn run(key: &KeyConfig) -> Result<Outcome, String> {
             }
             os::send_hotkey(&hotkey).map(|_| Outcome::Done)
         }
-        OPEN => os::placement::open(
-            str_setting(s, "path"),
-            &os::placement::Placement::from_settings(s),
-        )
-        .map(|_| Outcome::Done),
+        OPEN => open(s),
         CLOSE => os::close::close(str_setting(s, "app")).map(|_| Outcome::Done),
-        WEBSITE => {
-            let url = str_setting(s, "url").trim();
-            if !(url.starts_with("http://") || url.starts_with("https://")) || url.len() < 10 {
-                return Err(format!("not a web address: \"{url}\""));
-            }
-            os::open_url(url).map(|_| Outcome::Done)
-        }
-        TEXT => {
-            let mut text = str_setting(s, "text").to_owned();
-            if bool_setting(s, "enter") {
-                text.push('\n');
-            }
-            if text.is_empty() {
-                return Err("no text entered".into());
-            }
-            os::type_text(&text).map(|_| Outcome::Done)
-        }
+        WEBSITE => website(s),
+        TEXT => text(s),
         MULTIMEDIA => {
             let media = media_setting(s).ok_or("no media key chosen")?;
             os::media_key(media).map(|_| Outcome::Done)
@@ -487,6 +635,9 @@ pub fn run(key: &KeyConfig) -> Result<Outcome, String> {
             Ok(Outcome::GoToPage(page as usize - 1))
         }
         SWITCH_PROFILE => {
+            if bool_setting(s, "next") {
+                return Ok(Outcome::NextProfile);
+            }
             let id = str_setting(s, "profile");
             if id.is_empty() {
                 return Err("no profile chosen".into());
@@ -563,7 +714,17 @@ mod tests {
             run(&key(GO_TO_PAGE, json!("garbage"))),
             Ok(Outcome::GoToPage(0))
         );
+        // Keys saved before Next Profile existed keep asking for a profile.
+        assert!(run(&key(SWITCH_PROFILE, json!({"profile": ""}))).is_err());
         assert!(run(&key(SWITCH_PROFILE, json!({}))).is_err());
+        assert_eq!(
+            run(&key(SWITCH_PROFILE, json!({"profile": "p"}))),
+            Ok(Outcome::SwitchProfile("p".into()))
+        );
+        assert_eq!(
+            run(&key(SWITCH_PROFILE, json!({"profile": "", "next": true}))),
+            Ok(Outcome::NextProfile)
+        );
         assert_eq!(run(&key(SLEEP, json!({}))), Ok(Outcome::Sleep));
         assert_eq!(
             run(&key(CREATE_FOLDER, json!({"folder": "f"}))),
@@ -652,6 +813,62 @@ mod tests {
     fn website_requires_http_url() {
         let key = KeyConfig::new(WEBSITE, json!({"url": "file:///etc/passwd"}));
         assert!(run(&key).is_err());
+    }
+
+    #[test]
+    fn a_background_request_opens_no_browser() {
+        let run = |settings| run(&KeyConfig::new(WEBSITE, settings));
+        assert_eq!(
+            run(json!({"url": " https://example.com/x ", "open": "get"})),
+            Ok(Outcome::Request("https://example.com/x".into()))
+        );
+        for url in ["file:///etc/passwd", "ftp://example.com", "https://a.b/\nx"] {
+            assert!(run(json!({"url": url, "open": "get"})).is_err(), "{url}");
+        }
+        // A chosen browser that is not there never falls back silently.
+        assert!(run(json!({"url": "https://example.com", "open": "browser"})).is_err());
+    }
+
+    #[test]
+    fn settings_saved_before_the_new_choices_read_as_before() {
+        let old = json!({"url": "https://example.com"});
+        assert_eq!(WebsiteMode::of(&old), WebsiteMode::DefaultBrowser);
+        assert_eq!(WebsiteMode::of(&json!({"open": 3})), Default::default());
+        let old = json!({"path": "notepad"});
+        assert_eq!(LongPress::of(&old), LongPress::Nothing);
+        assert!(!has_long_press(&KeyConfig::new(OPEN, old)));
+        assert!(!bool_setting(
+            &json!({"text": "x", "enter": false}),
+            "paste"
+        ));
+        for mode in WebsiteMode::ALL {
+            assert_eq!(WebsiteMode::of(&json!({"open": mode.id()})), mode);
+        }
+        for press in LongPress::ALL {
+            assert_eq!(LongPress::of(&json!({"long_press": press.id()})), press);
+        }
+    }
+
+    #[test]
+    fn only_an_open_key_can_wait_for_a_long_press() {
+        let key = |action| KeyConfig::new(action, json!({"path": "x", "long_press": "quit"}));
+        assert!(has_long_press(&key(OPEN)));
+        assert!(!has_long_press(&key(WEBSITE)));
+        assert_eq!(run_held(&key(WEBSITE)), Ok(Outcome::Done));
+        let link = json!({"path": "https://example.com", "long_press": "quit"});
+        assert!(run_held(&KeyConfig::new(OPEN, link)).is_err());
+    }
+
+    #[test]
+    fn an_application_goes_by_its_running_name_then_by_its_program() {
+        let names = |s| running_names(&s);
+        assert_eq!(
+            names(json!({"path": "\"/opt/my app/tool\" --flag", "app": "Tool"})),
+            ["Tool", "/opt/my app/tool"]
+        );
+        assert_eq!(names(json!({"path": "spotify"})), ["spotify"]);
+        assert!(names(json!({"path": "https://example.com/x"})).is_empty());
+        assert!(names(json!({"path": ""})).is_empty());
     }
 
     #[test]

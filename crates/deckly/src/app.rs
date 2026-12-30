@@ -5,7 +5,7 @@
 //! the property inspector under it, and the action list on the right. The editor works on a copy
 //! of the current profile each frame and writes it back when it changed.
 
-use crate::actions::{self, ACTIONS, Category};
+use crate::actions::{self, ACTIONS, Category, LongPress, WebsiteMode};
 use crate::audio::{self, Owner, Sound};
 use crate::background::Background;
 use crate::clipboard::{self, KeyClipboard};
@@ -2931,7 +2931,10 @@ impl App {
             self.image_editor = None;
         }
         let before = key.clone();
-        if key.action != actions::OPEN && key.action != actions::CLOSE {
+        if !matches!(
+            key.action.as_str(),
+            actions::OPEN | actions::CLOSE | actions::WEBSITE
+        ) {
             self.app_picker = None;
         }
         let defaults = self.renderer.title_defaults.clone();
@@ -3638,6 +3641,97 @@ impl App {
         }
     }
 
+    /// How a Website key opens its address.
+    fn browser_rows(
+        &mut self,
+        ui: &mut Ui,
+        key: &mut KeyConfig,
+        context: &str,
+        label: &dyn Fn(&mut Ui, &str),
+    ) {
+        let s = &mut key.settings;
+        let mode = WebsiteMode::of(s);
+        label(ui, "Open in");
+        ui.vertical(|ui| {
+            egui::ComboBox::from_id_salt("website-open")
+                .selected_text(mode.label())
+                .width(220.0)
+                .show_ui(ui, |ui| {
+                    for choice in WebsiteMode::ALL {
+                        if ui
+                            .selectable_label(choice == mode, choice.label())
+                            .clicked()
+                        {
+                            actions::set_setting(s, "open", json!(choice.id()));
+                        }
+                    }
+                });
+            if mode == WebsiteMode::Request {
+                weak_note(
+                    ui,
+                    "Asks the address for an answer without opening a browser, and \
+                     ignores the answer. The key shows an alert when the request fails.",
+                );
+            }
+        });
+        ui.end_row();
+        if mode != WebsiteMode::Browser {
+            self.app_picker = None;
+            return;
+        }
+        label(ui, "Browser");
+        let mut selected_app = None;
+        ui.vertical(|ui| {
+            let name = actions::str_setting(s, "browser_name");
+            if !name.is_empty() {
+                ui.label(RichText::new(name).strong());
+            }
+            let mut browser = actions::str_setting(s, "browser").to_owned();
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut browser)
+                        .hint_text("The browser's program")
+                        .desired_width(320.0),
+                )
+                .changed()
+            {
+                actions::set_setting(s, "browser", json!(browser));
+                actions::set_setting(s, "browser_name", json!(""));
+            }
+            ui.horizontal(|ui| {
+                if ui
+                    .button(format!("{}  Applications…", icon::APP_WINDOW))
+                    .clicked()
+                {
+                    self.app_picker =
+                        Some(crate::app_picker::Picker::new(ui.ctx(), context.to_owned()));
+                }
+                if ui.button("File…").clicked()
+                    && let Some(p) = rfd::FileDialog::new()
+                        .set_title("Choose the browser's program")
+                        .pick_file()
+                {
+                    actions::set_setting(s, "browser", json!(p.to_string_lossy()));
+                    actions::set_setting(s, "browser_name", json!(""));
+                }
+            });
+            if let Some(picker) = &mut self.app_picker {
+                match picker.show(ui.ctx()) {
+                    crate::app_picker::Selection::Pending => {}
+                    crate::app_picker::Selection::Cancelled => self.app_picker = None,
+                    crate::app_picker::Selection::Application(app) => {
+                        selected_app = Some(app);
+                        self.app_picker = None;
+                    }
+                }
+            }
+        });
+        if let Some(app) = selected_app {
+            crate::app_picker::apply_browser(key, &app);
+        }
+        ui.end_row();
+    }
+
     fn action_form(
         &mut self,
         ui: &mut Ui,
@@ -3705,8 +3799,7 @@ impl App {
                         )
                         .changed()
                     {
-                        actions::set_setting(s, "path", json!(path));
-                        actions::set_setting(s, "application_name", json!(""));
+                        set_open_path(s, &path);
                     }
                     ui.horizontal(|ui| {
                         if ui
@@ -3721,16 +3814,14 @@ impl App {
                                 .set_title("Choose a file or program")
                                 .pick_file()
                         {
-                            actions::set_setting(s, "path", json!(p.to_string_lossy()));
-                            actions::set_setting(s, "application_name", json!(""));
+                            set_open_path(s, &p.to_string_lossy());
                         }
                         if ui.button("Folder…").clicked()
                             && let Some(p) = rfd::FileDialog::new()
                                 .set_title("Choose a folder")
                                 .pick_folder()
                         {
-                            actions::set_setting(s, "path", json!(p.to_string_lossy()));
-                            actions::set_setting(s, "application_name", json!(""));
+                            set_open_path(s, &p.to_string_lossy());
                         }
                     });
                     if let Some(picker) = &mut self.app_picker {
@@ -3749,6 +3840,7 @@ impl App {
                 }
                 ui.end_row();
                 crate::open_window::rows(ui, &mut key.settings, &mut self.open_monitors, &label);
+                running_rows(ui, &mut key.settings, key.protect.is_some(), &label);
             }
             actions::CLOSE => {
                 label(ui, "App");
@@ -3815,6 +3907,7 @@ impl App {
                     actions::set_setting(s, "url", json!(url));
                 }
                 ui.end_row();
+                self.browser_rows(ui, key, context, &label);
             }
             actions::TEXT => {
                 label(ui, "Text");
@@ -3833,6 +3926,21 @@ impl App {
                     let mut enter = actions::bool_setting(s, "enter");
                     if ui.checkbox(&mut enter, "Press Enter at the end").changed() {
                         actions::set_setting(s, "enter", json!(enter));
+                    }
+                });
+                ui.end_row();
+                label(ui, "Enter it by");
+                ui.vertical(|ui| {
+                    let paste = actions::bool_setting(s, "paste");
+                    ui.horizontal(|ui| {
+                        for (value, text) in [(false, "Typing"), (true, "Pasting")] {
+                            if ui.selectable_label(paste == value, text).clicked() {
+                                actions::set_setting(s, "paste", json!(value));
+                            }
+                        }
+                    });
+                    if paste {
+                        weak_note(ui, crate::os::paste_note());
                     }
                 });
                 ui.end_row();
@@ -3879,17 +3987,32 @@ impl App {
             }
             actions::SWITCH_PROFILE => {
                 label(ui, "Profile");
+                let next = actions::bool_setting(s, "next");
                 let current = actions::str_setting(s, "profile").to_owned();
-                let name = profiles
-                    .iter()
-                    .find(|(id, _)| *id == current)
-                    .map_or("Choose a profile", |(_, n)| n.as_str());
+                let name = if next {
+                    NEXT_PROFILE
+                } else {
+                    profiles
+                        .iter()
+                        .find(|(id, _)| *id == current)
+                        .map_or("Choose a profile", |(_, n)| n.as_str())
+                };
                 egui::ComboBox::from_id_salt("switch-profile")
                     .selected_text(name)
                     .width(220.0)
                     .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(next, NEXT_PROFILE)
+                            .on_hover_text("After the last profile comes the first one")
+                            .clicked()
+                        {
+                            actions::set_setting(s, "next", json!(true));
+                            actions::set_setting(s, "profile", json!(""));
+                        }
+                        ui.separator();
                         for (id, n) in profiles {
-                            if ui.selectable_label(*id == current, n).clicked() {
+                            if ui.selectable_label(!next && *id == current, n).clicked() {
+                                actions::set_setting(s, "next", json!(false));
                                 actions::set_setting(s, "profile", json!(id));
                             }
                         }
@@ -5784,6 +5907,67 @@ fn hotkey_from_events(events: &[egui::Event]) -> Option<Option<Hotkey>> {
     })
 }
 
+/// The entry of Switch Profile that names no profile.
+const NEXT_PROFILE: &str = "Next Profile";
+
+fn weak_note(ui: &mut Ui, text: &str) {
+    ui.add(egui::Label::new(RichText::new(text).weak()).wrap());
+}
+
+/// Another target: what was known of the application chosen before is wrong.
+fn set_open_path(s: &mut Value, path: &str) {
+    actions::set_setting(s, "path", json!(path));
+    actions::set_setting(s, "application_name", json!(""));
+    actions::set_setting(s, "app", json!(""));
+}
+
+/// What an Open key does with an application that runs already.
+fn running_rows(ui: &mut Ui, s: &mut Value, protected: bool, label: &dyn Fn(&mut Ui, &str)) {
+    label(ui, "If running");
+    ui.vertical(|ui| {
+        let mut front = actions::bool_setting(s, "front");
+        if ui.checkbox(&mut front, "Bring to front").changed() {
+            actions::set_setting(s, "front", json!(front));
+        }
+        if let Some(note) = crate::os::close::front_note().filter(|_| front) {
+            weak_note(ui, note);
+        }
+    });
+    ui.end_row();
+    label(ui, "Long press");
+    ui.vertical(|ui| {
+        let current = LongPress::of(s);
+        egui::ComboBox::from_id_salt("open-long-press")
+            .selected_text(current.label())
+            .width(260.0)
+            .show_ui(ui, |ui| {
+                for choice in LongPress::ALL {
+                    if ui
+                        .selectable_label(choice == current, choice.label())
+                        .clicked()
+                    {
+                        actions::set_setting(s, "long_press", json!(choice.id()));
+                    }
+                }
+            });
+        if current != LongPress::Nothing && protected {
+            weak_note(
+                ui,
+                "A protected key only opens: holding it is its own gesture.",
+            );
+        }
+        match current {
+            LongPress::Nothing => {}
+            LongPress::Quit => weak_note(ui, crate::os::close::note()),
+            LongPress::ForceQuit => weak_note(
+                ui,
+                "Ended at once, without asking: anything not saved in it is lost.",
+            ),
+        }
+    });
+    ui.end_row();
+}
+
 fn media_option(ui: &mut Ui, key: MediaKey, current: MediaKey, macos: bool) -> egui::Response {
     ui.add_enabled(
         !(macos && key == MediaKey::Stop),
@@ -7282,6 +7466,156 @@ mod clipboard_tests {
         assert_eq!(profile.pages[0].keys[&1], key);
         assert_eq!(profile.pages[0].keys[&0], key);
         assert!(app.dirty.contains(&profile.id));
+    }
+
+    /// The inspector for one key: what it says, and where.
+    struct Form {
+        ctx: egui::Context,
+        app: App,
+        profile: Profile,
+        texts: Vec<(String, egui::Pos2)>,
+    }
+
+    impl Form {
+        fn new(action: &str, settings: Value) -> Self {
+            let ctx = egui::Context::default();
+            apply(&ctx);
+            let mut profile = Profile::new("First", DeviceKind::Mk2);
+            let key = KeyConfig::new(action, settings);
+            profile.pages[0].keys.insert(0, key);
+            let mut form = Self {
+                ctx,
+                app: editor(),
+                profile,
+                texts: Vec::new(),
+            };
+            form.frame(Vec::new());
+            form
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) {
+            let view = View {
+                pinned: false,
+                page: 0,
+                path: Vec::new(),
+                live: Live::default(),
+            };
+            let (app, profile) = (&mut self.app, &mut self.profile);
+            let mut output = self.ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(852.0, 1400.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.inspector(ui, profile, &view),
+            );
+            output.textures_delta.clear();
+            fn collect(shape: &egui::Shape, texts: &mut Vec<(String, egui::Pos2)>) {
+                match shape {
+                    egui::Shape::Text(t) => {
+                        texts.push((t.galley.job.text.clone(), t.pos + t.galley.size() / 2.0))
+                    }
+                    egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, texts)),
+                    _ => {}
+                }
+            }
+            self.texts.clear();
+            for shape in &output.shapes {
+                collect(&shape.shape, &mut self.texts);
+            }
+        }
+
+        fn shows(&self, text: &str) -> bool {
+            self.texts.iter().any(|(t, _)| t.contains(text))
+        }
+
+        /// Clicks the last drawn, so the open list wins over what it covers.
+        fn click(&mut self, text: &str) {
+            let found = self.texts.iter().rev().find(|(t, _)| t == text);
+            let pos = found
+                .unwrap_or_else(|| panic!("no {text}: {:?}", self.texts))
+                .1;
+            for pressed in [true, false] {
+                self.frame(vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]);
+            }
+            // A list opens, and closes, over some frames.
+            for _ in 0..3 {
+                self.frame(Vec::new());
+            }
+        }
+
+        fn setting(&self, name: &str) -> Value {
+            self.profile.pages[0].keys[&0].settings[name].clone()
+        }
+    }
+
+    #[test]
+    fn the_inspector_sets_next_profile_and_back() {
+        let id = Profile::new("Second", DeviceKind::Mk2).id;
+        let mut form = Form::new(actions::SWITCH_PROFILE, json!({"profile": id}));
+        assert!(form.shows("Choose a profile"));
+        form.click("Choose a profile");
+        form.click(NEXT_PROFILE);
+        assert_eq!(form.setting("next"), json!(true));
+        assert_eq!(form.setting("profile"), json!(""));
+        assert!(form.shows(NEXT_PROFILE));
+        // A key made before the choice existed looks as it did.
+        assert!(!Form::new(actions::SWITCH_PROFILE, json!({"profile": ""})).shows(NEXT_PROFILE));
+    }
+
+    #[test]
+    fn the_inspector_chooses_how_a_website_opens() {
+        let mut form = Form::new(actions::WEBSITE, json!({"url": "https://example.com"}));
+        assert!(!form.shows("Applications…"));
+        form.click("Default browser");
+        form.click("Chosen browser");
+        assert_eq!(form.setting("open"), json!("browser"));
+        assert!(form.shows("Applications…"));
+        form.click("Chosen browser");
+        form.click("Background request (GET)");
+        assert_eq!(form.setting("open"), json!("get"));
+        assert!(form.shows("without opening a browser"));
+        assert_eq!(form.setting("url"), json!("https://example.com"));
+    }
+
+    #[test]
+    fn the_inspector_chooses_pasting_and_says_what_it_does() {
+        let mut form = Form::new(actions::TEXT, json!({"text": "test"}));
+        let note = crate::os::paste_note();
+        assert!(!form.shows(note));
+        form.click("Pasting");
+        assert_eq!(form.setting("paste"), json!(true));
+        assert!(form.shows(note));
+        form.click("Typing");
+        assert_eq!(form.setting("paste"), json!(false));
+    }
+
+    #[test]
+    fn the_inspector_sets_what_a_running_application_does() {
+        let mut form = Form::new(actions::OPEN, json!({"path": "notepad"}));
+        form.click("Bring to front");
+        assert_eq!(form.setting("front"), json!(true));
+        form.click("Do nothing");
+        form.click("Force quit");
+        assert_eq!(form.setting("long_press"), json!("force_quit"));
+        assert!(form.shows("not saved in it is lost"));
+        assert_eq!(form.setting("path"), json!("notepad"));
+    }
+
+    #[test]
+    fn another_path_forgets_the_application_chosen_before() {
+        let mut settings = json!({"path": "a", "app": "a.exe", "application_name": "A"});
+        set_open_path(&mut settings, "b");
+        let wanted = json!({"path": "b", "app": "", "application_name": ""});
+        assert_eq!(settings, wanted);
     }
 
     #[test]

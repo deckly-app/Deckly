@@ -307,6 +307,8 @@ fn next_selection(current: usize, count: usize, down: bool) -> usize {
 
 pub fn apply(key: &mut KeyConfig, app: &Application) {
     actions::set_setting(&mut key.settings, "path", serde_json::json!(app.target));
+    // For the long press and for bringing it to the front.
+    actions::set_setting(&mut key.settings, "app", serde_json::json!(app.process));
     actions::set_setting(
         &mut key.settings,
         "application_name",
@@ -315,6 +317,19 @@ pub fn apply(key: &mut KeyConfig, app: &Application) {
     if key.title.is_empty() {
         key.title = short_name(&app.name);
     }
+}
+
+/// A Website key starts the program itself where that is known, as it takes
+/// an address; else the application the way the system does.
+pub fn apply_browser(key: &mut KeyConfig, app: &Application) {
+    let program = app.process.to_lowercase().ends_with(".exe") && app.process.contains('\\');
+    let browser = if program { &app.process } else { &app.target };
+    actions::set_setting(&mut key.settings, "browser", serde_json::json!(browser));
+    actions::set_setting(
+        &mut key.settings,
+        "browser_name",
+        serde_json::json!(app.name),
+    );
 }
 
 /// A Close key goes by what the application is called while it runs, or by
@@ -409,6 +424,39 @@ mod tests {
         );
         output.textures_delta.clear();
         result
+    }
+
+    #[test]
+    fn a_browser_is_kept_as_what_takes_an_address() {
+        let browser = |target: &str, process: &str| {
+            let app = Application {
+                name: "Browser".into(),
+                target: target.into(),
+                process: process.into(),
+                detail: String::new(),
+                keywords: String::new(),
+                icon: String::new(),
+            };
+            let mut key = KeyConfig::new(actions::WEBSITE, serde_json::json!({}));
+            apply_browser(&mut key, &app);
+            assert_eq!(
+                actions::str_setting(&key.settings, "browser_name"),
+                "Browser"
+            );
+            actions::str_setting(&key.settings, "browser").to_owned()
+        };
+        let packaged = r"shell:AppsFolder\Mozilla.Firefox_x!App";
+        assert_eq!(
+            browser(r"shell:AppsFolder\Chrome", r"C:\c\chrome.exe"),
+            r"C:\c\chrome.exe"
+        );
+        assert_eq!(browser(packaged, "Mozilla.Firefox_x!App"), packaged);
+        let entry = "/usr/share/applications/firefox.desktop";
+        assert_eq!(browser(entry, "firefox"), entry);
+        assert_eq!(
+            browser("/Applications/Firefox.app", "Firefox.app"),
+            "/Applications/Firefox.app"
+        );
     }
 
     #[test]

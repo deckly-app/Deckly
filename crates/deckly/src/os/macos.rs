@@ -2,10 +2,16 @@
 //! events without an error unless the app has the Accessibility permission,
 //! so that is checked first and reported with where to grant it.
 
+use super::paste::{Clipboard, MAX_BYTES};
 use super::{Hotkey, MediaKey};
-use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
+use objc2::rc::{Retained, autoreleasepool};
+use objc2::runtime::ProtocolObject;
+use objc2_app_kit::{
+    NSEvent, NSEventModifierFlags, NSEventType, NSPasteboard, NSPasteboardItem,
+    NSPasteboardTypeString, NSPasteboardWriting,
+};
 use objc2_core_graphics::{CGEvent, CGEventFlags, CGEventTapLocation};
-use objc2_foundation::NSPoint;
+use objc2_foundation::{NSArray, NSData, NSPoint, NSString};
 use std::time::Duration;
 
 const SHIFT: u16 = 0x38;
@@ -186,6 +192,106 @@ pub fn type_text(text: &str) -> Result<(), String> {
         post(key, false, CGEventFlags(0))?;
     }
     post_text(&run)
+}
+
+/// The general pasteboard. Only content is kept that can be read whole.
+struct Pasteboard;
+
+/// Each item's types with their data.
+type Items = Vec<Vec<(Retained<NSString>, Retained<NSData>)>>;
+
+/// More items than anyone copies at once.
+const MAX_ITEMS: usize = 1024;
+
+impl Clipboard for Pasteboard {
+    type Content = Items;
+
+    fn read(&mut self) -> Result<Items, String> {
+        autoreleasepool(|_| {
+            let mut left = MAX_BYTES;
+            let mut items = Items::new();
+            let found = NSPasteboard::generalPasteboard().pasteboardItems();
+            for item in found.iter().flatten() {
+                let mut types = Vec::new();
+                for kind in item.types().iter() {
+                    let data = item
+                        .dataForType(&kind)
+                        .filter(|data| data.len() <= left)
+                        .ok_or("the clipboard holds something that cannot be put back")?;
+                    left -= data.len();
+                    types.push((kind, data));
+                }
+                items.push(types);
+                if items.len() > MAX_ITEMS {
+                    return Err("the clipboard holds too many items".into());
+                }
+            }
+            Ok(items)
+        })
+    }
+
+    fn write(&mut self, content: &Items) -> Result<(), String> {
+        autoreleasepool(|_| {
+            let board = NSPasteboard::generalPasteboard();
+            board.clearContents();
+            if content.is_empty() {
+                return Ok(());
+            }
+            let mut complete = true;
+            let mut items: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = Vec::new();
+            for types in content {
+                let item = NSPasteboardItem::new();
+                for (kind, data) in types {
+                    complete &= item.setData_forType(data, kind);
+                }
+                items.push(ProtocolObject::from_retained(item));
+            }
+            if board.writeObjects(&NSArray::from_retained_slice(&items)) && complete {
+                Ok(())
+            } else {
+                Err("macOS did not take it".into())
+            }
+        })
+    }
+
+    fn write_text(&mut self, text: &str) -> Result<(), String> {
+        autoreleasepool(|_| {
+            let board = NSPasteboard::generalPasteboard();
+            board.clearContents();
+            // SAFETY: a constant of AppKit, set when the library loads.
+            let kind = unsafe { NSPasteboardTypeString };
+            if !board.setString_forType(&NSString::from_str(text), kind) {
+                return Err("macOS did not take the text".into());
+            }
+            // Clipboard histories agreed on this name for passing content.
+            let passing = NSString::from_str("org.nspasteboard.TransientType");
+            board.setString_forType(&NSString::from_str(""), &passing);
+            Ok(())
+        })
+    }
+
+    fn version(&self) -> i64 {
+        NSPasteboard::generalPasteboard().changeCount() as i64
+    }
+}
+
+/// Pastes text with Cmd+V and gives the clipboard back.
+pub fn paste_text(text: &str) -> Result<(), String> {
+    // Before the clipboard is touched.
+    check_permission()?;
+    let press = || {
+        send_hotkey(&Hotkey {
+            meta: true,
+            key: "V".into(),
+            ..Hotkey::default()
+        })
+    };
+    super::paste::paste_or_type(&mut Pasteboard, text, press, type_text)
+}
+
+pub fn paste_note() -> &'static str {
+    "Pasted with Cmd+V; what you had copied is put back afterwards. If the \
+     clipboard holds something Deckly could not put back, the text is typed instead."
 }
 
 /// Media keys are system events, not key codes; numbers from the system's

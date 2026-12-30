@@ -9,45 +9,69 @@
 mod kwin;
 mod process;
 
-use super::MAX_ITEMS;
+use super::{How, MAX_ITEMS};
 use crate::os::active_window::linux::{class_names, gone_is_none, is_wayland};
 use deckly_core::AppRule;
 use std::error::Error;
 use std::path::Path;
 use std::sync::OnceLock;
 
-pub use process::end as end_processes;
+/// What is asked of an application's windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ask {
+    /// All of them.
+    Close,
+    /// One of them; which one is up to the desktop.
+    Front,
+}
 
 const ONLY_XWAYLAND: &str = "This desktop lets Deckly close only windows that run through \
      XWayland, as their close button would. Other programs are asked to quit instead, \
      so they may not ask about unsaved work.";
 
+const FRONT_ONLY_XWAYLAND: &str = "This desktop lets Deckly bring only windows that run through \
+     XWayland to the front. Any other app is opened again, and decides itself what to show.";
+
 /// Deckly's own windows, where a desktop gives no process.
 const OWN_IDS: [&str; 2] = ["deckly", "deckly-web"];
+
+pub fn end_processes(rule: &AppRule, file: Option<&Path>, how: How) -> Result<usize, String> {
+    process::end(rule, file, how)
+}
 
 /// How many windows were asked to close. A desktop that cannot be asked has
 /// none, and the program is asked to end.
 pub fn close_windows(rule: &AppRule, file: Option<&Path>) -> Result<usize, String> {
+    Ok(ask_windows(rule, file, Ask::Close))
+}
+
+/// `false` also where the desktop does not let Deckly do it.
+pub fn bring_to_front(rule: &AppRule, file: Option<&Path>) -> Result<bool, String> {
+    Ok(ask_windows(rule, file, Ask::Front) > 0)
+}
+
+/// How many windows were asked.
+fn ask_windows(rule: &AppRule, file: Option<&Path>, ask: Ask) -> usize {
     if is_wayland() {
-        let wlr = || wayland::close(rule, file);
-        let kwin = || kwin::close(rule, file).map_err(Into::into);
+        let wlr = || wayland::ask(rule, file, ask);
+        let kwin = || kwin::ask(rule, file, ask).map_err(Into::into);
         if let Some(n) = first_answer([&wlr, &kwin]) {
-            return Ok(n);
+            return n;
         }
     }
     // On Wayland this is XWayland, if it runs.
     if std::env::var_os("DISPLAY").is_none_or(|display| display.is_empty()) {
-        return Ok(0);
+        return 0;
     }
-    Ok(x11::close(rule, file).unwrap_or_else(|e| {
-        eprintln!("deckly: Close: cannot reach the X11 windows: {e}");
+    x11::ask(rule, file, ask).unwrap_or_else(|e| {
+        eprintln!("deckly: cannot reach the X11 windows: {e}");
         0
-    }))
+    })
 }
 
 type Answer<'a> = &'a dyn Fn() -> Result<Option<usize>, Box<dyn Error>>;
 
-/// How many windows the first desktop that can be reached asked to close. A
+/// How many windows the first desktop that can be reached asked. A
 /// desktop is asked only when those before it cannot be reached, so that two
 /// never close windows while only one is counted.
 fn first_answer<const N: usize>(desktops: [Answer<'_>; N]) -> Option<usize> {
@@ -55,17 +79,23 @@ fn first_answer<const N: usize>(desktops: [Answer<'_>; N]) -> Option<usize> {
         match desktop() {
             Ok(Some(n)) => return Some(n),
             Ok(None) => {}
-            Err(e) => eprintln!("deckly: Close: cannot reach the windows: {e}"),
+            Err(e) => eprintln!("deckly: cannot reach the windows: {e}"),
         }
     }
     None
 }
 
 pub fn limitation() -> Option<&'static str> {
+    (!reaches_all_windows()).then_some(ONLY_XWAYLAND)
+}
+
+pub fn front_limitation() -> Option<&'static str> {
+    (!reaches_all_windows()).then_some(FRONT_ONLY_XWAYLAND)
+}
+
+fn reaches_all_windows() -> bool {
     static SUPPORTED: OnceLock<bool> = OnceLock::new();
-    let supported =
-        *SUPPORTED.get_or_init(|| !is_wayland() || wayland::supported() || kwin::supported());
-    (!supported).then_some(ONLY_XWAYLAND)
+    *SUPPORTED.get_or_init(|| !is_wayland() || wayland::supported() || kwin::supported())
 }
 
 mod x11 {
@@ -80,12 +110,14 @@ mod x11 {
         pid: Atom,
         supported: Atom,
         net_close: Atom,
+        net_active: Atom,
+        stacking: Atom,
         protocols: Atom,
         delete: Atom,
     }
 
-    /// How many windows were asked to close.
-    pub fn close(rule: &AppRule, file: Option<&Path>) -> Result<usize, Box<dyn Error>> {
+    /// How many windows were asked.
+    pub fn ask(rule: &AppRule, file: Option<&Path>, ask: Ask) -> Result<usize, Box<dyn Error>> {
         let (connection, screen) = x11rb::connect(None)?;
         let root = connection
             .setup()
@@ -101,6 +133,8 @@ mod x11 {
             pid: atom(b"_NET_WM_PID")?,
             supported: atom(b"_NET_SUPPORTED")?,
             net_close: atom(b"_NET_CLOSE_WINDOW")?,
+            net_active: atom(b"_NET_ACTIVE_WINDOW")?,
+            stacking: atom(b"_NET_CLIENT_LIST_STACKING")?,
             protocols: atom(b"WM_PROTOCOLS")?,
             delete: atom(b"WM_DELETE_WINDOW")?,
         };
@@ -116,10 +150,23 @@ mod x11 {
                         .unwrap_or_default()
                 })
         };
-        let windows = list(root, atoms.clients, AtomEnum::WINDOW)?;
-        let by_manager = list(root, atoms.supported, AtomEnum::ATOM)?.contains(&atoms.net_close);
+        let supported = list(root, atoms.supported, AtomEnum::ATOM)?;
+        let by_manager = supported.contains(&atoms.net_close);
+        let mut windows = Vec::new();
+        if ask == Ask::Front {
+            // Only the window manager can bring a window out of an icon.
+            if !supported.contains(&atoms.net_active) {
+                return Ok(0);
+            }
+            // From the bottom up; the topmost is the one used last.
+            windows = list(root, atoms.stacking, AtomEnum::WINDOW)?;
+            windows.reverse();
+        }
+        if windows.is_empty() {
+            windows = list(root, atoms.clients, AtomEnum::WINDOW)?;
+        }
         let own = std::process::id();
-        let mut closed = 0;
+        let mut asked = 0;
         for window in windows {
             let class = connection.get_property(
                 false,
@@ -141,7 +188,9 @@ mod x11 {
             if !rule.matches(&names) && !pid.is_some_and(|pid| process::is_named(pid, rule, file)) {
                 continue;
             }
-            let event = if by_manager {
+            let event = if ask == Ask::Front {
+                ClientMessageEvent::new(32, window, atoms.net_active, [2, 0, 0, 0, 0])
+            } else if by_manager {
                 // Source 2: a pager or task bar, acting for the user.
                 ClientMessageEvent::new(32, window, atoms.net_close, [0, 2, 0, 0, 0])
             } else if list(window, atoms.protocols, AtomEnum::ATOM)?.contains(&atoms.delete) {
@@ -149,7 +198,7 @@ mod x11 {
             } else {
                 continue;
             };
-            let (target, mask) = if by_manager {
+            let (target, mask) = if by_manager || ask == Ask::Front {
                 (
                     root,
                     EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
@@ -158,11 +207,14 @@ mod x11 {
                 (window, EventMask::NO_EVENT)
             };
             connection.send_event(false, target, mask, event)?;
-            closed += 1;
+            asked += 1;
+            if ask == Ask::Front {
+                break;
+            }
         }
         // Waits until the server has every request.
         connection.get_input_focus()?.reply()?;
-        Ok(closed)
+        Ok(asked)
     }
 }
 
@@ -172,8 +224,10 @@ mod wayland {
     use std::collections::HashMap;
     use wayland_client::backend::ObjectId;
     use wayland_client::globals::{GlobalListContents, registry_queue_init};
-    use wayland_client::protocol::wl_registry;
-    use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, event_created_child};
+    use wayland_client::protocol::{wl_registry, wl_seat::WlSeat};
+    use wayland_client::{
+        Connection, Dispatch, Proxy, QueueHandle, delegate_noop, event_created_child,
+    };
     use wayland_protocols_wlr::foreign_toplevel::v1::client::zwlr_foreign_toplevel_handle_v1::{
         self, ZwlrForeignToplevelHandleV1,
     };
@@ -185,6 +239,8 @@ mod wayland {
     struct Windows {
         handles: HashMap<ObjectId, (ZwlrForeignToplevelHandleV1, String)>,
     }
+
+    delegate_noop!(Windows: ignore WlSeat);
 
     impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Windows {
         fn event(
@@ -268,9 +324,12 @@ mod wayland {
             .collect()
     }
 
-    /// How many windows were asked to close; `None` when the compositor cannot
-    /// do it.
-    pub fn close(rule: &AppRule, file: Option<&Path>) -> Result<Option<usize>, Box<dyn Error>> {
+    /// How many windows were asked; `None` when the compositor cannot do it.
+    pub fn ask(
+        rule: &AppRule,
+        file: Option<&Path>,
+        ask: Ask,
+    ) -> Result<Option<usize>, Box<dyn Error>> {
         let connection = Connection::connect_to_env()?;
         let (globals, mut queue) = registry_queue_init::<Windows>(&connection)?;
         let manager: Result<ZwlrForeignToplevelManagerV1, _> =
@@ -278,6 +337,8 @@ mod wayland {
         let Ok(manager) = manager else {
             return Ok(None);
         };
+        // Whose focus moves to the window.
+        let seat: Option<WlSeat> = globals.bind(&queue.handle(), 1..=1, ()).ok();
         let mut windows = Windows::default();
         // The first lists the windows, the second their details.
         queue.roundtrip(&mut windows)?;
@@ -285,19 +346,29 @@ mod wayland {
         let named = classes(&hyprland::windows(), |pid| {
             process::is_named(pid, rule, file)
         });
-        let mut closed = 0;
+        let mut asked = 0;
         for (handle, app_id) in windows.handles.values() {
             if OWN_IDS.contains(&app_id.as_str())
                 || !(rule.matches(std::slice::from_ref(app_id)) || named.contains(app_id))
             {
                 continue;
             }
-            handle.close();
-            closed += 1;
+            match (ask, &seat) {
+                (Ask::Close, _) => handle.close(),
+                (Ask::Front, Some(seat)) => {
+                    handle.unset_minimized();
+                    handle.activate(seat);
+                }
+                (Ask::Front, None) => return Ok(None),
+            }
+            asked += 1;
+            if ask == Ask::Front {
+                break;
+            }
         }
         manager.stop();
         queue.roundtrip(&mut windows)?;
-        Ok(Some(closed))
+        Ok(Some(asked))
     }
 }
 

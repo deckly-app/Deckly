@@ -12,6 +12,14 @@ pub fn type_text(_text: &str) -> Result<(), String> {
     Err(UNSUPPORTED.into())
 }
 
+pub fn paste_text(_text: &str) -> Result<(), String> {
+    Err(UNSUPPORTED.into())
+}
+
+pub fn paste_note() -> &'static str {
+    "Pasting is not supported on this system."
+}
+
 pub fn media_key(_key: MediaKey) -> Result<(), String> {
     Err(UNSUPPORTED.into())
 }

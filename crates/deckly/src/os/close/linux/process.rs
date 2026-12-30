@@ -6,7 +6,7 @@
 //! `app[-<launcher>]-<id>-<number>.scope` or `app[-<launcher>]-<id>@<random>.service`,
 //! and `dbus-<bus>-<id>@<number>.service` for one started through D-Bus.
 
-use super::super::{MAX_ITEMS, command_names, is_interpreter};
+use super::super::{How, MAX_ITEMS, command_names, is_interpreter};
 use crate::os::active_window::linux::program;
 use deckly_core::AppRule;
 use rustix::process::{Pid, Signal, kill_process};
@@ -26,8 +26,9 @@ struct Process {
     exe: Option<String>,
 }
 
-/// Asks the application's processes to end. Returns how many took it.
-pub fn end(rule: &AppRule, file: Option<&Path>) -> Result<usize, String> {
+/// Asks the application's processes to end, or ends them. Returns how many
+/// took it.
+pub fn end(rule: &AppRule, file: Option<&Path>, how: How) -> Result<usize, String> {
     let own = std::process::id();
     let running: Vec<Process> = processes().filter(|p| p.pid != own).collect();
     let named: Vec<&Process> = running
@@ -36,8 +37,15 @@ pub fn end(rule: &AppRule, file: Option<&Path>) -> Result<usize, String> {
         .collect();
     let targets = if named.is_empty() {
         in_units(&running, rule)
+    } else if how == How::Force {
+        // A leader that is ended at once cannot end its helpers.
+        named.iter().map(|p| p.pid).collect()
     } else {
         leaders(&named)
+    };
+    let signal = match how {
+        How::Ask => Signal::TERM,
+        How::Force => Signal::KILL,
     };
     let mut ended = 0;
     let mut refused = false;
@@ -45,7 +53,7 @@ pub fn end(rule: &AppRule, file: Option<&Path>) -> Result<usize, String> {
         let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
             continue;
         };
-        match kill_process(pid, Signal::TERM) {
+        match kill_process(pid, signal) {
             Ok(()) => ended += 1,
             Err(rustix::io::Errno::PERM) => refused = true,
             // Gone in the meantime.
@@ -343,15 +351,35 @@ mod tests {
 
     const TERM: Option<i32> = Some(Signal::TERM.as_raw());
 
+    /// `trap` lets the shell ignore the polite request.
+    #[test]
+    fn a_program_that_ignores_the_request_is_forced() {
+        use std::os::unix::process::ExitStatusExt;
+        let name = format!("deckly-close-stubborn-{}", std::process::id());
+        let script = std::env::temp_dir().join(&name);
+        std::fs::write(&script, "trap '' TERM\nwhile :; do sleep 0.1; done\n").unwrap();
+        let mut child = std::process::Command::new("sh")
+            .arg(&script)
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert_eq!(end(&rule(&name), Some(&script), How::Ask), Ok(1));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(child.try_wait().unwrap().is_none());
+        assert_eq!(end(&rule(&name), Some(&script), How::Force), Ok(1));
+        assert_eq!(child.wait().unwrap().signal(), Some(9));
+        let _ = std::fs::remove_file(script);
+    }
+
     #[test]
     fn a_program_without_a_window_is_asked_to_end() {
         let folder = Folder::new();
         let program = folder.sleeper("deckly-close-sleeper");
         let start = || Running::start(Command::new(&program).arg("30"), "deckly-close-sleeper");
         let (mut one, mut two) = (start(), start());
-        assert_eq!(end(&rule("deckly-close-sleeper"), None), Ok(2));
+        assert_eq!(end(&rule("deckly-close-sleeper"), None, How::Ask), Ok(2));
         assert_eq!((one.signal(), two.signal()), (TERM, TERM));
-        assert_eq!(end(&rule("deckly-close-sleeper"), None), Ok(0));
+        assert_eq!(end(&rule("deckly-close-sleeper"), None, How::Ask), Ok(0));
     }
 
     #[test]
@@ -363,7 +391,7 @@ mod tests {
         std::os::unix::process::CommandExt::arg0(&mut child, "other");
         let mut child = Running::start(child.arg("30"), "deckly-close-updated");
         std::fs::remove_file(&program).unwrap();
-        assert_eq!(end(&rule("deckly-close-updated"), None), Ok(1));
+        assert_eq!(end(&rule("deckly-close-updated"), None, How::Ask), Ok(1));
         assert_eq!(child.signal(), TERM);
     }
 
@@ -384,11 +412,11 @@ mod tests {
                 .current_dir(mine.parent().unwrap()),
         );
         let mut namesake = start(Command::new("sh").arg(&other));
-        assert_eq!(end(&rule(name), Some(&mine)), Ok(2));
+        assert_eq!(end(&rule(name), Some(&mine), How::Ask), Ok(2));
         assert_eq!((one.signal(), two.signal()), (TERM, TERM));
         assert!(namesake.runs());
         // By the name alone, any script that has it.
-        assert_eq!(end(&rule(name), None), Ok(1));
+        assert_eq!(end(&rule(name), None, How::Ask), Ok(1));
         assert_eq!(namesake.signal(), TERM);
     }
 
@@ -398,8 +426,8 @@ mod tests {
         let text = folder.script("a", "text");
         let name = text.file_name().unwrap().to_str().unwrap();
         let mut reader = Running::start(Command::new("tail").arg("-f").arg(&text), "tail");
-        assert_eq!(end(&rule(name), Some(&text)), Ok(0));
-        assert_eq!(end(&rule(name), None), Ok(0));
+        assert_eq!(end(&rule(name), Some(&text), How::Ask), Ok(0));
+        assert_eq!(end(&rule(name), None, How::Ask), Ok(0));
         assert!(reader.runs());
     }
 
@@ -526,7 +554,7 @@ mod tests {
             .arg(&program)
             .arg("30");
         let mut child = Running::start(&mut command, "deckly-close-unit");
-        assert_eq!(end(&rule(&id), None), Ok(1));
+        assert_eq!(end(&rule(&id), None, How::Ask), Ok(1));
         assert_eq!(child.signal(), TERM);
     }
 }

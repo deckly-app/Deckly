@@ -19,12 +19,14 @@ pub(super) mod hyprland;
 mod keys;
 mod media;
 mod paste;
+mod paste_x11;
 mod portal;
 mod uinput;
 mod wayland;
 mod x11;
 
 use self::keys::{Key, Stroke};
+use super::active_window::linux::is_wayland;
 use super::{Hotkey, MediaKey};
 
 /// Why a way of pressing keys did not deliver them.
@@ -111,6 +113,37 @@ pub fn send_hotkey(hotkey: &Hotkey) -> Result<(), String> {
 
 pub fn type_text(text: &str) -> Result<(), String> {
     deliver(&keys::text(text))
+}
+
+/// Pastes text with Shift+Insert, which terminals know too, and gives the
+/// clipboard back. Where the desktop does not let Deckly do that, the text is
+/// typed.
+pub fn paste_text(text: &str) -> Result<(), String> {
+    let press = || deliver(&[keys::paste_stroke()]).map_err(Failure::Failed);
+    let pasted = if is_wayland() {
+        paste::paste(text, press)
+    } else {
+        paste_x11::paste(text, press)
+    };
+    match pasted {
+        Ok(()) => Ok(()),
+        Err(Failure::Failed(e)) => Err(e),
+        Err(Failure::Unavailable(why)) => {
+            eprintln!("deckly: typing the text instead of pasting it: {why}");
+            type_text(text)
+        }
+    }
+}
+
+pub fn paste_note() -> &'static str {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *SUPPORTED.get_or_init(|| !is_wayland() || paste::supported()) {
+        "Pasted with Shift+Insert; what you had copied is put back afterwards, except \
+         for very large content, and stays available while Deckly runs."
+    } else {
+        "This desktop does not let Deckly reach the clipboard from the background, \
+         so the text is typed instead."
+    }
 }
 
 pub fn media_key(key: MediaKey) -> Result<(), String> {
