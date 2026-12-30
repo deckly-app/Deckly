@@ -25,7 +25,8 @@ pub struct Manifest {
     /// An image file inside the plugin folder.
     #[serde(default)]
     pub icon: String,
-    /// The group in the action list; the plugin name when empty.
+    /// Not shown: the action list groups actions under the plugin's name.
+    /// Kept so that manifests that set it stay valid.
     #[serde(default)]
     pub category: String,
     /// The protocol number the plugin needs.

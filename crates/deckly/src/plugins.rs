@@ -162,7 +162,7 @@ pub struct CatalogPlugin {
     /// A development plugin's linked folder (the plugin tool's build).
     pub dev_source: Option<PathBuf>,
     /// Identifies the manifest the images were decoded from.
-    source: usize,
+    pub(crate) source: usize,
 }
 
 #[derive(Default)]
