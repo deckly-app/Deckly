@@ -22,6 +22,7 @@ Forms are built with [`Form`] in `Action::form` (a key's settings) and
 | `form.button(key, label)` | `button` | none | A button; calls the `button` handler with `key`. |
 | `form.section(label)` | `section` | none | A heading over the fields after it. |
 | `form.note(text)` | `note` | none | A line of text. |
+| `form.notice(key)` | `note` with `key` and `dynamic` | none | A warning, only while the plugin's `choices` handler answers an error for `key`. |
 
 ## Properties
 
@@ -42,7 +43,7 @@ does not apply to the field's kind is ignored.
 | `.multiline()` | `multiline` | text | Several lines. |
 | `.option(value, label)` | `options` | choice | Adds a fixed option. |
 | `.shared(value, fields)` | `options[].shared` | choice in an action's form | Adds the option "Same for all keys", which stands for a field of the plugin-wide form; see [Global settings](../guide/global-settings.md#the-same-value-for-all-keys). At most 8 fields. |
-| `.dynamic()` | `dynamic` | choice | Options come from the plugin's `choices` handler each time the form opens. |
+| `.dynamic()` | `dynamic` | choice | Options come from the plugin's `choices` handler each time the form opens, and again when the user picks something in another dynamic choice. In the manifest, a note can have it too: see `form.notice`. |
 | `.collapsed()` | `collapsed` | section | Hides its fields until the user opens it. |
 | `.extensions(&["wav", "ogg"])` | `extensions` | file | The file types offered, without the dot. |
 | `.visible_when(key, value)` | `visible_when` | all | Shown only while field `key` holds `value`. |

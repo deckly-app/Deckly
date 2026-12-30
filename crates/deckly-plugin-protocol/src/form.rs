@@ -120,7 +120,9 @@ pub struct Field {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<Choice>,
     /// The options of a choice come from the plugin when the form opens
-    /// (`get_choices`).
+    /// (`get_choices`). A note with a key asks the same way, again and again
+    /// while the form is open: it shows the error the plugin answers, and
+    /// nothing when there is none.
     #[serde(default, skip_serializing_if = "is_false")]
     pub dynamic: bool,
     /// A section whose fields stay hidden until the user opens it.
