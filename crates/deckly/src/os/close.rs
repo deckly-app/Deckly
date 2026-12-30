@@ -75,10 +75,60 @@ fn unquoted(app: &str) -> &str {
     app.trim().trim_matches('"').trim()
 }
 
+/// How an application is made to end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum How {
+    /// As its close button would; it may save, ask or refuse.
+    Ask,
+    /// At once: what is not saved is lost.
+    Force,
+}
+
 /// Asks the application's windows to close, or its processes to end when it
 /// has no window. An application that is not running is an error, so the key
 /// shows that nothing happened.
 pub fn close(app: &str) -> Result<Closed, String> {
+    quit(&[app.to_owned()], How::Ask)
+}
+
+/// Ends the application that runs under one of these names. The next name is
+/// tried only when nothing runs under the one before it.
+pub fn quit(names: &[String], how: How) -> Result<Closed, String> {
+    let mut missing = None;
+    for name in names {
+        if let Some(closed) = end(name, how)? {
+            return Ok(closed);
+        }
+        missing.get_or_insert(name);
+    }
+    Err(match missing.and_then(|name| target(name)) {
+        Some(rule) => format!("{} is not running", rule.id),
+        None => "this key names no program that could be closed".into(),
+    })
+}
+
+/// Brings a window of the application that runs under one of these names to
+/// the front. `false` when it does not run, or when the desktop does not let
+/// Deckly find or raise its windows: opening it is then the next best thing.
+pub fn bring_to_front(names: &[String]) -> Result<bool, String> {
+    for name in names {
+        let Some(rule) = target(name).filter(|rule| !is_deckly(rule)) else {
+            continue;
+        };
+        if platform::bring_to_front(&rule, chosen_file(name))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn chosen_file(app: &str) -> Option<&Path> {
+    let file = Path::new(unquoted(app));
+    (file.is_absolute() && file.is_file()).then_some(file)
+}
+
+/// `None` when the application is not running.
+fn end(app: &str, how: How) -> Result<Option<Closed>, String> {
     if unquoted(app).is_empty() {
         return Err("no application chosen".into());
     }
@@ -91,22 +141,25 @@ pub fn close(app: &str) -> Result<Closed, String> {
     if is_deckly(&rule) {
         return Err("Deckly does not close itself".into());
     }
-    let file = Path::new(unquoted(app));
-    let file = (file.is_absolute() && file.is_file()).then_some(file);
+    let file = chosen_file(app);
+    let processes = || match platform::end_processes(&rule, file, how)? {
+        0 => Ok(None),
+        n => Ok(Some(Closed::Processes(n))),
+    };
+    if how == How::Force {
+        return processes();
+    }
     let windows = platform::close_windows(&rule, file)?;
     let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
     if windows > 0 {
         remember(&mut asked, &rule.id, Instant::now());
-        return Ok(Closed::Windows(windows));
+        return Ok(Some(Closed::Windows(windows)));
     }
     if still_closing(&asked, &rule.id, Instant::now()) {
         return Err(format!("{} was just asked to close", rule.id));
     }
     drop(asked);
-    match platform::end_processes(&rule, file)? {
-        0 => Err(format!("{} is not running", rule.id)),
-        n => Ok(Closed::Processes(n)),
-    }
+    processes()
 }
 
 fn remember(asked: &mut Vec<(String, Instant)>, id: &str, now: Instant) {
@@ -177,9 +230,17 @@ pub fn note() -> &'static str {
     }
 }
 
+/// Why bringing an application to the front may only open it here.
+pub fn front_note() -> Option<&'static str> {
+    #[cfg(target_os = "linux")]
+    return linux::front_limitation();
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 mod platform {
-    use super::{AppRule, Path};
+    use super::{AppRule, How, Path};
 
     const UNSUPPORTED: &str = "Closing applications is not supported on this system.";
 
@@ -187,8 +248,12 @@ mod platform {
         Err(UNSUPPORTED.into())
     }
 
-    pub fn end_processes(_: &AppRule, _: Option<&Path>) -> Result<usize, String> {
+    pub fn end_processes(_: &AppRule, _: Option<&Path>, _: How) -> Result<usize, String> {
         Err(UNSUPPORTED.into())
+    }
+
+    pub fn bring_to_front(_: &AppRule, _: Option<&Path>) -> Result<bool, String> {
+        Ok(false)
     }
 }
 

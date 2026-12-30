@@ -15,7 +15,7 @@ use crate::plugins::{self, Overlay};
 use crate::protect::{self, Verdict};
 use crate::render::{self, Answer, Live, Renderer};
 use crate::sequence::{self, Press, Step};
-use crate::{audio, store, timer};
+use crate::{audio, store, timer, web_request};
 use deckly_core::profile::{DEFAULT_PROFILE_NAME, MAX_FOLDER_DEPTH};
 use deckly_core::{
     DeviceKind, DeviceModel, KeyConfig, LockLook, Orientation, Page, Profile, Protection, Settings,
@@ -498,6 +498,17 @@ impl State {
         }
     }
 
+    /// The profile after this one, among those for the same model in the
+    /// order they are listed; the first one follows the last. `None` when
+    /// there is no other.
+    fn next_profile(&self, id: &str) -> Option<String> {
+        let kind = self.profile(id)?.device;
+        let same: Vec<&Profile> = self.profiles.iter().filter(|p| p.device == kind).collect();
+        let at = same.iter().position(|p| p.id == id)?;
+        let next = same.get(at + 1).or_else(|| same.first())?;
+        (next.id != id).then(|| next.id.clone())
+    }
+
     /// The connected devices as the tray menu lists them.
     pub fn tray_devices(&self) -> Vec<tray::Device> {
         self.devices
@@ -639,7 +650,15 @@ pub type Repaint = Arc<dyn Fn() + Send + Sync>;
 
 /// An action to run: the device, the context of the key that shows a failure,
 /// and the action.
-type Job = (Handle, String, KeyConfig);
+type Job = (Handle, String, KeyConfig, Run);
+
+/// Which of a key's two behaviors a job is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Run {
+    Press,
+    /// The key was held; only some have something to do then.
+    Hold,
+}
 
 /// What the runtime knows about one connected device.
 struct Link {
@@ -726,7 +745,14 @@ struct Pending {
     exit: Option<folder_exit::Source>,
 }
 
-/// What Multi Action and Key Logic keys are doing, by context.
+/// A pressed key that does something else when it is held.
+struct Undecided {
+    since: Instant,
+    handle: Handle,
+    key: KeyConfig,
+}
+
+/// What Multi Action, Key Logic and long press keys are doing, by context.
 #[derive(Default)]
 struct Groups {
     /// Running sequences and what cancels each.
@@ -734,6 +760,7 @@ struct Groups {
     /// Pressed to cancel a run; the release must not start another.
     cancelling: HashSet<String>,
     presses: HashMap<String, Pending>,
+    undecided: HashMap<String, Undecided>,
     exits: HashMap<String, folder_exit::Source>,
 }
 
@@ -805,6 +832,17 @@ pub fn start(state: Shared, repaint: Repaint, host: Option<Host>) -> Sender<Msg>
                 Some(at) => match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
                     Ok(msg) => msg,
                     Err(RecvTimeoutError::Timeout) => {
+                        // Only now that no message waits: after a slow redraw
+                        // the release may be among them, and a short press
+                        // must not quit an application.
+                        let tools = Tools {
+                            state: &state,
+                            actions: &actions,
+                            host: host.as_ref(),
+                            links: &links,
+                            results: &step_tx,
+                        };
+                        hold_timers(&tools, &mut groups, Instant::now());
                         fall_asleep(&state, &devices, &mut links);
                         refresh(&state, &devices, &mut renderer, &mut links, host.as_ref());
                         // The editor animates its keys itself.
@@ -867,6 +905,7 @@ pub fn start(state: Shared, repaint: Repaint, host: Option<Host>) -> Sender<Msg>
                         .collect();
                     drop(s);
                     groups.presses.retain(|_, p| p.handle != handle);
+                    groups.undecided.retain(|_, u| u.handle != handle);
                     held_back.retain(|&(h, _)| h != handle);
                     let link = links.remove(&handle);
                     if let (Some(host), Some(link)) = (&host, link) {
@@ -963,6 +1002,13 @@ pub fn start(state: Shared, repaint: Repaint, host: Option<Host>) -> Sender<Msg>
                         put_to_sleep(&state, &devices, &mut links, vec![handle]);
                     }
                     repaint();
+                }
+                Msg::Outcome(handle, context, Ok(Outcome::Request(url))) => {
+                    let results = step_tx.clone();
+                    web_request::start(url, move |result| {
+                        let result = result.map(|()| Outcome::Done);
+                        let _ = results.send(Msg::Outcome(handle, context.clone(), result));
+                    });
                 }
                 Msg::Outcome(handle, context, result) => {
                     apply_outcome(&state, &devices, handle, &context, result);
@@ -1265,13 +1311,46 @@ fn dispatch(
         Some(hit) if hit.config.action == actions::TIMER => {
             lock(tools.state).timer_key(handle, &hit.context, &hit.config, pressed);
         }
+        Some(hit) if actions::has_long_press(&hit.config) => {
+            long_press_key(tools, groups, handle, hit, pressed);
+        }
         Some(hit) if pressed => {
-            let _ = tools.actions.send((handle, hit.context, hit.config));
+            let _ = tools
+                .actions
+                .send((handle, hit.context, hit.config, Run::Press));
         }
         _ => {}
     }
     if let Some(source) = exit {
         lock(tools.state).arm_folder_exit(source, Instant::now());
+    }
+}
+
+/// A key with a long press waits: released in time it was a press, else
+/// [`hold_timers`] has decided already. A protected key had its own gesture
+/// and is never held here, so it only does what a press does.
+fn long_press_key(tools: &Tools, groups: &mut Groups, handle: Handle, hit: KeyHit, pressed: bool) {
+    if pressed {
+        let undecided = Undecided {
+            since: Instant::now(),
+            handle,
+            key: hit.config,
+        };
+        groups.undecided.insert(hit.context, undecided);
+    } else if let Some(press) = groups.undecided.remove(&hit.context) {
+        let _ = tools
+            .actions
+            .send((handle, hit.context, press.key, Run::Press));
+    }
+}
+
+/// Runs what holding does for the keys held long enough by `now`.
+fn hold_timers(tools: &Tools, groups: &mut Groups, now: Instant) {
+    let due = |u: &Undecided| now.saturating_duration_since(u.since) >= sequence::HOLD;
+    for (context, held) in groups.undecided.extract_if(|_, u| due(u)) {
+        let _ = tools
+            .actions
+            .send((held.handle, context, held.key, Run::Hold));
     }
 }
 
@@ -1574,7 +1653,9 @@ fn trigger(
     } else if step.plugin {
         plugin_step(tools.state, tools.host, tools.links, handle, &step, true);
     } else {
-        let _ = tools.actions.send((handle, context.to_owned(), step.key));
+        let _ = tools
+            .actions
+            .send((handle, context.to_owned(), step.key, Run::Press));
     }
 }
 
@@ -1713,8 +1794,8 @@ fn next_sleep(state: &Shared, links: &Links) -> Option<Instant> {
 }
 
 /// How long the event loop waits for the next message: until a device should
-/// sleep, until a plugin's Alert/OK mark ends, until a Key Logic press is
-/// decided, until the foreground has settled, or until a folder's countdown
+/// sleep, until a plugin's Alert/OK mark ends, until a Key Logic press
+/// or a long press is decided, until the foreground has settled, or until a folder's countdown
 /// moves on. Animated keys add their next frame to this.
 fn next_wake(state: &Shared, links: &Links, groups: &Groups) -> Option<Instant> {
     let sleep = next_sleep(state, links);
@@ -1739,6 +1820,7 @@ fn next_wake(state: &Shared, links: &Links, groups: &Groups) -> Option<Instant> 
                 .flatten(),
         )
         .chain(groups.presses.values().filter_map(|p| p.press.deadline()))
+        .chain(groups.undecided.values().map(|u| u.since + sequence::HOLD))
         .chain(
             links
                 .values()
@@ -1845,11 +1927,14 @@ fn sleep_after(settings: &Settings, serial: &str) -> Option<Duration> {
 fn start_action_worker(results: Sender<Msg>, gate: Gate) -> Sender<Job> {
     let (tx, rx) = channel::<Job>();
     let run = move || {
-        while let Ok((handle, context, key)) = rx.recv() {
+        while let Ok((handle, context, key, run)) = rx.recv() {
             if gate.blocks(&key.action) {
                 continue;
             }
-            let outcome = actions::run(&key);
+            let outcome = match run {
+                Run::Press => actions::run(&key),
+                Run::Hold => actions::run_held(&key),
+            };
             if results
                 .send(Msg::Outcome(handle, context, outcome))
                 .is_err()
@@ -1890,8 +1975,9 @@ fn apply_outcome(
         s.set_page(&profile_id, n);
     };
     match result {
-        // Sleep is handled by the runtime loop, which owns the device links.
-        Ok(Outcome::Done | Outcome::Sleep) => {}
+        // Sleep is handled by the runtime loop, which owns the device links,
+        // and so is a request, which reports back later.
+        Ok(Outcome::Done | Outcome::Sleep | Outcome::Request(_)) => {}
         Ok(Outcome::NextPage) => go_to_page(&mut s, (page + 1) % pages.max(1)),
         Ok(Outcome::PreviousPage) => go_to_page(
             &mut s,
@@ -1918,6 +2004,12 @@ fn apply_outcome(
                 s.assign(&serial, id);
             } else {
                 s.fail(context, "Switch Profile: that profile no longer exists");
+            }
+        }
+        Ok(Outcome::NextProfile) => {
+            // The only profile for this model stays.
+            if let Some(id) = s.next_profile(&profile_id) {
+                s.assign(&serial, id);
             }
         }
         Ok(Outcome::Brightness(change)) => {
@@ -2470,7 +2562,7 @@ mod tests {
         for pressed in [true, false, true] {
             bench.key(&key, pressed);
         }
-        let (_, _, member) = bench.actions_rx.try_recv().unwrap();
+        let (_, _, member, _) = bench.actions_rx.try_recv().unwrap();
         assert_eq!(member.action, actions::NEXT_PAGE);
         bench.key(&key, false);
         assert!(bench.groups.presses.is_empty());
@@ -2784,15 +2876,19 @@ mod tests {
         let worker = start_action_worker(results, gate.clone());
         // No key is recorded, so even a failure types nothing.
         let blocked = KeyConfig::new(actions::HOTKEY, json!({}));
-        worker.send((1, "p.0".into(), blocked.clone())).unwrap();
+        let held = (1, "p.0".into(), blocked.clone(), Run::Hold);
+        worker.send(held).unwrap();
+        worker
+            .send((1, "p.0".into(), blocked.clone(), Run::Press))
+            .unwrap();
         let next = KeyConfig::new(actions::NEXT_PAGE, json!({}));
-        worker.send((1, "p.1".into(), next)).unwrap();
+        worker.send((1, "p.1".into(), next, Run::Press)).unwrap();
         assert!(matches!(
             outcomes.recv(),
             Ok(Msg::Outcome(1, _, Ok(Outcome::NextPage)))
         ));
         gate.set_locked(false);
-        worker.send((1, "p.0".into(), blocked)).unwrap();
+        worker.send((1, "p.0".into(), blocked, Run::Press)).unwrap();
         assert!(matches!(
             outcomes.recv(),
             Ok(Msg::Outcome(1, context, Err(_))) if context == "p.0"
@@ -2823,7 +2919,7 @@ mod tests {
         for pressed in [true, false, true] {
             bench.key(&key, pressed);
         }
-        let (_, _, member) = bench.actions_rx.try_recv().unwrap();
+        let (_, _, member, _) = bench.actions_rx.try_recv().unwrap();
         assert_eq!(member.action, actions::NEXT_PAGE);
     }
 
@@ -3102,7 +3198,10 @@ mod tests {
         }
 
         fn ran(&self) -> Vec<String> {
-            self.jobs.try_iter().map(|(_, _, key)| key.action).collect()
+            self.jobs
+                .try_iter()
+                .map(|(_, _, key, _)| key.action)
+                .collect()
         }
 
         fn refresh(&mut self) {
@@ -3229,6 +3328,104 @@ mod tests {
         deck.key(0, true);
         assert_eq!(deck.ran().len(), 1);
         assert!(!deck.wake(Duration::ZERO));
+    }
+
+    fn open_key(long_press: &str) -> KeyConfig {
+        let settings = json!({"path": "deckly-no-such-program", "long_press": long_press});
+        KeyConfig::new(actions::OPEN, settings)
+    }
+
+    impl Deck {
+        /// The loop deciding long presses `later` after now.
+        fn hold(&mut self, later: Duration) {
+            let tools = Tools {
+                state: &self.state,
+                actions: &self.actions,
+                host: None,
+                links: &self.links,
+                results: &self.results,
+            };
+            hold_timers(&tools, &mut self.groups, Instant::now() + later);
+        }
+
+        fn runs(&self) -> Vec<Run> {
+            self.jobs.try_iter().map(|(_, _, _, run)| run).collect()
+        }
+    }
+
+    #[test]
+    fn a_long_press_key_opens_on_release_and_quits_when_held() {
+        let mut deck = Deck::new(open_key("quit"));
+        deck.key(0, true);
+        assert!(deck.runs().is_empty());
+        let wake = next_wake(&deck.state, &deck.links, &deck.groups).unwrap();
+        assert!(wake <= Instant::now() + sequence::HOLD);
+        deck.hold(Duration::ZERO);
+        deck.key(0, false);
+        assert_eq!(deck.runs(), [Run::Press]);
+        // Held, it quits once, and the release opens nothing.
+        deck.key(0, true);
+        deck.hold(sequence::HOLD);
+        assert_eq!(deck.runs(), [Run::Hold]);
+        deck.hold(sequence::HOLD * 3);
+        deck.key(0, false);
+        assert!(deck.runs().is_empty());
+        assert!(deck.groups.undecided.is_empty());
+    }
+
+    #[test]
+    fn an_open_key_without_a_long_press_opens_at_once() {
+        let mut deck = Deck::new(open_key(""));
+        deck.key(0, true);
+        assert_eq!(deck.runs(), [Run::Press]);
+        deck.hold(sequence::HOLD);
+        deck.key(0, false);
+        assert!(deck.runs().is_empty());
+    }
+
+    #[test]
+    fn a_protected_long_press_key_opens_after_its_gesture() {
+        let mut key = open_key("force_quit");
+        key.protect = Some(Protection::hold());
+        let mut deck = Deck::new(key);
+        deck.key(0, true);
+        deck.wake(Duration::from_secs(2));
+        assert_eq!(deck.runs(), [Run::Press]);
+        deck.hold(sequence::HOLD);
+        deck.key(0, false);
+        assert!(deck.runs().is_empty());
+    }
+
+    #[test]
+    fn next_profile_goes_round_the_profiles_of_the_device() {
+        let deck = Deck::new(KeyConfig::new(
+            actions::SWITCH_PROFILE,
+            json!({"next": true}),
+        ));
+        let next = |deck: &Deck| {
+            let result = Ok(Outcome::NextProfile);
+            apply_outcome(&deck.state, &deck.devices, 1, "x", result);
+            let s = lock(&deck.state);
+            s.assigned("S1").unwrap().name.clone()
+        };
+        let kind = {
+            let mut s = lock(&deck.state);
+            s.profiles[0].name = "A".into();
+            s.profiles[0].device
+        };
+        // Alone, it stays, and that is no failure.
+        assert_eq!(next(&deck), "A");
+        assert!(lock(&deck.state).notice.is_none());
+        let other = DeviceKind::Mini;
+        assert_ne!(kind, other);
+        lock(&deck.state).profiles.extend([
+            Profile::new("Other model", other),
+            Profile::new("B", kind),
+            Profile::new("C", kind),
+        ]);
+        assert_eq!(next(&deck), "B");
+        assert_eq!(next(&deck), "C");
+        assert_eq!(next(&deck), "A");
     }
 
     #[test]

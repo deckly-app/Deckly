@@ -3,7 +3,7 @@
 //! script, a command-line tool) gets a termination signal through `pkill`,
 //! which matches the process name the system keeps, at most 16 characters.
 
-use super::literal_pattern;
+use super::{How, literal_pattern};
 use crate::os::active_window::macos::names;
 use deckly_core::AppRule;
 use objc2_app_kit::NSWorkspace;
@@ -27,11 +27,43 @@ pub fn close_windows(rule: &AppRule, _: Option<&Path>) -> Result<usize, String> 
     Ok(asked)
 }
 
-/// `pkill` ends only this user's processes and exits with 0 when one matched.
-pub fn end_processes(rule: &AppRule, _: Option<&Path>) -> Result<usize, String> {
+/// Opens the running application's own bundle again, as a click on its Dock
+/// icon does: the system brings it to the front and starts no second one. An
+/// application may not activate another by itself since macOS 14.
+pub fn bring_to_front(rule: &AppRule, _: Option<&Path>) -> Result<bool, String> {
+    for app in NSWorkspace::sharedWorkspace().runningApplications().iter() {
+        if !rule.matches(&names(&app)) {
+            continue;
+        }
+        let bundle = app.bundleURL().and_then(|url| url.path());
+        if let Some(bundle) = bundle.filter(|path| path.to_string().ends_with(".app")) {
+            return crate::os::open_url(&bundle.to_string()).map(|()| true);
+        }
+    }
+    Ok(false)
+}
+
+/// Applications are forced through the workspace, which knows them by more
+/// names; any other program by `pkill`, which ends only this user's processes
+/// and exits with 0 when one matched.
+pub fn end_processes(rule: &AppRule, _: Option<&Path>, how: How) -> Result<usize, String> {
+    if how == How::Force {
+        let forced = NSWorkspace::sharedWorkspace()
+            .runningApplications()
+            .iter()
+            .filter(|app| rule.matches(&names(app)) && app.forceTerminate())
+            .count();
+        if forced > 0 {
+            return Ok(forced);
+        }
+    }
+    let signal = match how {
+        How::Ask => "-TERM",
+        How::Force => "-KILL",
+    };
     let uid = user_id().ok_or("cannot tell whose programs to look at")?;
     let status = Command::new("/usr/bin/pkill")
-        .args(["-TERM", "-x", "-U", &uid, "--", &literal_pattern(&rule.id)])
+        .args([signal, "-x", "-U", &uid, "--", &literal_pattern(&rule.id)])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

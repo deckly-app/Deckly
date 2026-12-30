@@ -34,8 +34,9 @@ Deckly's Timer action (`com.deckly.system.timer`): `timer.rs`,
 
 ## Unknown
 
-- The official action's UUID and settings in profile files, so importing it
-  is not possible yet. Imported keys with an unknown official UUID stay
+- The official action's settings in profile files, so importing it is not
+  possible yet. Its UUID is `com.elgato.streamdeck.system.timer`
+  ([seen later](2026-12-30-imported-key-settings.md)). Imported keys with an unknown official UUID stay
   unsupported, as before.
 - Whether the official action plays a sound, which one, whether a second
   press pauses, resets or cancels, and what the key shows when it ends.

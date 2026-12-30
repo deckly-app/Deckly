@@ -10,7 +10,8 @@ proposal; the project owner decides.
 
 1. **Finish what is already written.** `feature/wallpaper-slideshow` is not in
    `main` and has a merge conflict. Timer and Close are merged.
-2. **Stop losing settings on import.** Small fixes, listed below.
+2. **Stop losing settings on import.** Done; what
+   remains is below.
 3. **Soundboard, Hotkey Switch and the richer System actions.** With Timer they
    close the gap in built-in actions for key-only devices.
 4. **OBS plugin, then window control.** See the plugins below.
@@ -24,15 +25,15 @@ proposal; the project owner decides.
 | --- | --- | --- |
 | Multi Action, Switch, Random, Key Logic, Delay | Yes | None seen |
 | Create Folder, Previous, Next, Go to Page, Page Indicator | Yes | None seen |
-| Switch Profile | Partly | No "Next Profile" |
+| Switch Profile | Yes | No choice of a page or another device |
 | Sleep | Yes | None seen |
-| Brightness | Yes | Not imported |
+| Brightness | Yes | None seen |
 | Multimedia | Yes | None seen |
 | Close | Partly | No force quit; more on `fix/finish-close-action` |
 | Open | Yes | Deckly also takes commands, monitor and window state |
-| Open Application | Partly, as Open | No long press to quit, no "bring to front" setting |
-| Website | Partly | Default browser only; no background GET request |
-| Text | Partly | Types only; no paste from the clipboard |
+| Open Application | Yes, as Open | None seen |
+| Website | Yes | None seen |
+| Text | Yes | Its own hotkey besides the text is left out |
 | Hotkey | Partly | No presets, no list of keys to pick from |
 | Hotkey Switch | **No** | Whole action |
 | Timer | Yes | Import from the official app |
@@ -42,15 +43,17 @@ proposal; the project owner decides.
 
 ## Settings lost on import
 
-Read from `official.rs`:
+Brightness, Next Profile, pasted text, a website's browser or background
+request, and an application's long press and "bring to front" are imported since
+2026-12-30 ([evidence](clean-room/2026-12-30-imported-key-settings.md)). The
+import result names every setting that cannot come along as it was.
 
-- Brightness keys are reported as unsupported although Deckly has the action.
-- "Next Profile" becomes a Switch Profile key without a profile, which fails.
-- A Text key set to paste becomes one that types.
-- A Website key loses its browser and the background request.
-- An Open Application key loses its long press and "bring to front".
+- The brightness levels High, Medium, Low and Min become a percentage Deckly
+  chose, since the official ones are not known.
+- Switch Profile loses a certain page or device, which Deckly does not have.
+- A Close key with force quit stays unsupported.
 - Soundboard and Hotkey Switch keys have no action to become yet. Timer has
-  one, but the official Timer's ID and settings are not known.
+  one, and the official ID is known now, but not its settings.
 
 ## Editor
 

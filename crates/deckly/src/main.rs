@@ -41,6 +41,7 @@ mod update;
 mod video;
 mod video_setup;
 mod wallpaper;
+mod web_request;
 
 fn main() -> eframe::Result {
     // Deckly runs each plugin through a copy of itself in guard mode.

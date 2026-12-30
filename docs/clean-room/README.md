@@ -48,6 +48,7 @@ Rules (see `AGENTS.md` for the full version):
 | 2026-11-22 | [Close action](2026-11-22-close-action.md) | Closing an application's windows or ending its process, per platform |
 | 2026-11-27 | [Timer action](2026-11-27-timer-action.md) | Countdown on a key, pause, reset, sounds, what is known of the official action |
 | 2026-12-28 | [Official app 8.0: full walk through](2026-12-28-app-8-audit.md) | Every tab, menu and built-in action of 8.0, Ideas, AI tab, MCP server tools, virtual deck |
+| 2026-12-30 | [Settings of imported keys](2026-12-30-imported-key-settings.md) | Brightness, Next Profile, pasted text, browser and background request, long press; pasting and requests per platform |
 
 ## Open questions
 

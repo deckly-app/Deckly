@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 /// A second press this soon after the first is a double press.
 const DOUBLE_PRESS: Duration = Duration::from_millis(300);
 /// Held this long, a press is a hold.
-const HOLD: Duration = Duration::from_millis(500);
+pub const HOLD: Duration = Duration::from_millis(500);
 /// How long a single press holds its action's virtual key down.
 pub const TAP: u32 = 60;
 

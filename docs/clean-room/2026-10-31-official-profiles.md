@@ -162,7 +162,9 @@
   shows nothing of the user's yet and the profile is for its model, so importing
   again later moves no device. Checked by
   `runtime::tests::a_device_takes_its_official_profile_unless_it_has_one_of_the_users`.
-- A website address without a scheme gets `https://`.
+- A website address without a scheme gets `http://`, as in the official app. This
+  and the other settings of Brightness, Switch Profile, Text, Website and Open
+  Application are in [Settings of imported keys](2026-12-30-imported-key-settings.md).
 - Pictures are copied to `images/<profile>/<page>/` in the settings folder and
   removed with the profile.
 - Only files listed from the source are opened, so a picture path in a manifest

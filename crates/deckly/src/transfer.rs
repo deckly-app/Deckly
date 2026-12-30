@@ -815,6 +815,9 @@ fn merge_report(into: &mut Report, from: &Report) {
     for (family, n) in &from.fonts {
         *into.fonts.entry(family.clone()).or_default() += n;
     }
+    for (what, n) in &from.lost {
+        *into.lost.entry(*what).or_default() += n;
+    }
     for (id, n) in &from.unsupported {
         *into.unsupported.entry(id.clone()).or_default() += n;
     }
@@ -913,6 +916,20 @@ fn report_sections(report: &Report, installed: impl Fn(&str) -> bool) -> Vec<Sec
                 Tone::Todo,
                 title,
                 "They stay on their keys and do nothing for now.",
+            )
+        });
+    }
+    if !report.lost.is_empty() {
+        let line = |(what, n): (&official::Lost, &usize)| {
+            let (key, note) = what.words();
+            format!("{} {note}", count(*n, key))
+        };
+        sections.push(Section {
+            lines: report.lost.iter().map(line).collect(),
+            ..Section::new(
+                Tone::Todo,
+                "Key settings to check".to_owned(),
+                "These keys work, but one of their settings could not come along as it was.",
             )
         });
     }
@@ -1421,6 +1438,23 @@ mod tests {
                 .iter()
                 .all(|s| !s.title.contains("font"))
         );
+    }
+
+    #[test]
+    fn a_setting_that_did_not_come_along_is_named() {
+        let mut report = Report::default();
+        report.lost.insert(official::Lost::BrightnessLevel, 2);
+        report.lost.insert(official::Lost::ProfilePage, 1);
+        let mut total = Report::default();
+        merge_report(&mut total, &report);
+        merge_report(&mut total, &report);
+        let sections = report_sections(&total, |_| true);
+        let section = &sections[0];
+        assert_eq!(section.tone, Tone::Todo);
+        assert_eq!(section.title, "Key settings to check");
+        assert!(section.lines[0].starts_with("4 Brightness keys set to High"));
+        assert!(section.lines[1].starts_with("2 Switch Profile keys for a certain page"));
+        assert!(report_sections(&Report::default(), |_| true).is_empty());
     }
 
     #[test]

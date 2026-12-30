@@ -5,9 +5,10 @@
 //! wrong type read as missing, and [`Profile::sanitize`] has the last word.
 //! Plugin actions keep their UUID and settings, so they start working once
 //! their plugin is installed. Official built-in actions without a Deckly
-//! counterpart stay on their key the same way and are listed in the report.
+//! counterpart stay on their key the same way and are listed in the report,
+//! and so is every setting of a translated action that could not come along.
 
-use crate::actions;
+use crate::actions::{self, LongPress, WebsiteMode};
 use crate::os::{Hotkey, MediaKey};
 use deckly_core::profile::{self, MAX_FOLDERS, MAX_GROUP_ACTIONS, MAX_PAGES, group_count};
 use deckly_core::{
@@ -60,6 +61,63 @@ pub struct Report {
     /// Keys whose title sets an outline thickness. Deckly draws its own
     /// outline and keeps none.
     pub outlines: usize,
+    /// Settings that did not come along, and the keys that had them.
+    pub lost: BTreeMap<Lost, usize>,
+}
+
+/// A setting of a translated key that Deckly could not carry over as it was.
+/// The key works without it, and the report says so.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Lost {
+    BrightnessLevel,
+    ProfileName,
+    ProfilePage,
+    ProfileDevice,
+    Browser,
+    TextMode,
+    TextHotkey,
+    LongPress,
+}
+
+impl Lost {
+    /// The kind of key, and what happened to it.
+    pub fn words(self) -> (&'static str, &'static str) {
+        match self {
+            Self::BrightnessLevel => (
+                "Brightness key",
+                "set to High, Medium, Low or Minimum: the exact level is not known, so Deckly \
+                 uses 75, 50, 25 or 5%.",
+            ),
+            Self::ProfileName => (
+                "Switch Profile key",
+                "without a readable profile: choose the profile again.",
+            ),
+            Self::ProfilePage => (
+                "Switch Profile key",
+                "for a certain page: Deckly opens the page the profile showed last.",
+            ),
+            Self::ProfileDevice => (
+                "Switch Profile key",
+                "for a certain device: in Deckly a key switches the device it is on.",
+            ),
+            Self::Browser => (
+                "Website key",
+                "without a readable browser: the default browser is used.",
+            ),
+            Self::TextMode => (
+                "Text key",
+                "without a choice between typing and pasting: the text is typed.",
+            ),
+            Self::TextHotkey => (
+                "Text key",
+                "with a hotkey besides the text: it was left out.",
+            ),
+            Self::LongPress => (
+                "Open key",
+                "with an unknown long press: holding the key does nothing now.",
+            ),
+        }
+    }
 }
 
 /// The page or profile UUID a folder is named after: the plain UUID, or the
@@ -518,8 +576,7 @@ impl Run<'_> {
             }
             "com.elgato.streamdeck.profile.backtoparent" => (actions::PARENT_FOLDER, json!({})),
             "com.elgato.streamdeck.profile.rotate" => {
-                let id = folder_id(text(s, "ProfileUUID")).unwrap_or_default();
-                (actions::SWITCH_PROFILE, json!({ "profile": id }))
+                (actions::SWITCH_PROFILE, self.switch_profile(s))
             }
             "com.elgato.streamdeck.page.previous" => (actions::PREVIOUS_PAGE, json!({})),
             "com.elgato.streamdeck.page.next" => (actions::NEXT_PAGE, json!({})),
@@ -534,22 +591,18 @@ impl Run<'_> {
             "com.elgato.streamdeck.system.open" => {
                 (actions::OPEN, json!({ "path": text(s, "path") }))
             }
-            "com.elgato.streamdeck.system.openapp" => (actions::OPEN, open_app(s)),
+            "com.elgato.streamdeck.system.openapp" => (actions::OPEN, self.open_app(s)),
             // Deckly only asks politely; a key that forces stays as it is
             // rather than doing less than it says.
             "com.elgato.streamdeck.system.close" if !actions::bool_setting(s, "forceQuit") => {
                 (actions::CLOSE, json!({ "app": text(s, "path") }))
             }
-            "com.elgato.streamdeck.system.website" => {
-                (actions::WEBSITE, json!({ "url": web_address(s) }))
-            }
-            "com.elgato.streamdeck.system.text" => (
-                actions::TEXT,
-                json!({
-                    "text": text(s, "pastedText"),
-                    "enter": actions::bool_setting(s, "isSendingEnter"),
-                }),
-            ),
+            "com.elgato.streamdeck.system.website" => (actions::WEBSITE, self.website(s)),
+            "com.elgato.streamdeck.system.text" => (actions::TEXT, self.text(s)),
+            "com.elgato.streamdeck.system.keybrightness" => match self.brightness(s) {
+                Some(settings) => (actions::BRIGHTNESS, settings),
+                None => return self.unsupported(uuid, s),
+            },
             "com.elgato.streamdeck.system.sleep" => (actions::SLEEP, json!({})),
             "com.elgato.streamdeck.system.multimedia" => match media_key(s) {
                 Some(media) => (actions::MULTIMEDIA, json!({ "media": media.id() })),
@@ -559,6 +612,129 @@ impl Run<'_> {
             other => return (other.to_owned(), s.clone()),
         };
         (action.to_owned(), settings)
+    }
+
+    fn lose(&mut self, what: Lost) {
+        *self.report.lost.entry(what).or_default() += 1;
+    }
+
+    /// `actionIdx` follows the official list: Increase, Decrease, Max, High,
+    /// Medium, Low, Min. A key nobody changed may lack it and increases.
+    fn brightness(&mut self, s: &Value) -> Option<Value> {
+        let (mode, value) = match s.get("actionIdx") {
+            None => ("up", 10),
+            Some(index) => match index.as_i64()? {
+                0 => ("up", 10),
+                1 => ("down", 10),
+                2 => ("set", 100),
+                level @ 3..=6 => {
+                    self.lose(Lost::BrightnessLevel);
+                    let percent = match level {
+                        3 => 75,
+                        4 => 50,
+                        5 => 25,
+                        // Keys at 0 are dark and cannot be read.
+                        _ => 5,
+                    };
+                    ("set", percent)
+                }
+                _ => return None,
+            },
+        };
+        Some(json!({ "mode": mode, "value": value }))
+    }
+
+    /// Without a profile the key goes to the next one.
+    fn switch_profile(&mut self, s: &Value) -> Value {
+        if !text(s, "DeviceUUID").is_empty() {
+            self.lose(Lost::ProfileDevice);
+        }
+        let name = text(s, "ProfileUUID");
+        if name.is_empty() {
+            return json!({ "profile": "", "next": true });
+        }
+        if number(s, "PageIndex").is_some_and(|page| page > 1) {
+            self.lose(Lost::ProfilePage);
+        }
+        let id = folder_id(name).unwrap_or_else(|| {
+            self.lose(Lost::ProfileName);
+            String::new()
+        });
+        json!({ "profile": id })
+    }
+
+    fn website(&mut self, s: &Value) -> Value {
+        let mut settings = json!({ "url": web_address(s) });
+        // The browser counts only when a browser opens the address.
+        if s.get("openInBrowser").and_then(Value::as_bool) == Some(false) {
+            actions::set_setting(&mut settings, "open", json!(WebsiteMode::Request.id()));
+            return settings;
+        }
+        let browser = text(s, "browser").trim();
+        if is_whole_path(browser) {
+            actions::set_setting(&mut settings, "open", json!(WebsiteMode::Browser.id()));
+            actions::set_setting(&mut settings, "browser", json!(browser));
+        } else if !browser.is_empty() {
+            self.lose(Lost::Browser);
+        }
+        settings
+    }
+
+    fn text(&mut self, s: &Value) -> Value {
+        let typed = s.get("isTypingMode").and_then(Value::as_bool);
+        let content = text(s, "pastedText");
+        // A key nobody set up yet has no fields, and nothing to lose.
+        if typed.is_none() && !content.is_empty() {
+            self.lose(Lost::TextMode);
+        }
+        let hotkey = s.get("Hotkey").unwrap_or(&Value::Null);
+        if number(hotkey, "QTKeyCode").unwrap_or(QT_NO_KEY) != QT_NO_KEY {
+            self.lose(Lost::TextHotkey);
+        }
+        let mut settings = json!({
+            "text": content,
+            "enter": actions::bool_setting(s, "isSendingEnter"),
+        });
+        if typed == Some(false) {
+            actions::set_setting(&mut settings, "paste", json!(true));
+        }
+        settings
+    }
+
+    /// Open Application stores a program, its arguments and two choices.
+    fn open_app(&mut self, s: &Value) -> Value {
+        let program = match text(s, "exec") {
+            "" => text(s, "bundle_path"),
+            exec => exec,
+        };
+        let args = text(s, "args").trim();
+        let quoted = if program.contains(char::is_whitespace) {
+            format!("\"{program}\"")
+        } else {
+            program.to_owned()
+        };
+        let path = if args.is_empty() {
+            quoted
+        } else {
+            format!("{quoted} {args}")
+        };
+        let mut settings = json!({ "path": path });
+        if actions::bool_setting(s, "bring_to_front") {
+            actions::set_setting(&mut settings, "front", json!(true));
+        }
+        let press = match text(s, "long_press") {
+            "" | "none" => LongPress::Nothing,
+            "quit" => LongPress::Quit,
+            "force_kill" => LongPress::ForceQuit,
+            _ => {
+                self.lose(Lost::LongPress);
+                LongPress::Nothing
+            }
+        };
+        if press != LongPress::Nothing {
+            actions::set_setting(&mut settings, "long_press", json!(press.id()));
+        }
+        settings
     }
 
     fn unsupported(&mut self, uuid: &str, settings: &Value) -> (String, Value) {
@@ -645,32 +821,21 @@ fn hex_color(text: &str) -> Option<[u8; 3]> {
     Some([part(0)?, part(2)?, part(4)?])
 }
 
-/// Open Application stores a program and its arguments.
-fn open_app(s: &Value) -> Value {
-    let program = match text(s, "exec") {
-        "" => text(s, "bundle_path"),
-        exec => exec,
-    };
-    let args = text(s, "args").trim();
-    let quoted = if program.contains(char::is_whitespace) {
-        format!("\"{program}\"")
-    } else {
-        program.to_owned()
-    };
-    let path = if args.is_empty() {
-        quoted
-    } else {
-        format!("{quoted} {args}")
-    };
-    json!({ "path": path })
+/// Whether this is a whole path on Windows or macOS, where the official app
+/// runs, and so names a program without a guess.
+fn is_whole_path(text: &str) -> bool {
+    let drive =
+        matches!(text.as_bytes(), [d, b':', b'\\' | b'/', _, ..] if d.is_ascii_alphabetic());
+    drive || (text.starts_with('/') && text.len() > 1)
 }
 
+/// The official app takes an address without a scheme for `http://`.
 fn web_address(s: &Value) -> String {
     let url = text(s, "path").trim();
     if url.is_empty() || url.contains("://") {
         url.to_owned()
     } else {
-        format!("https://{url}")
+        format!("http://{url}")
     }
 }
 
@@ -1113,7 +1278,7 @@ mod tests {
             "Settings": {"path": "example.com/a", "openInBrowser": true}}));
         assert_eq!(
             actions::str_setting(&key.settings, "url"),
-            "https://example.com/a"
+            "http://example.com/a"
         );
 
         let key = one(json!({"UUID": "com.elgato.streamdeck.system.text",
@@ -1142,6 +1307,151 @@ mod tests {
         let key = one(json!({"UUID": "com.elgato.streamdeck.profile.rotate",
             "Settings": {"ProfileUUID": PROFILE.to_uppercase(), "PageIndex": 1}}));
         assert_eq!(actions::str_setting(&key.settings, "profile"), PROFILE);
+    }
+
+    /// One key's action, its settings and what the report says was lost.
+    fn import(uuid: &str, settings: Value) -> (String, Value, Vec<Lost>) {
+        let c = run(json!({ "0,0": {"UUID": uuid, "Settings": settings} }));
+        let key = c.profile.pages[0].keys[&0].clone();
+        assert!(c.report.lost.values().all(|n| *n == 1));
+        (
+            key.action,
+            key.settings,
+            c.report.lost.into_keys().collect(),
+        )
+    }
+
+    #[test]
+    fn brightness_keys_follow_the_official_list() {
+        let import = |s| import("com.elgato.streamdeck.system.keybrightness", s);
+        let level = [Lost::BrightnessLevel];
+        for (settings, mode, value, lost) in [
+            (json!({}), "up", 10, &[][..]),
+            (json!({"actionIdx": 0}), "up", 10, &[]),
+            (json!({"actionIdx": 1}), "down", 10, &[]),
+            (json!({"actionIdx": 2}), "set", 100, &[]),
+            (json!({"actionIdx": 3}), "set", 75, &level),
+            (json!({"actionIdx": 4}), "set", 50, &level),
+            (json!({"actionIdx": 5}), "set", 25, &level),
+            (json!({"actionIdx": 6}), "set", 5, &level),
+        ] {
+            let (action, converted, reported) = import(settings.clone());
+            assert_eq!(action, actions::BRIGHTNESS, "{settings}");
+            assert_eq!(converted, json!({"mode": mode, "value": value}));
+            assert_eq!(reported, lost, "{settings}");
+            // Deckly can run it as it is.
+            assert!(actions::run(&KeyConfig::new(actions::BRIGHTNESS, converted)).is_ok());
+        }
+        for unknown in [json!({"actionIdx": 7}), json!({"actionIdx": "x"})] {
+            let (action, kept, _) = import(unknown.clone());
+            assert_eq!(action, "com.elgato.streamdeck.system.keybrightness");
+            assert_eq!(kept, unknown);
+        }
+    }
+
+    #[test]
+    fn next_profile_is_told_from_a_named_profile() {
+        let import = |device: &str, page: i32, profile: &str| {
+            let settings = json!({"DeviceUUID": device, "PageIndex": page, "ProfileUUID": profile});
+            let (action, settings, lost) = import("com.elgato.streamdeck.profile.rotate", settings);
+            assert_eq!(action, actions::SWITCH_PROFILE);
+            (settings, lost)
+        };
+        let next = json!({"profile": "", "next": true});
+        assert_eq!(import("", 1, ""), (next.clone(), vec![]));
+        assert_eq!(
+            import("@(1)[1/2/3]", 1, ""),
+            (next, vec![Lost::ProfileDevice])
+        );
+        assert_eq!(
+            import("", 1, PROFILE),
+            (json!({"profile": PROFILE}), vec![])
+        );
+        assert_eq!(
+            import("", 3, PROFILE),
+            (json!({"profile": PROFILE}), vec![Lost::ProfilePage])
+        );
+        // Not taken for Next Profile: that would switch to a wrong one.
+        assert_eq!(
+            import("", 1, "?"),
+            (json!({"profile": ""}), vec![Lost::ProfileName])
+        );
+    }
+
+    #[test]
+    fn a_website_keeps_its_browser_or_its_background_request() {
+        let import = |browser: &str, open: bool| {
+            let settings =
+                json!({"browser": browser, "openInBrowser": open, "path": "example.com"});
+            let (_, settings, lost) = import("com.elgato.streamdeck.system.website", settings);
+            (settings, lost)
+        };
+        let url = "http://example.com";
+        assert_eq!(import("", true), (json!({"url": url}), vec![]));
+        for browser in ["C:/Windows/notepad.exe", "/Applications/Firefox.app"] {
+            assert_eq!(
+                import(browser, true),
+                (
+                    json!({"url": url, "open": "browser", "browser": browser}),
+                    vec![]
+                )
+            );
+            // The official app ignores the browser for a background request.
+            assert_eq!(
+                import(browser, false),
+                (json!({"url": url, "open": "get"}), vec![])
+            );
+        }
+        assert_eq!(
+            import("firefox", true),
+            (json!({"url": url}), vec![Lost::Browser])
+        );
+    }
+
+    #[test]
+    fn text_keeps_whether_it_is_typed_or_pasted() {
+        let import = |typing: Value, key: i64| {
+            let settings = json!({
+                "Hotkey": {"KeyModifiers": 0, "QTKeyCode": key, "VKeyCode": -1},
+                "isSendingEnter": true, "isTypingMode": typing, "pastedText": "test"});
+            let (_, settings, lost) = import("com.elgato.streamdeck.system.text", settings);
+            (settings, lost)
+        };
+        let typed = json!({"text": "test", "enter": true});
+        let pasted = json!({"text": "test", "enter": true, "paste": true});
+        assert_eq!(import(json!(true), QT_NO_KEY), (typed.clone(), vec![]));
+        assert_eq!(import(json!(false), QT_NO_KEY), (pasted.clone(), vec![]));
+        assert_eq!(
+            import(Value::Null, QT_NO_KEY),
+            (typed, vec![Lost::TextMode])
+        );
+        assert_eq!(import(json!(false), 88), (pasted, vec![Lost::TextHotkey]));
+    }
+
+    #[test]
+    fn an_application_keeps_its_long_press_and_comes_to_the_front() {
+        let import = |settings: Value| {
+            let (_, settings, lost) = import("com.elgato.streamdeck.system.openapp", settings);
+            (settings, lost)
+        };
+        let app =
+            |press: &str| json!({"exec": "C:/a.exe", "bring_to_front": true, "long_press": press});
+        let front = json!({"path": "C:/a.exe", "front": true});
+        assert_eq!(import(app("none")), (front.clone(), vec![]));
+        assert_eq!(import(app("other")), (front, vec![Lost::LongPress]));
+        for (official, ours) in [("quit", "quit"), ("force_kill", "force_quit")] {
+            assert_eq!(
+                import(app(official)),
+                (
+                    json!({"path": "C:/a.exe", "front": true, "long_press": ours}),
+                    vec![]
+                )
+            );
+        }
+        assert_eq!(
+            import(json!({"exec": "C:/a.exe", "bring_to_front": false})),
+            (json!({"path": "C:/a.exe"}), vec![])
+        );
     }
 
     #[test]
