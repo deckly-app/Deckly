@@ -724,10 +724,17 @@ impl App {
                 return;
             }
             (DragPayload::Member(_), Some(DragLook::Member { image, glyph })) => (*image, *glyph),
-            (DragPayload::Action(uuid), _) => (
-                None,
-                actions::find(uuid).map_or(icon::PUZZLE_PIECE, |a| a.icon),
-            ),
+            (DragPayload::Action(uuid), _) => match actions::find(uuid) {
+                Some(a) => (None, a.icon),
+                None => {
+                    let image = runtime::lock(&self.state)
+                        .catalog
+                        .action(uuid)
+                        .and_then(|(_, a)| a.icon.clone());
+                    let image = image.map(|img| self.image_texture(ctx, &img, 22.0));
+                    (image, icon::PUZZLE_PIECE)
+                }
+            },
             (DragPayload::Key { .. } | DragPayload::Member(_), _) => (None, icon::SQUARE),
         };
         let r = Rect::from_center_size(pos + vec2(20.0, 20.0), Vec2::splat(40.0));
@@ -7061,6 +7068,51 @@ mod action_list_tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn a_dragged_plugin_action_shows_its_own_icon() {
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        let mut app = super::clipboard_tests::editor();
+        let image = Arc::new(plugins::KeyImage {
+            id: 7,
+            img: image::RgbaImage::from_pixel(40, 40, image::Rgba([255; 4])),
+        });
+        let mut with_icon = (*plugin("one", "One")).clone();
+        with_icon.actions[0].icon = Some(image.clone());
+        runtime::lock(&app.state).catalog.plugins = vec![Arc::new(with_icon), plugin("two", "Two")];
+
+        // The textures and the texts drawn under the pointer.
+        let mut drag = |uuid: &str| {
+            let input = egui::RawInput {
+                events: vec![egui::Event::PointerMoved(pos2(50.0, 50.0))],
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::DragAndDrop::set_payload(ui.ctx(), DragPayload::Action(uuid.to_owned()));
+                app.drag_preview(ui.ctx());
+            });
+            output.textures_delta.clear();
+            let icon = app.image_texture(&ctx, &image, 22.0);
+            let drew_icon = output.shapes.iter().any(|s| s.shape.texture_id() == icon);
+            let texts: Vec<String> = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.job.text.clone()),
+                    _ => None,
+                })
+                .collect();
+            (drew_icon, texts)
+        };
+        assert_eq!(drag("one.a"), (true, vec![]));
+        assert_eq!(drag("two.a"), (false, vec![icon::PUZZLE_PIECE.to_owned()]));
+        let brightness = actions::find(actions::BRIGHTNESS).unwrap().icon;
+        assert_eq!(
+            drag(actions::BRIGHTNESS),
+            (false, vec![brightness.to_owned()])
+        );
     }
 
     #[test]
