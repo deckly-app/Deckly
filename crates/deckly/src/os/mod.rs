@@ -17,6 +17,7 @@ pub mod placement;
 pub mod scheme;
 pub mod screen_lock;
 pub mod secrets;
+pub mod text;
 pub mod tray;
 pub mod window;
 

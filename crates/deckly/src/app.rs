@@ -29,7 +29,7 @@ use deckly_core::{
 use deckly_plugin_host::{Host, Status};
 use eframe::egui::{
     self, Align2, Color32, ColorImage, CornerRadius, Rect, RichText, Sense, Stroke, TextureHandle,
-    TextureOptions, Ui, Vec2, pos2, vec2,
+    TextureOptions, Ui, Vec2, emath::GuiRounding as _, pos2, vec2,
 };
 use egui_phosphor::regular as icon;
 use serde_json::{Value, json};
@@ -80,7 +80,7 @@ impl CanvasGeometry {
     const PAGER_GAP: f32 = 44.0;
     const PAGER_HEIGHT: f32 = 20.0;
 
-    fn new(canvas: Rect, columns: u8, rows: u8) -> Self {
+    fn new(canvas: Rect, columns: u8, rows: u8, ppp: f32) -> Self {
         let t = ((canvas.height() - 428.0) / 102.0).clamp(0.0, 1.0);
         let (mut key, mut pitch) = (KEY_SIZE + 6.0 * t, KEY_PITCH + 10.0 * t);
         let span = |n: u8, key: f32, pitch: f32| f32::from(n.saturating_sub(1)) * pitch + key;
@@ -93,13 +93,17 @@ impl CanvasGeometry {
         let fit = (room_h / block(key, pitch))
             .min(room_w / span(columns, key, pitch))
             .clamp(0.3, 1.0);
-        key *= fit;
-        pitch *= fit;
+        // Whole pixels, so that a key's picture is drawn pixel for pixel. Between
+        // pixels it would be blurred.
+        let ppp = ppp.max(0.1);
+        key = (key * fit * ppp).floor() / ppp;
+        pitch = (pitch * fit * ppp).floor() / ppp;
         let size = vec2(span(columns, key, pitch), span(rows, key, pitch));
         let region_top = canvas.top() + Self::HEADER_BOTTOM;
         let free = (canvas.bottom() - region_top - block(key, pitch)).max(0.0);
         let top = region_top + (free / 2.0 - 7.0).max(4.0);
-        let grid = Rect::from_min_size(pos2(canvas.center().x - size.x / 2.0, top), size);
+        let corner = pos2(canvas.center().x - size.x / 2.0, top).round_to_pixels(ppp);
+        let grid = Rect::from_min_size(corner, size);
         let margin = (canvas.width() * 0.055).max(47.0);
         let half = ((canvas.width() - 2.0 * margin).min(1192.0) / 2.0).max(size.x / 2.0);
         Self {
@@ -349,7 +353,7 @@ pub struct App {
     /// `None` when the plugin host could not start.
     host: Option<Host>,
     /// Textures of plugin images, by image id.
-    images: HashMap<u64, TextureHandle>,
+    images: HashMap<(u64, u32), TextureHandle>,
     /// Where this frame's inspector panel shows a plugin's settings page.
     plugin_page_area: Option<Rect>,
     /// The key whose settings page was last asked for, so it is asked once.
@@ -412,6 +416,7 @@ impl App {
         start_hidden: bool,
     ) -> Self {
         apply(&cc.egui_ctx);
+        follow_system(&cc.egui_ctx);
         let prefs = Preferences::new();
         prefs.offer_import(&cc.egui_ctx, &background.state);
         let close_to_tray = background.attach(cc);
@@ -728,19 +733,25 @@ impl App {
         }
     }
 
-    /// A texture for a plugin image (action and category icons).
-    fn image_texture(&mut self, ctx: &egui::Context, image: &KeyImage) -> egui::TextureId {
+    /// A texture for a plugin image (action and category icons), drawn `size`
+    /// points wide. Each size gets its own: the graphics card would skip
+    /// pixels of a large one drawn small.
+    fn image_texture(
+        &mut self,
+        ctx: &egui::Context,
+        image: &KeyImage,
+        size: f32,
+    ) -> egui::TextureId {
+        let px = (size * ctx.pixels_per_point()).round().max(1.0) as u32;
         if self.images.len() > 512 {
             self.images.clear();
         }
         self.images
-            .entry(image.id)
+            .entry((image.id, px))
             .or_insert_with(|| {
-                let size = [image.img.width() as usize, image.img.height() as usize];
-                let color = ColorImage::from_rgba_unmultiplied(size, image.img.as_raw());
                 ctx.load_texture(
-                    format!("plugin-{:x}", image.id),
-                    color,
+                    format!("plugin-{:x}-{px}", image.id),
+                    crate::prefs::shrink_to(image.img.clone(), px),
                     TextureOptions::LINEAR,
                 )
             })
@@ -1086,10 +1097,10 @@ impl App {
             Rect::from_center_size(pos2(rect.left() + 38.0, rect.center().y), Vec2::splat(32.0));
         match &p.icon {
             Some(img) => {
-                let tex = self.image_texture(ui.ctx(), img);
+                let tex = self.image_texture(ui.ctx(), img, 32.0);
                 ui.painter().image(
                     tex,
-                    icon_rect,
+                    icon_rect.round_to_pixels(ui.ctx().pixels_per_point()),
                     Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
                     Color32::WHITE,
                 );
@@ -1448,7 +1459,7 @@ impl App {
                         .category_icon
                         .as_ref()
                         .or(plugin.icon.as_ref())
-                        .map(|img| self.image_texture(ui.ctx(), img));
+                        .map(|img| self.image_texture(ui.ctx(), img, 16.0));
                     let open = self.category_row(ui, &plugin.category, &query, |p, r| {
                         draw_list_icon(p, r.shrink(4.0), icon_tex, TEXT);
                     });
@@ -1457,7 +1468,7 @@ impl App {
                             let tex = action
                                 .icon
                                 .as_ref()
-                                .map(|img| self.image_texture(ui.ctx(), img));
+                                .map(|img| self.image_texture(ui.ctx(), img, 14.0));
                             let glyph = |p: &egui::Painter, r: Rect, color| {
                                 draw_list_icon(p, r.shrink(5.0), tex, color);
                             };
@@ -1528,15 +1539,15 @@ impl App {
         view: &mut View,
     ) {
         let model = profile.model();
-        let geo = CanvasGeometry::new(ui.max_rect(), model.columns, model.rows);
+        let ppp = ui.ctx().pixels_per_point();
+        let geo = CanvasGeometry::new(ui.max_rect(), model.columns, model.rows, ppp);
         self.device_header(ui, &geo, device, profile);
         let painter = ui.painter().clone();
         let s = geo.scale;
         let key_size = geo.key;
-        let border = (KEY_BORDER_WIDTH * s).max(2.0);
+        let border = ((KEY_BORDER_WIDTH * s).max(2.0) * ppp).round() / ppp;
         let outer_radius = CornerRadius::same((11.0 * s) as u8);
         let inner_radius = CornerRadius::same((8.0 * s) as u8);
-        let ppp = ui.ctx().pixels_per_point();
         let tex_px = ((key_size - 2.0 * border) * ppp).round() as u32;
         let pressed: HashSet<u8> = match device {
             Some(d) => runtime::lock(&self.state)
@@ -2741,7 +2752,8 @@ impl App {
         const PITCH: f32 = 98.0;
         const LABELS: [&[&str]; 3] = [&["Single", "Press"], &["Double", "Press"], &["Hold"]];
         let center = pos2(area.center().x, area.top() + area.height() * 0.42);
-        let px = (SLOT * ui.ctx().pixels_per_point()) as u32;
+        let ppp = ui.ctx().pixels_per_point();
+        let px = ((SLOT - 6.0) * ppp).round() as u32;
         let painter = ui.painter().clone();
         for (slot, lines) in LABELS.into_iter().enumerate() {
             let rect = Rect::from_center_size(
@@ -2761,7 +2773,7 @@ impl App {
                 KEY_BORDER
             };
             painter.rect_filled(rect, CornerRadius::same(12), border);
-            let inner = rect.shrink(3.0);
+            let inner = rect.shrink(3.0).round_to_pixels(ppp);
             match key.groups.get(slot).and_then(|l| l.first()) {
                 Some(member) => {
                     let context = plugins::member_context(page_id, index, slot, 0);
@@ -2847,7 +2859,7 @@ impl App {
             Some((category, name, image)) => (
                 category,
                 name,
-                image.map(|img| self.image_texture(ctx, &img)),
+                image.map(|img| self.image_texture(ctx, &img, 22.0)),
                 icon::PUZZLE_PIECE,
             ),
             None => (
@@ -2979,7 +2991,10 @@ impl App {
             ui.add_space(indent);
             match &plugin {
                 Some(p) => {
-                    let tex = p.icon.as_ref().map(|img| self.image_texture(ui.ctx(), img));
+                    let tex = p
+                        .icon
+                        .as_ref()
+                        .map(|img| self.image_texture(ui.ctx(), img, 20.0));
                     let (r, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
                     draw_list_icon(ui.painter(), r, tex, ITEM_ICON);
                     ui.label(RichText::new(&p.action).font(bold(14.0)));
@@ -3047,12 +3062,13 @@ impl App {
                 let tex = self.texture(
                     ui.ctx(),
                     Some(key),
-                    (96.0 * ppp) as u32,
+                    (96.0 * ppp).round() as u32,
                     view.live,
                     overlay.as_ref(),
                     backdrop,
                 );
                 let (rect, _) = ui.allocate_exact_size(Vec2::splat(96.0), Sense::hover());
+                let rect = rect.round_to_pixels(ppp);
                 ui.painter().add(
                     egui::epaint::RectShape::filled(rect, CornerRadius::same(12), Color32::WHITE)
                         .with_texture(tex, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0))),
@@ -3340,7 +3356,7 @@ impl App {
             let plugin = s.catalog.plugins.iter().find(|p| p.id == open.plugin)?;
             plugin.icon.clone()
         });
-        let picture = picture.map(|image| self.image_texture(ctx, &image));
+        let picture = picture.map(|image| self.image_texture(ctx, &image, 56.0));
         let Some(open) = &mut self.plugin_settings else {
             return;
         };
@@ -5004,7 +5020,7 @@ fn draw_list_icon(p: &egui::Painter, rect: Rect, tex: Option<egui::TextureId>, t
         Some(tex) => {
             p.image(
                 tex,
-                rect,
+                rect.round_to_pixels(p.pixels_per_point()),
                 Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
                 tint,
             );
@@ -6689,6 +6705,25 @@ mod key_image_tests {
         frame(&ctx, &mut app, &mut profile, Vec::new());
         assert!(app.image_editor.is_none());
         assert_eq!(profile, original);
+    }
+}
+
+#[cfg(test)]
+mod geometry_tests {
+    use super::*;
+
+    #[test]
+    fn keys_are_drawn_on_whole_pixels() {
+        for ppp in [1.0, 1.25, 1.5, 2.0] {
+            for (width, height) in [(554.0, 474.0), (1621.0, 590.0), (903.7, 333.3)] {
+                let canvas = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, height));
+                let geo = CanvasGeometry::new(canvas, 5, 3, ppp);
+                for points in [geo.key, geo.pitch, geo.grid.left(), geo.grid.top()] {
+                    let pixels = points * ppp;
+                    assert!((pixels - pixels.round()).abs() < 0.01, "{pixels} at {ppp}");
+                }
+            }
+        }
     }
 }
 
