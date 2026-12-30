@@ -7,6 +7,7 @@
 
 use crate::device::{DeviceKind, DeviceModel};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -17,6 +18,8 @@ pub const MAX_FOLDERS: usize = 500;
 /// Folders nest at most this deep; deeper folder keys open nothing.
 pub const MAX_FOLDER_DEPTH: usize = 16;
 pub const MAX_TITLE_CHARS: usize = 200;
+/// As many as a plugin's action can have.
+const MAX_KEY_STATES: usize = 16;
 pub const MAX_PAGE_NAME_CHARS: usize = 64;
 pub const MAX_PROFILE_NAME_CHARS: usize = 64;
 /// Applications one profile can follow; more are dropped on load.
@@ -296,6 +299,10 @@ pub struct KeyConfig {
     /// Custom key image (PNG or JPEG). `None` uses the action's icon.
     #[serde(default)]
     pub image: Option<PathBuf>,
+    /// How the key looks in its action's states from the second on. While
+    /// this is empty it looks the same in all of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub states: Vec<StateLook>,
     /// Action-specific settings.
     #[serde(default)]
     pub settings: serde_json::Value,
@@ -322,6 +329,21 @@ pub struct KeyConfig {
         deserialize_with = "Protection::lenient"
     )]
     pub protect: Option<Protection>,
+}
+
+/// What the user chose for one state of a key.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StateLook {
+    /// `None` uses the action's picture for the state.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<PathBuf>,
+    /// `None` shows the key's own title, in its style.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Counts only with a title.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title_style: Option<TitleStyle>,
 }
 
 /// How a protected key asks for a deliberate gesture before its action runs.
@@ -679,12 +701,102 @@ impl KeyConfig {
             title: String::new(),
             title_style: None,
             image: None,
+            states: Vec::new(),
             settings,
             auto_exit: None,
             groups,
             delays: None,
             desired_state: None,
             protect: None,
+        }
+    }
+
+    /// The key as it looks in a state: with that state's picture and title
+    /// in place of its own.
+    pub fn in_state(&self, state: usize) -> Cow<'_, KeyConfig> {
+        let Some(look) = state.checked_sub(1).and_then(|i| self.states.get(i)) else {
+            return Cow::Borrowed(self);
+        };
+        let mut key = self.clone();
+        key.states.clear();
+        key.image.clone_from(&look.image);
+        if let Some(title) = &look.title {
+            key.title.clone_from(title);
+            key.title_style.clone_from(&look.title_style);
+        }
+        Cow::Owned(key)
+    }
+
+    /// Gives each of an action's `count` states a look of its own to change.
+    fn split_states(&mut self, count: usize) {
+        let look = StateLook {
+            image: self.image.clone(),
+            ..StateLook::default()
+        };
+        let count = count.clamp(1, MAX_KEY_STATES);
+        if self.states.len() < count - 1 {
+            self.states.resize(count - 1, look);
+        }
+    }
+
+    /// Forgets the looks of the states when they are all the same.
+    fn join_states(&mut self) {
+        if self.titles_linked() && self.states.iter().all(|look| look.image == self.image) {
+            self.states.clear();
+        }
+    }
+
+    /// Sets the picture for one of the action's `count` states only.
+    pub fn set_image(&mut self, state: usize, count: usize, image: Option<PathBuf>) {
+        self.split_states(count);
+        match state.checked_sub(1) {
+            None => self.image = image,
+            Some(i) => {
+                if let Some(look) = self.states.get_mut(i) {
+                    look.image = image;
+                }
+            }
+        }
+        self.join_states();
+    }
+
+    /// Whether all states show one title.
+    pub fn titles_linked(&self) -> bool {
+        self.states.iter().all(|look| look.title.is_none())
+    }
+
+    /// Lets each of the action's `count` states have a title of its own.
+    pub fn unlink_titles(&mut self, count: usize) {
+        self.split_states(count);
+        for look in &mut self.states {
+            if look.title.is_none() {
+                look.title = Some(self.title.clone());
+                look.title_style.clone_from(&self.title_style);
+            }
+        }
+    }
+
+    /// Shows the title of `state` in all of them.
+    pub fn link_titles(&mut self, state: usize) {
+        let (title, style) = self.title_mut(state);
+        let (title, style) = (std::mem::take(title), style.take());
+        (self.title, self.title_style) = (title, style);
+        for look in &mut self.states {
+            (look.title, look.title_style) = (None, None);
+        }
+        self.join_states();
+    }
+
+    /// The title and its style that a state shows, to change them.
+    pub fn title_mut(&mut self, state: usize) -> (&mut String, &mut Option<TitleStyle>) {
+        let look = state.checked_sub(1).and_then(|i| self.states.get_mut(i));
+        match look {
+            Some(StateLook {
+                title: Some(title),
+                title_style,
+                ..
+            }) => (title, title_style),
+            _ => (&mut self.title, &mut self.title_style),
         }
     }
 
@@ -900,7 +1012,10 @@ impl Profile {
             visit(&mut page.icon);
             Wallpaper::visit_picture(&mut page.wallpaper, &mut visit);
         }
-        self.for_each_key(|key| visit(&mut key.image));
+        self.for_each_key(|key| {
+            visit(&mut key.image);
+            key.states.iter_mut().for_each(|s| visit(&mut s.image));
+        });
     }
 
     /// Whether this is still the empty profile made for a device that had
@@ -1194,16 +1309,26 @@ fn sanitize_title(key: &mut KeyConfig) {
     if let Some(protect) = &mut key.protect {
         protect.sanitize();
     }
-    if key.title.chars().count() > MAX_TITLE_CHARS {
-        key.title = key.title.chars().take(MAX_TITLE_CHARS).collect();
+    sanitize_text(&mut key.title, &mut key.title_style);
+    key.states.truncate(MAX_KEY_STATES - 1);
+    for look in &mut key.states {
+        let mut unused = String::new();
+        let title = look.title.as_mut().unwrap_or(&mut unused);
+        sanitize_text(title, &mut look.title_style);
     }
-    if let Some(style) = &mut key.title_style {
+}
+
+fn sanitize_text(title: &mut String, style: &mut Option<TitleStyle>) {
+    if title.chars().count() > MAX_TITLE_CHARS {
+        *title = title.chars().take(MAX_TITLE_CHARS).collect();
+    }
+    if let Some(style) = style {
         style.sanitize();
     }
     // Before the global title style existed every key stored one; an
     // untouched default style now follows the global one.
-    if key.title_style == Some(TitleStyle::default()) {
-        key.title_style = None;
+    if *style == Some(TitleStyle::default()) {
+        *style = None;
     }
 }
 
@@ -2412,5 +2537,74 @@ mod tests {
         let shown = p.shown_keys(&p.pages[1]);
         assert_eq!(shown.keys().copied().collect::<Vec<_>>(), [2, 7]);
         assert!(shown[&2].pinned && !shown[&7].pinned);
+    }
+
+    #[test]
+    fn a_key_looks_the_same_in_every_state_until_one_is_changed() {
+        let mut key = KeyConfig::new("com.example.a", serde_json::json!({}));
+        key.title = "Mic".into();
+        key.image = Some("all.png".into());
+        let image = |key: &KeyConfig, state| key.in_state(state).image.clone();
+        assert_eq!(image(&key, 1), Some("all.png".into()));
+        assert!(!serde_json::to_string(&key).unwrap().contains("states"));
+
+        key.set_image(1, 3, Some("on.png".into()));
+        let shown: Vec<_> = (0..4).map(|s| image(&key, s).unwrap()).collect();
+        assert_eq!(
+            shown,
+            ["all.png", "on.png", "all.png", "all.png"].map(PathBuf::from)
+        );
+        // The first state's picture is its own too, and titles stay shared.
+        key.set_image(0, 3, None);
+        assert_eq!(image(&key, 0), None);
+        assert_eq!(image(&key, 2), Some("all.png".into()));
+        assert_eq!(key.in_state(2).title, "Mic");
+        let saved = serde_json::to_string(&key).unwrap();
+        assert_eq!(serde_json::from_str::<KeyConfig>(&saved).unwrap(), key);
+        // Back to the action's pictures, nothing is left to remember.
+        key.set_image(1, 3, None);
+        key.set_image(2, 3, None);
+        assert!(key.states.is_empty());
+    }
+
+    #[test]
+    fn titles_are_shared_by_the_states_until_they_are_unlinked() {
+        let mut key = KeyConfig::new("com.example.a", serde_json::json!({}));
+        *key.title_mut(1).0 = "Mic".into();
+        assert_eq!(key.title, "Mic");
+        key.unlink_titles(2);
+        assert!(!key.titles_linked());
+        assert_eq!(key.in_state(1).title, "Mic");
+        *key.title_mut(1).0 = "Muted".into();
+        *key.title_mut(1).1 = Some(TitleStyle {
+            size: 20,
+            ..TitleStyle::default()
+        });
+        assert_eq!((key.title.as_str(), &key.title_style), ("Mic", &None));
+        assert_eq!(key.in_state(1).title, "Muted");
+        key.link_titles(1);
+        assert_eq!(key.title, "Muted");
+        assert_eq!(key.title_style.as_ref().map(|s| s.size), Some(20));
+        assert!(key.states.is_empty());
+    }
+
+    #[test]
+    fn the_looks_of_states_are_bounded_and_their_pictures_visited() {
+        let mut p = Profile::new("p", DeviceKind::Mk2);
+        let mut key = KeyConfig::new("com.example.a", serde_json::json!({}));
+        let look = StateLook {
+            image: Some("on.png".into()),
+            title: Some("x".repeat(500)),
+            title_style: None,
+        };
+        key.states = vec![look; 40];
+        p.pages[0].keys.insert(0, key);
+        let mut p = Profile::from_json(&p.to_json().unwrap()).unwrap();
+        let states = &p.pages[0].keys[&0].states;
+        assert_eq!(states.len(), MAX_KEY_STATES - 1);
+        assert_eq!(states[0].title.as_ref().unwrap().len(), MAX_TITLE_CHARS);
+        let mut seen = 0;
+        p.for_each_picture(|picture| seen += usize::from(picture.is_some()));
+        assert_eq!(seen, MAX_KEY_STATES - 1);
     }
 }

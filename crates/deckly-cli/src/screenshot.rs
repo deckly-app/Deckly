@@ -11,8 +11,8 @@ use crate::{build, validate};
 use deckly_draw::image::RgbaImage;
 use deckly_draw::{Shown, decode_plugin_image, draw_key, render_svg};
 use deckly_plugin_protocol::{
-    Device, Face, HostMessage, KeyInfo, Manifest, PluginMessage, Reader, Received, Writer,
-    current_target,
+    Device, Face, HostMessage, KeyInfo, Manifest, ManifestState, PluginMessage, Reader, Received,
+    Writer, current_target,
 };
 use pictures::{COLUMNS, KEY_SIZE, KEYS, ROWS, Style, Texts};
 use serde::Deserialize;
@@ -243,6 +243,7 @@ struct Key {
     said: String,
     /// The action's own picture, for each state.
     pictures: Vec<String>,
+    states: Vec<ManifestState>,
 }
 
 impl Key {
@@ -259,11 +260,22 @@ impl Key {
     fn draw(&self, tile: RgbaImage, dir: &Path) -> Result<RgbaImage, String> {
         let file = |path: &str| picture_file(&dir.join(path), KEY_SIZE);
         let state = usize::from(self.info.state.unwrap_or(0));
+        // As in the app: what the face lacks comes from its state.
+        let of_state = self.states.get(state);
+        let of_state = of_state.filter(|s| !s.icon.is_empty() || s.background.is_some());
+        let mut face = self.face.clone();
+        if let Some(of_state) = of_state {
+            let face = face.get_or_insert_default();
+            face.background = face.background.or(of_state.background);
+            if face.icon.is_none() && !of_state.icon.is_empty() {
+                face.icon = Some(of_state.icon.clone());
+            }
+        }
         let own = match self.pictures.get(state).or(self.pictures.first()) {
-            Some(path) if self.image.is_none() && self.face.is_none() => Some(file(path)?),
+            Some(path) if self.image.is_none() && face.is_none() => Some(file(path)?),
             _ => None,
         };
-        let icon = self.face.as_ref().and_then(|face| face.icon.as_deref());
+        let icon = face.as_ref().and_then(|face| face.icon.as_deref());
         let icon = icon.map(file).transpose()?;
         let title = if self.own_title.trim().is_empty() {
             &self.title
@@ -272,7 +284,7 @@ impl Key {
         };
         let shown = Shown {
             image: self.image.as_ref().or(own.as_ref()),
-            face: self.face.as_ref(),
+            face: face.as_ref(),
             icon: icon.as_ref(),
             title,
         };
@@ -387,6 +399,7 @@ fn run(
             image: None,
             said: String::new(),
             pictures,
+            states: action.map_or_else(Vec::new, |a| a.states.clone()),
         };
         if session.keys.insert(index, key).is_some() {
             return Err(format!("two keys are at {:?}", wanted.at));
@@ -557,6 +570,7 @@ mod tests {
             image: None,
             said: svg_title(b"<svg><title>1D20 \xc2\xb7 20</title><path/></svg>"),
             pictures: Vec::new(),
+            states: Vec::new(),
         };
         assert!(key.says("42") && key.says("1D20 · 20"));
         assert!(!key.says("path"));

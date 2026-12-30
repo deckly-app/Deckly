@@ -39,7 +39,8 @@ Every field is in the [manifest reference](../reference/manifest.md).
 | --- | --- | --- |
 | The plugin in the Plugins tab | `Plugin::icon("assets/plugin.svg")` | PNG, SVG |
 | An action in the action list | `const ICON: &'static str = "assets/wave.svg"` | PNG, SVG |
-| A state's image | `State { image: "assets/on.svg".into(), .. }` | PNG, SVG |
+| A state's icon | `State::new("On").icon("assets/on.svg")` | PNG, SVG |
+| A state's picture for the whole key | `State::new("On").image("assets/on.svg")` | PNG, SVG |
 | An icon on a face | `Face::new().icon("assets/face.svg")` | PNG, JPEG, SVG |
 
 Put the files in the project's `assets/` folder; `build` copies it. When

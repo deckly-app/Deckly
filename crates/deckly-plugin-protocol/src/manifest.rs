@@ -4,7 +4,7 @@
 
 use crate::limits::*;
 use crate::message::{check_bytes, check_chars, check_count, valid_id};
-use crate::{Form, PROTOCOL, Validate};
+use crate::{Color, Form, PROTOCOL, Validate};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -66,11 +66,56 @@ pub struct ManifestAction {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ManifestState {
+    /// What the state is called where the user picks one, such as "On".
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    /// The key's title in this state, until the plugin or the user sets one.
     #[serde(default)]
     pub title: String,
-    /// An image file inside the plugin folder.
+    /// An image file inside the plugin folder that fills the key.
     #[serde(default)]
     pub image: String,
+    /// An image file inside the plugin folder, drawn as a face's icon is. A
+    /// face without an icon of its own shows it too.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub icon: String,
+    /// Fills the key, unless its face has a background of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<Color>,
+}
+
+impl ManifestState {
+    /// A state called `name`.
+    pub fn new(name: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            ..Self::default()
+        }
+    }
+
+    /// The icon it shows; see [`ManifestState::icon`](Self#structfield.icon).
+    pub fn icon(mut self, path: &str) -> Self {
+        path.clone_into(&mut self.icon);
+        self
+    }
+
+    /// The colour that fills the key.
+    pub fn background(mut self, color: Color) -> Self {
+        self.background = Some(color);
+        self
+    }
+
+    /// The picture that fills the key.
+    pub fn image(mut self, path: &str) -> Self {
+        path.clone_into(&mut self.image);
+        self
+    }
+
+    /// The title it starts with.
+    pub fn title(mut self, title: &str) -> Self {
+        title.clone_into(&mut self.title);
+        self
+    }
 }
 
 impl Manifest {
@@ -205,8 +250,12 @@ impl Validate for Manifest {
             check_count("states", a.states.len(), MAX_STATES)?;
             for s in &a.states {
                 check_chars("a state title", &s.title, MAX_TITLE_CHARS)?;
+                check_chars("a state name", &s.name, MAX_NAME_CHARS)?;
                 if !s.image.is_empty() {
                     check_path("a state image", &s.image)?;
+                }
+                if !s.icon.is_empty() {
+                    check_path("a state icon", &s.icon)?;
                 }
             }
             check_form(&a.form)?;

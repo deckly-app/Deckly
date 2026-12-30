@@ -366,6 +366,9 @@ pub struct App {
     recording_hotkey: bool,
     /// The settings form of the selected key's Deckly plugin action.
     key_form: crate::forms::FormState,
+    /// The state whose look is edited, and the key it is for. Without one it
+    /// is the state the key is in.
+    edited_state: Option<(String, usize)>,
     /// The plugin-wide settings window: plugin id, its global settings and
     /// the form's own state.
     plugin_settings: Option<PluginSettings>,
@@ -455,6 +458,7 @@ impl App {
             owner_set: false,
             recording_hotkey: false,
             key_form: Default::default(),
+            edited_state: None,
             plugin_settings: None,
             removal: None,
             app_picker: None,
@@ -635,6 +639,9 @@ impl App {
     ) -> egui::TextureId {
         let px = px.clamp(32, 288);
         let now = std::time::Instant::now();
+        let state = overlay.map_or(0, |o| o.state);
+        let key = key.map(|key| key.in_state(state));
+        let key = key.as_deref();
         let (live, next) = self.renderer.animate(key, live, now);
         let hash = self.renderer.key_hash_on(key, live, overlay, backdrop);
         if let Some(next) = next {
@@ -2935,10 +2942,29 @@ impl App {
             hint(ui, text);
             return;
         };
+        // Only a key of its own shows its states; what is inside a group key
+        // asks for one of them instead.
+        let states = runtime::lock(&self.state).state_names(key);
+        let edits_states = group.is_none() && states.len() > 1;
+        let state = if edits_states {
+            let now = runtime::lock(&self.state)
+                .plugin_keys
+                .get(&context)
+                .map_or(0, |k| k.state);
+            let picked = self.edited_state.as_ref().filter(|(c, _)| *c == context);
+            picked.map_or(now, |&(_, s)| s).min(states.len() - 1)
+        } else {
+            0
+        };
+        let image_context = if edits_states {
+            format!("{image_context}/{state}")
+        } else {
+            image_context
+        };
         if self
             .image_editor
             .as_ref()
-            .is_some_and(|editor| !editor.matches(&image_context, key))
+            .is_some_and(|editor| !editor.matches(&image_context, &key.in_state(state)))
         {
             self.image_editor = None;
         }
@@ -2974,10 +3000,10 @@ impl App {
                     status: p.status.clone(),
                     official_only: p.official_only,
                     has_inspector: a.has_inspector,
-                    states: a.states.len(),
                     instance: s.instance(&context, key),
                 });
-            (s.overlay(&context, key), plugin)
+            let shown = edits_states.then_some(state);
+            (s.overlay_in(&context, key, shown), plugin)
         };
         let mut remove = false;
         let mut reset_folder_exit = false;
@@ -3076,19 +3102,29 @@ impl App {
                     egui::epaint::RectShape::filled(rect, CornerRadius::same(12), Color32::WHITE)
                         .with_texture(tex, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0))),
                 );
+                if edits_states {
+                    ui.add_space(4.0);
+                    if let Some(picked) = state_dots(ui, 96.0, &states, state) {
+                        self.edited_state = Some((context.clone(), picked));
+                    }
+                }
+                let has_image = key.in_state(state).image.is_some();
                 ui.add_space(6.0);
                 ui.menu_button(format!("{}  Image…", icon::IMAGE), |ui| {
                     use crate::image_editor::{self, Editor, ImageChoice, Mode};
-                    if let Some(choice) = image_editor::image_menu(ui, key.image.is_some(), true) {
+                    if let Some(choice) = image_editor::image_menu(ui, has_image, true) {
+                        // The key may change its state meanwhile.
+                        self.edited_state = Some((context.clone(), state));
                         if choice == ImageChoice::Reset {
-                            key.image = None;
+                            key.set_image(state, states.len(), None);
                         } else {
                             let mode = if choice == ImageChoice::Library {
                                 Mode::Library
                             } else {
                                 Mode::Create
                             };
-                            let mut editor = Editor::new(image_context.clone(), key, mode);
+                            let mut editor =
+                                Editor::new(image_context.clone(), &key.in_state(state), mode);
                             let open = match choice {
                                 ImageChoice::Upload => editor.upload(ui.ctx()),
                                 ImageChoice::Video => {
@@ -3112,13 +3148,13 @@ impl App {
                 });
                 if ui
                     .add_enabled(
-                        key.image.is_some(),
+                        has_image,
                         egui::Button::new(format!("{}  Reset", icon::ARROW_COUNTER_CLOCKWISE)),
                     )
                     .on_hover_text("Restore the action's default image")
                     .clicked()
                 {
-                    key.image = None;
+                    key.set_image(state, states.len(), None);
                 }
             });
             ui.add_space(16.0);
@@ -3140,25 +3176,25 @@ impl App {
                                     ui.horizontal_top(|ui| {
                                         let linked =
                                             overlay.as_ref().and_then(|o| o.title.as_deref());
+                                        // Room for the buttons beside it.
+                                        let exit = top_level
+                                            && key.action != actions::PARENT_FOLDER
+                                            && folder_exit.is_some();
+                                        let buttons = u8::from(exit) + u8::from(edits_states);
+                                        let width = 260.0 - 32.0 * f32::from(buttons);
                                         ui.add(
-                                            egui::TextEdit::multiline(&mut key.title)
+                                            egui::TextEdit::multiline(key.title_mut(state).0)
                                                 .hint_text(
                                                     RichText::new(linked.unwrap_or(""))
                                                         .color(TEXT_FAINT),
                                                 )
                                                 .desired_rows(1)
-                                                .desired_width(
-                                                    if top_level
-                                                        && key.action != actions::PARENT_FOLDER
-                                                        && folder_exit.is_some()
-                                                    {
-                                                        228.0
-                                                    } else {
-                                                        260.0
-                                                    },
-                                                ),
+                                                .desired_width(width),
                                         );
-                                        title_style_button(ui, &mut key.title_style, &defaults);
+                                        if edits_states {
+                                            link_titles_button(ui, key, state, states.len());
+                                        }
+                                        title_style_button(ui, key.title_mut(state).1, &defaults);
                                         if top_level
                                             && key.action != actions::PARENT_FOLDER
                                             && let Some(folder_exit) = folder_exit
@@ -3173,15 +3209,13 @@ impl App {
                                     }
                                     match &plugin {
                                         Some(p) if p.form.is_some() => {
+                                            // Its settings say what a step does.
                                             open_settings |= self.deckly_form(ui, key, p, &context);
-                                            if in_sequence {
-                                                desired_state_row(ui, key, p.states);
-                                            }
                                         }
                                         Some(p) => {
                                             self.plugin_form(ui, p);
                                             if in_sequence {
-                                                desired_state_row(ui, key, p.states);
+                                                desired_state_row(ui, key, &states);
                                             }
                                         }
                                         None => {
@@ -3203,7 +3237,7 @@ impl App {
             use crate::image_editor::Selection;
             match editor.show(ui.ctx(), &profile_id) {
                 Selection::Image(path) => {
-                    key.image = Some(path);
+                    key.set_image(state, states.len(), Some(path));
                     self.image_editor = None;
                 }
                 Selection::Cancelled => self.image_editor = None,
@@ -5207,7 +5241,6 @@ struct PluginView {
     own_settings: bool,
     /// The labels of those this key waits for.
     missing: Vec<String>,
-    states: usize,
     name: String,
     action: String,
     tooltip: String,
@@ -5839,16 +5872,74 @@ fn delays_button(ui: &mut Ui, delays: &mut Option<ActionDelays>) {
     }
 }
 
+/// A row of dots under a key's picture, one for each state of its action, to
+/// pick the one to edit. More than fit go on in the next row.
+fn state_dots(ui: &mut Ui, width: f32, names: &[String], state: usize) -> Option<usize> {
+    const STEP: f32 = 16.0;
+    let mut picked = None;
+    let in_row = ((width / STEP) as usize).max(1);
+    for (row, names) in names.chunks(in_row).enumerate() {
+        let (area, _) = ui.allocate_exact_size(vec2(width, STEP), Sense::hover());
+        let left = area.center().x - names.len() as f32 * STEP / 2.0;
+        for (i, name) in names.iter().enumerate() {
+            let index = row * in_row + i;
+            let rect =
+                Rect::from_min_size(pos2(left + i as f32 * STEP, area.top()), Vec2::splat(STEP));
+            let id = ui.id().with(("state-dot", index));
+            let dot = ui.interact(rect, id, Sense::click()).on_hover_text(name);
+            let on = index == state;
+            dot.widget_info(|| {
+                egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, name)
+            });
+            let color = if on || dot.hovered() { TEXT } else { TEXT_DIM };
+            let center = rect.center();
+            // Not the icon set's radio button: its dot is lost at this size,
+            // and a glyph sits up to a pixel beside the dot.
+            ui.painter()
+                .circle_stroke(center, 5.5, egui::Stroke::new(1.2, color));
+            if on {
+                ui.painter().circle_filled(center, 3.0, color);
+            }
+            if dot.clicked() {
+                picked = Some(index);
+            }
+        }
+    }
+    picked
+}
+
+/// Whether the states share a title, or each has its own.
+fn link_titles_button(ui: &mut Ui, key: &mut KeyConfig, state: usize, states: usize) {
+    let (glyph, tip) = if key.titles_linked() {
+        (
+            icon::LINK_SIMPLE,
+            "One title for all states. Click for one each.",
+        )
+    } else {
+        (
+            icon::LINK_SIMPLE_BREAK,
+            "Each state has its own title. Click to use this one for all.",
+        )
+    };
+    if icon_button(ui, glyph, tip).clicked() {
+        if key.titles_linked() {
+            key.unlink_titles(states);
+        } else {
+            key.link_titles(state);
+        }
+    }
+}
+
 /// Picks the state a many-state plugin action asks for in its Multi Action.
-fn desired_state_row(ui: &mut Ui, key: &mut KeyConfig, states: usize) {
-    if states < 2 {
+fn desired_state_row(ui: &mut Ui, key: &mut KeyConfig, states: &[String]) {
+    if states.len() < 2 {
         return;
     }
     ui.label(RichText::new("State").color(TEXT_DIM));
-    ui.horizontal(|ui| {
-        for state in 0..states.min(usize::from(u8::MAX)) as u8 {
+    ui.horizontal_wrapped(|ui| {
+        for (state, name) in (0..=u8::MAX).zip(states) {
             let on = key.desired_state.unwrap_or(0) == state;
-            if ui.selectable_label(on, (state + 1).to_string()).clicked() {
+            if ui.selectable_label(on, name).clicked() {
                 key.desired_state = Some(state);
             }
         }
@@ -6953,6 +7044,7 @@ mod clipboard_tests {
             owner_set: false,
             recording_hotkey: false,
             key_form: Default::default(),
+            edited_state: None,
             plugin_settings: None,
             removal: None,
             app_picker: None,
@@ -7671,6 +7763,58 @@ mod clipboard_tests {
         set_open_path(&mut settings, "b");
         let wanted = json!({"path": "b", "app": "", "application_name": ""});
         assert_eq!(settings, wanted);
+    }
+
+    #[test]
+    fn dots_pick_the_state_whose_look_is_edited() {
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        let mut app = editor();
+        let mut profile = Profile::new("Test", DeviceKind::Mk2);
+        let action = "com.example.rec";
+        profile.pages[0]
+            .keys
+            .insert(0, KeyConfig::new(action, json!({})));
+        let context = plugins::context(&profile.pages[0].id, 0);
+        plugins::tests::with_states(&mut runtime::lock(&app.state), action);
+        let mut frame = |events: Vec<egui::Event>| {
+            let view = View {
+                pinned: false,
+                page: 0,
+                path: Vec::new(),
+                live: Live::default(),
+            };
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(852.0, 742.0))),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.inspector(ui, &mut profile, &view));
+            output.textures_delta.clear();
+            let dots: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Circle(c) if !c.stroke.is_empty() => Some(c.center),
+                    _ => None,
+                })
+                .collect();
+            (dots, app.edited_state.clone())
+        };
+        let (dots, picked) = frame(Vec::new());
+        assert_eq!((dots.len(), picked), (3, None));
+        for pressed in [true, false] {
+            frame(vec![
+                egui::Event::PointerMoved(dots[2]),
+                egui::Event::PointerButton {
+                    pos: dots[2],
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+        assert_eq!(frame(Vec::new()).1, Some((context, 2)));
     }
 
     #[test]

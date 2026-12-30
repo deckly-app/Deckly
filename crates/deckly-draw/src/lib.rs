@@ -72,7 +72,6 @@ pub struct Shown<'a> {
 pub fn draw_key(mut tile: RgbaImage, shown: &Shown) -> RgbaImage {
     let size = tile.width();
     let style = Title::default();
-    let titled = !shown.title.trim().is_empty();
     let mut key = shown.image.map_or_else(
         || RgbaImage::new(size, size),
         |image| fit_layer(image, size),
@@ -82,9 +81,8 @@ pub fn draw_key(mut tile: RgbaImage, shown: &Shown) -> RgbaImage {
             let [r, g, b] = background.0;
             key = RgbaImage::from_pixel(size, size, image::Rgba([r, g, b, 255]));
         }
-        draw_face(&mut key, face, shown.icon, &style, size, titled);
-    }
-    if titled {
+        draw_face(&mut key, face, shown.icon, &style, size, Some(shown.title));
+    } else if !shown.title.trim().is_empty() {
         draw_title(&mut key, shown.title, &style, size);
     }
     composite_layer(&mut tile, &key, 0);
@@ -122,56 +120,77 @@ pub fn composite_layer(out: &mut RgbaImage, layer: &RgbaImage, offset: u32) {
     }
 }
 
-/// Draws a Deckly plugin's face with the key's title font: a label at the
-/// top (left out when the key shows a title, which takes its place), an
-/// icon, the value, a detail line and a progress bar. Parts keep their
-/// places whether or not the others are there, so a face does not jump.
+/// Draws a Deckly plugin's face and the key's title. An empty title gives
+/// way to the face's label, which then looks and stands as a title does;
+/// none shows neither. The icon, the value and the detail line stand
+/// together in the middle of the key, whatever the title does. The progress
+/// bar runs along the bottom.
 pub fn draw_face(
     img: &mut RgbaImage,
     f: &Face,
     icon: Option<&RgbaImage>,
     style: &Title,
     size: u32,
-    title: bool,
+    title: Option<&str>,
 ) {
     const PROGRESS_COLOR: [u8; 3] = [0x4c, 0xc2, 0xff];
     const TRACK: [u8; 3] = [0x48, 0x4A, 0x50];
+    /// The height of a capital, of the size of its line.
+    const CAPITAL: f32 = 0.53;
     let k = size as f32 / 72.0;
     let color = f.color.map_or(style.color, |c| c.0);
+    let filled = |t: &&str| !t.trim().is_empty();
+
+    let own = title.filter(filled);
+    let label = f.label.as_deref().filter(filled);
+    let shown = own.or(title.and(label));
+    let asked = style;
+    let style = &match shown {
+        Some(text) if own.is_none() => fit_title(text, style, size),
+        _ => *style,
+    };
+    let under = shown.is_some() && style.align == Align::Bottom;
+
     let regular = fonts::face(style.font, style.bold, style.italic);
     let bold = fonts::face(style.font, true, style.italic);
-    let line = |img: &mut RgbaImage, face: &Option<fonts::Face>, text: &str, px: f32, base: f32| {
-        if let Some(face) = face
-            && !text.trim().is_empty()
-        {
-            draw_outlined(img, &face.font, text, px * k, base * k, color);
-        }
+    let value = f.value.as_deref().filter(filled);
+    let detail = f.detail.as_deref().filter(filled);
+    let (value_px, detail_px) = match icon {
+        Some(_) => (15.0, 9.0),
+        None => (24.0, 10.0),
     };
-    if !title && let Some(label) = &f.label {
-        line(img, &regular, label, 11.0, 14.0);
-    }
+    let heights = [
+        icon.map(|_| 22.0),
+        value.map(|_| value_px * CAPITAL),
+        detail.map(|_| detail_px * CAPITAL),
+    ];
+    let parts = heights.iter().flatten().count();
+    // Three stay clear of a title of the usual size.
+    let gap = if parts > 2 { 3.0 } else { 6.0 };
+    let high = heights.iter().flatten().sum::<f32>() + gap * parts.saturating_sub(1) as f32;
+    let mut y = (72.0 - high) / 2.0;
     if let Some(icon) = icon {
-        let side = (22.0 * k).round().max(1.0) as u32;
+        let side = ((22.0 * k).round() as u32).clamp(1, size);
         let fitted = fit_box(icon, side);
         let x = i64::from((size - fitted.width()) / 2);
-        let y = (17.0 * k).round() as i64 + i64::from((side - fitted.height()) / 2);
-        imageops::overlay(img, &fitted, x, y);
+        let top = (y * k).round() as i64 + i64::from((side - fitted.height()) / 2);
+        imageops::overlay(img, &fitted, x, top);
+        y += 22.0 + gap;
     }
-    let (value_px, value_base, detail_px, detail_base) = if icon.is_some() {
-        (15.0, 54.0, 9.0, 64.0)
-    } else {
-        (24.0, 44.0, 10.0, 59.0)
-    };
-    if let Some(value) = &f.value {
-        line(img, &bold, value, value_px, value_base);
-    }
-    if let Some(detail) = &f.detail {
-        line(img, &regular, detail, detail_px, detail_base);
+    for (text, face, px) in [(value, &bold, value_px), (detail, &regular, detail_px)] {
+        let Some(text) = text else { continue };
+        y += px * CAPITAL;
+        if let Some(face) = face {
+            draw_outlined(img, &face.font, text, px * k, y * k, color);
+        }
+        y += gap;
     }
     if let Some(progress) = f.progress {
         let accent = f.accent.map_or(PROGRESS_COLOR, |c| c.0);
         let (x0, x1) = (6.0 * k, size as f32 - 6.0 * k);
-        let (y0, y1) = (65.0 * k, 68.0 * k);
+        // Clear of the letters of a title at the bottom.
+        let top = if under { 68.0 } else { 65.0 };
+        let (y0, y1) = (top * k, (top + 3.0) * k);
         let fill = x0 + (x1 - x0) * progress.clamp(0.0, 1.0);
         for y in y0.round() as i32..y1.round() as i32 {
             for x in x0.round() as i32..x1.round() as i32 {
@@ -180,6 +199,34 @@ pub fn draw_face(
             }
         }
     }
+    if let Some(text) = shown
+        && let Some(face) = &regular
+    {
+        // Shrunk, it keeps to the middle of the line it would have had.
+        let height = |style| title_place(&face.font, text, style, size).1;
+        let shift = match style.align {
+            Align::Top => (height(asked) - height(style)) / 2.0,
+            Align::Middle => 0.0,
+            Align::Bottom => (height(style) - height(asked)) / 2.0,
+        };
+        write_title(img, face, text, style, size, shift);
+    }
+}
+
+/// The style with a size at which the text fits across the key. The user
+/// did not write a label and cannot break it into lines.
+fn fit_title<'a>(text: &str, style: &Title<'a>, size: u32) -> Title<'a> {
+    let mut style = *style;
+    if let Some(face) = fonts::face(style.font, style.bold, style.italic) {
+        let room = size as f32 * 0.92;
+        let scale = title_scale(&style, size);
+        let widths = text.lines().map(|line| line_width(&face.font, scale, line));
+        let width = widths.fold(0.0, f32::max);
+        if width > room {
+            style.size = (f32::from(style.size) * room / width).max(1.0) as u8;
+        }
+    }
+    style
 }
 
 /// A line of text centred across the key, shrunk to fit its width, with a
@@ -287,24 +334,42 @@ pub fn draw_line(
 /// The key's title over everything else, at most five lines.
 pub fn draw_title(img: &mut RgbaImage, title: &str, style: &Title, size: u32) {
     if let Some(face) = fonts::face(style.font, style.bold, style.italic) {
-        write_title(img, &face, title, style, size);
+        write_title(img, &face, title, style, size, 0.0);
     }
 }
 
-fn write_title(img: &mut RgbaImage, face: &fonts::Face, title: &str, style: &Title, size: u32) {
-    let font = &face.font;
-    let k = size as f32 / 72.0;
-    let scale = PxScale::from(f32::from(style.size) * 1.2 * k);
-    let sf = font.as_scaled(scale);
-    let lines: Vec<&str> = title.lines().take(MAX_TITLE_LINES).collect();
-    let line_height = sf.height() + sf.line_gap();
-    let block = line_height * lines.len() as f32 - sf.line_gap();
-    let pad = 4.0 * k;
+fn title_scale(style: &Title, size: u32) -> PxScale {
+    PxScale::from(f32::from(style.size) * 1.2 * size as f32 / 72.0)
+}
+
+/// Where the lines of a title begin, and how high they are together.
+fn title_place(font: &FontArc, title: &str, style: &Title, size: u32) -> (f32, f32) {
+    let sf = font.as_scaled(title_scale(style, size));
+    let lines = title.lines().take(MAX_TITLE_LINES).count();
+    let block = (sf.height() + sf.line_gap()) * lines as f32 - sf.line_gap();
+    let pad = 4.0 * size as f32 / 72.0;
     let top = match style.align {
         Align::Top => pad,
         Align::Middle => (size as f32 - block) / 2.0,
         Align::Bottom => size as f32 - pad - block,
     };
+    (top, block)
+}
+
+/// Writes the title, moved down by `shift` pixels.
+fn write_title(
+    img: &mut RgbaImage,
+    face: &fonts::Face,
+    title: &str,
+    style: &Title,
+    size: u32,
+    shift: f32,
+) {
+    let font = &face.font;
+    let scale = title_scale(style, size);
+    let sf = font.as_scaled(scale);
+    let line_height = sf.height() + sf.line_gap();
+    let (top, _) = title_place(font, title, style, size);
     let ink = Ink {
         embolden: if face.embolden {
             (scale.y / 24.0).max(0.5)
@@ -314,10 +379,10 @@ fn write_title(img: &mut RgbaImage, face: &fonts::Face, title: &str, style: &Tit
         slant: if face.slant { SLANT } else { 0.0 },
         underline: style.underline,
     };
-    let o = k.max(1.0) as i32;
+    let o = (size as f32 / 72.0).max(1.0) as i32;
     let mut mask = Coverage::new(img.width(), img.height());
-    for (i, line) in lines.iter().enumerate() {
-        let baseline = top + sf.ascent() + line_height * i as f32;
+    for (i, line) in title.lines().take(MAX_TITLE_LINES).enumerate() {
+        let baseline = top + shift + sf.ascent() + line_height * i as f32;
         mask.clear();
         mask.line(font, scale, line, baseline, ink);
         // A dark outline keeps titles readable on any image.
@@ -552,13 +617,102 @@ mod tests {
         let long = "WWWWWWWWWWWWWWWWWWWW\nW\nW\nW\nW\nW\nW";
         for size in [8, 72, 1024] {
             let mut plain = RgbaImage::from_pixel(size, size, Rgba([0, 0, 0, 255]));
-            write_title(&mut plain, &face, long, &style, size);
+            write_title(&mut plain, &face, long, &style, size, 0.0);
             let mut bold = RgbaImage::from_pixel(size, size, Rgba([0, 0, 0, 255]));
-            write_title(&mut bold, &synthetic, long, &style, size);
+            write_title(&mut bold, &synthetic, long, &style, size, 0.0);
             assert_eq!(bold.dimensions(), (size, size));
             if size >= 72 {
                 assert!(lit(&bold) > lit(&plain));
             }
+        }
+    }
+
+    fn faced(face: &Face, style: &Title, size: u32, title: Option<&str>) -> RgbaImage {
+        let mut key = RgbaImage::from_pixel(size, size, Rgba([0, 0, 0, 255]));
+        let icon = RgbaImage::from_pixel(8, 8, Rgba([255, 0, 0, 255]));
+        draw_face(&mut key, face, Some(&icon), style, size, title);
+        key
+    }
+
+    /// The first and the last row with a pixel that `good` wants.
+    fn rows(img: &RgbaImage, good: impl Fn([u8; 4]) -> bool) -> (u32, u32) {
+        let mut found = img.enumerate_pixels().filter(|(_, _, p)| good(p.0));
+        let first = found.next().unwrap().1;
+        (first, found.last().map_or(first, |(_, y, _)| y))
+    }
+
+    const ALIGNS: [Align; 3] = [Align::Top, Align::Middle, Align::Bottom];
+
+    #[test]
+    fn a_label_looks_and_stands_as_a_title_does() {
+        let plain = Face::new().value("5%");
+        let labelled = plain.clone().label("CPU");
+        for align in ALIGNS {
+            for (px, underline) in [(12, false), (9, true)] {
+                let style = Title {
+                    align,
+                    size: px,
+                    underline,
+                    ..Title::default()
+                };
+                let label = faced(&labelled, &style, 144, Some(""));
+                assert_eq!(label, faced(&plain, &style, 144, Some("CPU")));
+                // The user's title takes its place, and hidden is hidden.
+                assert_eq!(
+                    faced(&labelled, &style, 144, Some("Mine")),
+                    faced(&plain, &style, 144, Some("Mine"))
+                );
+                assert_eq!(
+                    faced(&labelled, &style, 144, None),
+                    faced(&plain, &style, 144, None)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_label_shrinks_to_the_width_of_the_key() {
+        let label = "A very long name of a scene";
+        let style = Title::default();
+        let fitted = fit_title(label, &style, 72);
+        let face = fonts::face("", true, false).unwrap();
+        assert!(line_width(&face.font, title_scale(&fitted, 72), label) <= 72.0);
+        assert_eq!(fit_title("CPU", &style, 72).size, style.size);
+    }
+
+    #[test]
+    fn what_a_face_shows_stays_in_the_middle_wherever_the_title_is() {
+        let green = deckly_plugin_protocol::Color::rgb(0, 255, 0);
+        let ours = |p: [u8; 4]| p == [255, 0, 0, 255] || (p[1] > 100 && p[0] < 50);
+        let faces = [
+            Face::new(),
+            Face::new().value("5").color(green),
+            Face::new().value("5").detail("5").color(green),
+        ];
+        for size in [72, 96, 144] {
+            for face in &faces {
+                let bare = rows(&faced(face, &Title::default(), size, None), ours);
+                assert!(
+                    bare.0.abs_diff(size - 1 - bare.1) <= 2,
+                    "{bare:?} of {size}"
+                );
+                for align in [Align::Top, Align::Bottom] {
+                    let style = Title {
+                        align,
+                        ..Title::default()
+                    };
+                    let titled = faced(face, &style, size, Some("Hop"));
+                    assert_eq!(rows(&titled, ours), bare, "{align:?} at {size}");
+                }
+            }
+        }
+        // Titles as big as the key, and tiny keys, only must not panic.
+        for size in [8, 72] {
+            let style = Title {
+                size: 40,
+                ..Title::default()
+            };
+            faced(&faces[2], &style, size, Some("W\nW\nW\nW"));
         }
     }
 

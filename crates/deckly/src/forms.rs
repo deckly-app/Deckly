@@ -133,12 +133,20 @@ pub struct FormState {
     searches: HashMap<String, search::Search>,
     /// The saved value a search field's option was asked for, and when.
     named: HashMap<String, (String, Instant)>,
+    /// Warnings the plugin shows for now, by key.
+    notices: HashMap<String, Notice>,
     /// Collapsed sections the user opened or closed, by place in the form.
     sections: HashMap<usize, bool>,
     recording: Option<String>,
     /// The settings as the last frame left them, to tell which fields
     /// someone else (the plugin, undo) changed since.
     seen: Option<Value>,
+}
+
+/// A note that asks the plugin whether it has something to say.
+struct Notice {
+    asked: Instant,
+    text: Option<String>,
 }
 
 /// What the form needs from around it.
@@ -346,6 +354,45 @@ impl FormState {
         }
     }
 
+    /// What the plugin warns of now. The last answer stays while the plugin
+    /// is asked again. When the reason is gone, the lists load anew: they
+    /// may have been empty because of it.
+    fn notice(
+        &mut self,
+        key: &str,
+        place: &Place<'_>,
+        settings: &Value,
+        now: Instant,
+    ) -> Option<String> {
+        // No field's key has a colon.
+        let slot = format!("notice:{key}");
+        let waits = matches!(self.options.get(&slot), Some(Options::Loading { .. }));
+        let old = self
+            .notices
+            .get(key)
+            .is_none_or(|n| now.duration_since(n.asked) >= search::ASK_AGAIN);
+        if old && !waits {
+            let options = self.request(key, None, place, settings);
+            self.options.insert(slot.clone(), options);
+            let notice = Notice {
+                asked: now,
+                text: self.notices.remove(key).and_then(|n| n.text),
+            };
+            self.notices.insert(key.to_owned(), notice);
+        }
+        self.poll(&slot, &mut crate::runtime::lock(place.state).choices, now);
+        let notice = self.notices.get_mut(key)?;
+        match self.options.get(&slot) {
+            Some(Options::Failed(why)) => notice.text = Some(why.clone()),
+            Some(Options::Ready(_)) if notice.text.take().is_some() => {
+                self.options.retain(|key, _| key.starts_with("notice:"));
+                self.named.clear();
+            }
+            _ => {}
+        }
+        notice.text.clone()
+    }
+
     /// Draws the form's rows into a two-column grid (label, field) and
     /// edits `settings`.
     pub fn show(
@@ -394,6 +441,16 @@ impl FormState {
                     }
                     ui.label("");
                     ui.end_row();
+                    continue;
+                }
+                FieldKind::Note if field.dynamic => {
+                    let now = Instant::now();
+                    if let Some(why) = self.notice(&field.key, place, settings, now) {
+                        ui.label("");
+                        warning(ui, &why);
+                        ui.end_row();
+                    }
+                    ui.ctx().request_repaint_after(search::ASK_AGAIN);
                     continue;
                 }
                 FieldKind::Note => {
@@ -835,6 +892,14 @@ impl FormState {
             .clicked()
     }
 
+    /// The other lists may depend on what was chosen in this one, as the
+    /// sources do on the scene: they load again.
+    fn chosen(&mut self, key: &str) {
+        let named = &self.named;
+        self.options
+            .retain(|k, _| k == key || k.starts_with("notice:") || named.contains_key(k));
+    }
+
     fn choice(
         &mut self,
         ui: &mut Ui,
@@ -867,16 +932,14 @@ impl FormState {
                     return false;
                 }
                 Some(Options::Failed(why)) => {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(icon::WARNING).color(WARNING));
-                        ui.add(egui::Label::new(RichText::new(&why).color(WARNING)).wrap());
-                        if ui
-                            .button(format!("{}  Retry", icon::ARROW_CLOCKWISE))
-                            .clicked()
-                        {
-                            self.ask(key, place, settings);
-                        }
-                    });
+                    warning(ui, &why);
+                    // Under the text, which takes all the width it needs.
+                    if ui
+                        .button(format!("{}  Retry", icon::ARROW_CLOCKWISE))
+                        .clicked()
+                    {
+                        self.ask(key, place, settings);
+                    }
                     return false;
                 }
             }
@@ -906,6 +969,9 @@ impl FormState {
                         if ui.selectable_label(o.value == selected, o.text()).clicked() {
                             set(settings, key, json!(o.value));
                             self.errors.remove(key);
+                            if field.dynamic && o.value != selected {
+                                self.chosen(key);
+                            }
                         }
                     }
                 });
@@ -977,6 +1043,13 @@ fn current_instance(place: &Place<'_>, settings: &Value) -> Option<Instance> {
         settings: settings.clone(),
         ..i.clone()
     })
+}
+
+fn warning(ui: &mut Ui, why: &str) {
+    ui.horizontal_top(|ui| {
+        ui.label(RichText::new(icon::WARNING).color(WARNING));
+        ui.add(egui::Label::new(RichText::new(why).color(WARNING)).wrap());
+    });
 }
 
 fn set(settings: &mut Value, key: &str, value: Value) {
@@ -1102,6 +1175,67 @@ mod tests {
         assert!(
             matches!(&form.options["scene"], Options::Failed(why) if why.contains("not running"))
         );
+    }
+
+    #[test]
+    fn a_notice_stays_until_its_reason_is_gone_and_then_the_lists_load_anew() {
+        let state = std::sync::Arc::new(std::sync::Mutex::new(crate::runtime::State::new(
+            Vec::new(),
+            deckly_core::Settings::default(),
+        )));
+        let place = Place {
+            plugin: PLUGIN,
+            host: None,
+            instance: None,
+            state: &state,
+        };
+        let mut form = FormState::default();
+        let start = Instant::now();
+        let at = |form: &mut FormState, answer: Option<Options>, after: u64| {
+            if let Some(answer) = answer {
+                form.options.insert("notice:link".into(), answer);
+            }
+            let now = start + Duration::from_millis(after);
+            form.notice("link", &place, &json!({}), now)
+        };
+        // Without the plugin the question itself fails.
+        let why = at(&mut form, None, 0).unwrap();
+        assert!(why.contains("not running"), "{why}");
+        let closed = Options::Failed("OBS is closed".into());
+        let shown = at(&mut form, Some(closed), 100);
+        assert_eq!(shown.as_deref(), Some("OBS is closed"));
+        // While it is asked again the line stays.
+        let loading = Options::Loading {
+            request: 0,
+            since: start + Duration::from_secs(3),
+        };
+        let shown = at(&mut form, Some(loading), 3000);
+        assert_eq!(shown.as_deref(), Some("OBS is closed"));
+
+        form.options
+            .insert("scene".into(), Options::Ready(Vec::new()));
+        assert_eq!(at(&mut form, Some(Options::Ready(Vec::new())), 100), None);
+        assert!(!form.options.contains_key("scene"));
+        // With nothing to warn of the lists stay as they are.
+        form.options
+            .insert("scene".into(), Options::Ready(Vec::new()));
+        assert_eq!(at(&mut form, None, 200), None);
+        assert!(form.options.contains_key("scene"));
+    }
+
+    #[test]
+    fn a_choice_makes_the_other_lists_load_again() {
+        let mut form = FormState::default();
+        for key in ["scene", "source", "song", "notice:link"] {
+            let why = Options::Failed("Choose a scene first.".into());
+            form.options.insert(key.into(), why);
+        }
+        // What a search field's value is called does not depend on it.
+        form.named
+            .insert("song".into(), ("x".into(), Instant::now()));
+        form.chosen("scene");
+        assert!(!form.options.contains_key("source"));
+        assert_eq!(form.options.len(), 3);
     }
 
     #[test]

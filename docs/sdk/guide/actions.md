@@ -142,7 +142,7 @@ Each handler gets a [`Key`]. It is the handle for that one key:
 | `set_title`, `clear_title` | Text on the key. See [Drawing keys](drawing.md). |
 | `set_face`, `clear_face` | A face drawn by Deckly. |
 | `set_image`, `clear_image` | An image of your own. |
-| `set_state` | Moves a key with several states to another state. |
+| `set_state` | Moves a key with several states to another state. An action's `state` method can say it instead. |
 | `show_ok`, `show_alert` | A short success or failure mark. |
 | `settings`, `set_settings`, `update_settings` | The key's settings. |
 | `globals` | The plugin's global settings. |
@@ -166,7 +166,9 @@ key: calling `set_face` with the same face every second costs nothing.
 A key can be a step of a user's Multi Action. When the Multi Action runs,
 the step gets `key_down` and `key_up` like a pressed key, and
 `key.in_multi_action()` is true. Do the action's work in `key_down`, so it
-works the same on a key and in a Multi Action.
+works the same on a key and in a Multi Action. When a key switches
+something on and off, offer a setting that always turns it on or always
+off: in a Multi Action the user wants a known result.
 
 [`Action`]: https://deckly-app.github.io/Deckly/api/deckly_sdk/trait.Action.html
 [`Plugin`]: https://deckly-app.github.io/Deckly/api/deckly_sdk/struct.Plugin.html

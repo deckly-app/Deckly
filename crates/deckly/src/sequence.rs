@@ -197,7 +197,7 @@ fn press(step: &Step, pressed: bool, handle: Handle, context: &str, results: &Se
     let msg = if step.plugin {
         Msg::PluginStep {
             handle,
-            step: step.clone(),
+            step: Box::new(step.clone()),
             pressed,
         }
     } else if pressed {

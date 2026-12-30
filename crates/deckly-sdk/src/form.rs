@@ -181,6 +181,15 @@ impl Form {
     pub fn note(&mut self, text: &str) -> FieldBuilder<'_> {
         self.add(FieldKind::Note, "", text)
     }
+
+    /// A warning that comes and goes: what the whole key waits for, such as
+    /// a program that is not running. While the form is open, Deckly asks
+    /// the `choices` handler for `key` every few seconds and shows the error
+    /// it answers; `Ok` with an empty list hides the line, and loads the
+    /// form's lists again.
+    pub fn notice(&mut self, key: &str) -> FieldBuilder<'_> {
+        self.add(FieldKind::Note, key, "").dynamic()
+    }
 }
 
 /// The details of one field.

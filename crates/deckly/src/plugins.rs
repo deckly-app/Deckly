@@ -79,6 +79,9 @@ pub struct Overlay {
     pub face: Option<Arc<ShownFace>>,
     /// The plugin waits for settings the user has to enter first.
     pub setup: bool,
+    /// The state all this is for; the user may have given it a look of its
+    /// own ([`KeyConfig::in_state`]).
+    pub state: usize,
 }
 
 /// A face a Deckly plugin shows, with its icon decoded.
@@ -102,7 +105,7 @@ pub struct PageTile {
     pub icon: Option<PathBuf>,
 }
 
-/// Leaves out the mark: whether it shows, and how, depends on the user's
+/// Leaves out the state, which only picks the look of the key, and the mark: whether it shows, and how, depends on the user's
 /// settings, so [`render::Renderer::key_hash`] adds it.
 impl Hash for Overlay {
     fn hash<H: Hasher>(&self, h: &mut H) {
@@ -116,7 +119,11 @@ impl Hash for Overlay {
 
 #[derive(Clone)]
 pub struct StateDef {
+    pub name: String,
     pub image: Option<Image>,
+    /// Drawn as a face's icon is.
+    pub icon: Option<Image>,
+    pub background: Option<deckly_plugin_host::proto::Color>,
     pub title: String,
 }
 
@@ -254,6 +261,17 @@ impl State {
     /// plugin set, a Go to Page key its page, any other key how its action
     /// ended; `None` when there is nothing to show.
     pub fn overlay(&self, context: &str, key: &KeyConfig) -> Option<Overlay> {
+        self.overlay_in(context, key, None)
+    }
+
+    /// The same for a state the key may not be in now, for the editor.
+    /// `None` is the one it is in.
+    pub fn overlay_in(
+        &self,
+        context: &str,
+        key: &KeyConfig,
+        wanted: Option<usize>,
+    ) -> Option<Overlay> {
         if key.action == actions::GO_TO_PAGE {
             return self.page_overlay(context, key);
         }
@@ -269,11 +287,37 @@ impl State {
                 ..Overlay::default()
             });
         };
-        let state = live
-            .map_or(0, |l| l.state)
-            .min(action.states.len().saturating_sub(1));
+        let last = action.states.len().saturating_sub(1);
+        let now = live.map_or(0, |l| l.state).min(last);
+        let state = wanted.map_or(now, |s| s.min(last));
         let def = action.states.get(state);
-        let face = live.and_then(|l| l.face.clone());
+        let mut face = live.and_then(|l| l.face.clone());
+        if state != now {
+            // What the plugin draws is for the state the key is in; the name
+            // of its thing holds in all of them.
+            face = face.map(|f| {
+                let label = f.face.label.clone();
+                Arc::new(ShownFace {
+                    face: Face {
+                        label,
+                        ..Face::new()
+                    },
+                    icon: None,
+                })
+            });
+        }
+        if let Some(def) = def.filter(|d| d.icon.is_some() || d.background.is_some()) {
+            let mut face_icon = None;
+            let mut shown = face.map_or_else(Face::new, |f| {
+                face_icon.clone_from(&f.icon);
+                f.face.clone()
+            });
+            shown.background = shown.background.or(def.background);
+            face = Some(Arc::new(ShownFace {
+                face: shown,
+                icon: face_icon.or_else(|| def.icon.clone()),
+            }));
+        }
         // A face replaces the manifest's pictures; an image the plugin
         // sent still shows under it.
         let image = live
@@ -289,6 +333,7 @@ impl State {
             mark,
             face,
             setup: !self.missing_settings(owner, action, key).is_empty(),
+            state,
             ..Overlay::default()
         })
     }
@@ -491,6 +536,18 @@ impl State {
         for context in gone {
             self.plugin_keys.remove(&context);
         }
+    }
+
+    /// What the states of a key's action are called: their names, else their
+    /// numbers. Empty for an action without states.
+    pub fn state_names(&self, key: &KeyConfig) -> Vec<String> {
+        let action = self.catalog.action(&key.action);
+        let states = action.map_or(&[][..], |(_, a)| &a.states);
+        let name = |(i, state): (usize, &StateDef)| match state.name.trim() {
+            "" => format!("State {}", i + 1),
+            name => name.to_owned(),
+        };
+        states.iter().enumerate().map(name).collect()
     }
 
     fn states_of(&self, key: &KeyConfig) -> usize {
@@ -803,7 +860,10 @@ impl Worker {
                         .states
                         .iter()
                         .map(|s| StateDef {
+                            name: s.name.clone(),
                             image: image(&s.image),
+                            icon: image(&s.icon),
+                            background: s.background,
                             title: if s.show_title {
                                 s.title.clone()
                             } else {
@@ -1602,7 +1662,7 @@ fn percent_decode(text: &str) -> Vec<u8> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1917,6 +1977,85 @@ mod tests {
         let page = profile.pages[0].id.clone();
         profile.pages[0].keys.insert(3, key);
         (State::new(vec![profile], Default::default()), page)
+    }
+
+    /// A plugin's action whose three states have an icon each, and the last
+    /// a background too.
+    pub(crate) fn with_states(state: &mut State, action: &str) {
+        let icon = |n: u8| Some(key_image(RgbaImage::from_pixel(1, 1, image::Rgba([n; 4]))));
+        let def = |name: &str, n: u8| StateDef {
+            name: name.into(),
+            image: None,
+            icon: icon(n),
+            background: (n == 3).then_some(deckly_plugin_host::proto::Color::rgb(9, 9, 9)),
+            title: String::new(),
+        };
+        let action = CatalogAction {
+            uuid: action.into(),
+            name: "Record".into(),
+            tooltip: String::new(),
+            icon: None,
+            states: vec![def("Off", 1), def("", 2), def("Paused", 3)],
+            automatic_states: false,
+            has_inspector: false,
+            visible: true,
+            in_multi_actions: true,
+            in_key_logic: true,
+            form: None,
+        };
+        state.catalog.plugins.push(Arc::new(CatalogPlugin {
+            id: "com.example".into(),
+            name: "Example".into(),
+            version: String::new(),
+            author: String::new(),
+            category: String::new(),
+            category_icon: None,
+            icon: None,
+            actions: vec![action],
+            status: Status::Running,
+            dir: PathBuf::new(),
+            official_only: false,
+            form: None,
+            dev_source: None,
+            source: 0,
+        }));
+    }
+
+    #[test]
+    fn a_state_gives_a_face_what_it_lacks_and_shows_without_being_live() {
+        let key = KeyConfig::new("com.example.rec", json!({}));
+        let (mut s, page) = state_with(key.clone());
+        with_states(&mut s, "com.example.rec");
+        assert_eq!(s.state_names(&key), ["Off", "State 2", "Paused"]);
+        let at = context(&page, 3);
+        let icon = |face: &Arc<ShownFace>| face.icon.as_ref().unwrap().img.get_pixel(0, 0).0[0];
+        let look = |s: &State, state| {
+            let overlay = s.overlay_in(&at, &key, state).unwrap();
+            let face = overlay.face.unwrap();
+            (overlay.state, icon(&face), face.face.clone())
+        };
+        // Before the plugin says anything the first state shows.
+        assert_eq!(look(&s, None), (0, 1, Face::new()));
+
+        let shown = |face, icon| Some(Arc::new(ShownFace { face, icon }));
+        let live = s.plugin_key(&at, 3);
+        live.state = 2;
+        live.face = shown(Face::new().label("Rec").detail("0:12"), None);
+        let (state, drawn, face) = look(&s, None);
+        assert_eq!((state, drawn), (2, 3));
+        assert_eq!(face.detail.as_deref(), Some("0:12"));
+        assert!(face.background.is_some());
+        // Another state in the editor has no clock and no colour.
+        let other = look(&s, Some(1));
+        assert_eq!(other, (1, 2, Face::new().label("Rec")));
+        assert_eq!(look(&s, Some(40)).0, 2);
+
+        // What the plugin draws itself wins.
+        let own = Some(key_image(RgbaImage::from_pixel(1, 1, image::Rgba([7; 4]))));
+        let red = deckly_plugin_host::proto::Color::rgb(255, 0, 0);
+        s.plugin_key(&at, 3).face = shown(Face::new().background(red), own);
+        let (_, drawn, face) = look(&s, None);
+        assert_eq!((drawn, face.background), (7, Some(red)));
     }
 
     #[test]

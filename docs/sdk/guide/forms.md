@@ -158,6 +158,19 @@ impl Action for Scene {
 - `Choice::new(value, label)`: the settings keep `value`; the user sees
   `label`.
 
+### What the whole key waits for
+
+When every key needs the same thing, such as a program that must run, do not
+leave it to the lists to say so: keys without a list would stay silent. Put
+`form.notice("connection")` first in every action's form. While the form is
+open, Deckly asks `choices` for `connection` every 2 seconds:
+
+- `Err("OBS is not running.".into())` shows that line as a warning.
+- `Ok(Vec::new())` hides it, and the form's lists load again.
+
+Meanwhile, let the lists answer with the value the key has, so that the
+warning shows once.
+
 ## Something found by name
 
 Cities, songs, channels: when the list is too long to show, use a `search`

@@ -629,7 +629,7 @@ pub enum Msg {
     /// A sequence pressed or released a plugin action.
     PluginStep {
         handle: Handle,
-        step: Step,
+        step: Box<Step>,
         pressed: bool,
     },
     /// A sequence ended or was cancelled.
@@ -2152,6 +2152,9 @@ fn refresh(
                     };
                     let context = plugins::context(owner, k);
                     let overlay = key.as_ref().and_then(|c| s.overlay(&context, c));
+                    // From here on the key as it looks in its state.
+                    let state = overlay.as_ref().map_or(0, |o| o.state);
+                    let key = key.map(|c| c.in_state(state).into_owned());
                     let timer = key
                         .as_ref()
                         .filter(|_| !link.asleep)

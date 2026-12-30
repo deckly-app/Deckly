@@ -146,10 +146,19 @@ pub trait Action: Default + Send + 'static {
     /// other fields keep theirs.
     type Settings: Serialize + DeserializeOwned + Default + Clone + Send + 'static;
 
-    /// The states a key can be in, with the title and image Deckly shows
-    /// before the plugin draws anything. None means one plain state.
+    /// The states a key can be in, such as off and on, each with a name and
+    /// an icon. Deckly lets the user give each state a picture and a title
+    /// of their own. [`Action::state`] says which one the key is in. None
+    /// means one plain state.
     fn states() -> Vec<State> {
         Vec::new()
+    }
+
+    /// Which of [`Action::states`] the key is in, counted from 0. Asked when
+    /// [`Action::face`] is, after every event, so return what is true now;
+    /// the default leaves the state to [`Key::set_state`].
+    fn state(&self, _key: &Key<Self>) -> Option<u8> {
+        None
     }
 
     /// The key became visible: on a device, or in the editor.

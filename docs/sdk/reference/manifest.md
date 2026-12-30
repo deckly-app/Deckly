@@ -64,7 +64,7 @@ plugin folder. The SDK writes it: run the plugin program with
 | `name` | `Action::NAME` | Shown in the action list. |
 | `icon` | `Action::ICON` | An image in the plugin folder for the action list. |
 | `tooltip` | `Action::TOOLTIP` | Hover text in the action list. |
-| `states` | `Action::states()` | `[{ "title": "...", "image": "..." }]`; at most 16. |
+| `states` | `Action::states()` | `[{ "name": "...", "icon": "...", "background": "#rrggbb", "title": "...", "image": "..." }]`, all optional; at most 16. See [States](../guide/drawing.md#states). |
 | `form` | `Action::form()` | The key's settings form; see [Form fields](form-fields.md). |
 
 ## Rules

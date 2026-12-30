@@ -226,7 +226,7 @@ pub enum ImageFormat {
 /// user's fonts and key style. Every part is optional.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Face {
-    /// A small line at the top.
+    /// The title of a key whose user gave it none, in the user's title style.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     /// The large text in the middle.
