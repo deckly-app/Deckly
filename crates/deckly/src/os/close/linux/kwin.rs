@@ -9,7 +9,7 @@
 //! 2026-11-22-close-action.md); Wayland and XWayland windows alike have it.
 
 use super::super::MAX_ITEMS;
-use super::{OWN_IDS, process};
+use super::{Ask, OWN_IDS, process};
 use deckly_core::AppRule;
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
@@ -22,6 +22,8 @@ const KWIN: &str = "org.kde.KWin";
 /// KWin answers at once; one that hangs must not hold up the keys.
 const ANSWER_TIME: Duration = Duration::from_secs(1);
 const CLOSE: &str = "1_";
+/// How KWin itself lists a window in a search: choosing that goes to it.
+const FRONT: &str = "0_";
 
 /// `None` on another desktop.
 fn connect() -> zbus::Result<Option<Connection>> {
@@ -43,8 +45,8 @@ pub fn supported() -> bool {
         .is_some_and(|c| search(&c).is_ok_and(|s| s.call_method("Match", &("",)).is_ok()))
 }
 
-/// How many windows were asked to close; `None` without KWin.
-pub fn close(rule: &AppRule, file: Option<&Path>) -> zbus::Result<Option<usize>> {
+/// How many windows were asked; `None` without KWin.
+pub fn ask(rule: &AppRule, file: Option<&Path>, ask: Ask) -> zbus::Result<Option<usize>> {
     let Some(connection) = connect()? else {
         return Ok(None);
     };
@@ -53,12 +55,17 @@ pub fn close(rule: &AppRule, file: Option<&Path>) -> zbus::Result<Option<usize>>
     // Every window has the empty text in its title.
     let reply = search.call_method("Match", &("",))?;
     let body = reply.body();
-    close_each(
+    let (action, most) = match ask {
+        Ask::Close => (CLOSE, usize::MAX),
+        Ask::Front => (FRONT, 1),
+    };
+    ask_each(
         windows(&body.deserialize::<Structure>()?),
+        most,
         |window| kwin.call("getWindowInfo", &(window,)),
         |window| {
             search
-                .call_method("Run", &(format!("{CLOSE}{window}"), ""))
+                .call_method("Run", &(format!("{action}{window}"), ""))
                 .map(drop)
         },
         |info| is_application(info, rule, file),
@@ -68,23 +75,27 @@ pub fn close(rule: &AppRule, file: Option<&Path>) -> zbus::Result<Option<usize>>
 
 type Info = HashMap<String, OwnedValue>;
 
-/// How many of the windows were asked to close. A window that cannot be
+/// How many of the windows were asked, `most` at the most. A window that cannot be
 /// asked (it may have closed meanwhile) does not stop the others, and does not
 /// undo the count of those asked: that count keeps the program from being
 /// ended while it saves. An error only when no window was asked.
-fn close_each(
+fn ask_each(
     windows: impl IntoIterator<Item = String>,
+    most: usize,
     info: impl Fn(&str) -> zbus::Result<Info>,
     mut run: impl FnMut(&str) -> zbus::Result<()>,
     is_application: impl Fn(&Info) -> bool,
 ) -> zbus::Result<usize> {
-    let mut closed = 0;
+    let mut count = 0;
     let mut failed = None;
     for window in windows {
+        if count >= most {
+            break;
+        }
         let asked = info(&window).and_then(|info| {
             if is_application(&info) {
                 run(&window)?;
-                closed += 1;
+                count += 1;
             }
             Ok(())
         });
@@ -93,8 +104,8 @@ fn close_each(
         }
     }
     match failed {
-        Some(e) if closed == 0 => Err(e),
-        _ => Ok(closed),
+        Some(e) if count == 0 => Err(e),
+        _ => Ok(count),
     }
 }
 
@@ -193,13 +204,24 @@ mod tests {
         };
         let all = |_: &HashMap<String, OwnedValue>| true;
         let windows = ["{a}", "{gone}", "{refuses}", "{b}"].map(str::to_owned);
-        assert_eq!(close_each(windows, info, run, all).unwrap(), 2);
+        assert_eq!(
+            ask_each(windows.clone(), usize::MAX, info, run, all).unwrap(),
+            2
+        );
         assert_eq!(*ran.borrow(), ["{a}", "{refuses}", "{b}"]);
-        assert!(close_each(["{gone}".to_owned()], info, run, all).is_err());
-        assert!(close_each(["{refuses}".to_owned()], info, run, all).is_err());
-        assert_eq!(close_each([], info, run, all).unwrap(), 0);
+        // Only one window comes to the front, the first that can.
+        ran.borrow_mut().clear();
+        assert_eq!(ask_each(windows, 1, info, run, all).unwrap(), 1);
+        assert_eq!(*ran.borrow(), ["{a}"]);
+        let most = usize::MAX;
+        assert!(ask_each(["{gone}".to_owned()], most, info, run, all).is_err());
+        assert!(ask_each(["{refuses}".to_owned()], most, info, run, all).is_err());
+        assert_eq!(ask_each([], most, info, run, all).unwrap(), 0);
         let none = |_: &HashMap<String, OwnedValue>| false;
-        assert_eq!(close_each(["{a}".to_owned()], info, run, none).unwrap(), 0);
+        assert_eq!(
+            ask_each(["{a}".to_owned()], most, info, run, none).unwrap(),
+            0
+        );
     }
 
     #[test]

@@ -22,31 +22,54 @@ pub mod tray;
 pub mod window;
 
 mod command;
+#[cfg(any(windows, target_os = "macos", test))]
+mod paste;
 
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use self::windows::{media_key, open, open_url, send_hotkey, type_text};
+pub use self::windows::{
+    media_key, open, open_url, open_url_with, paste_note, paste_text, send_hotkey, type_text,
+};
 
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
-pub use self::unix::{open, open_url};
+pub use self::unix::{open, open_url, open_url_with};
 
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-pub use self::linux::{media_key, send_hotkey, type_text};
+pub use self::linux::{media_key, paste_note, paste_text, send_hotkey, type_text};
 
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
-pub use self::macos::{media_key, send_hotkey, type_text};
+pub use self::macos::{media_key, paste_note, paste_text, send_hotkey, type_text};
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 mod other;
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-pub use self::other::{media_key, send_hotkey, type_text};
+pub use self::other::{media_key, paste_note, paste_text, send_hotkey, type_text};
+
+/// The program an Open action's text starts, as it is written there. `None`
+/// for a link and for a folder, which no program of their own shows.
+pub fn program_of(target: &str) -> Option<String> {
+    let target = target.trim();
+    let whole = target.trim_matches('"');
+    let path = std::path::Path::new(whole);
+    if path.is_dir() {
+        return None;
+    }
+    // A whole path first: file names may hold spaces.
+    let program = if path.is_file() || whole.starts_with("shell:") {
+        whole.to_owned()
+    } else {
+        command::split_words(target)?.into_iter().next()?
+    };
+    let link = program.contains("://") || program.starts_with("mailto:");
+    (!link && !program.is_empty()).then_some(program)
+}
 
 /// The system's version as plain numbers, such as `10.0.19045`, for plugins.
 /// .NET plugins parse it as a version and crash on anything else, so it never

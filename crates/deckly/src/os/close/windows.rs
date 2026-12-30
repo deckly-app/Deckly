@@ -8,7 +8,7 @@
 //! Explorer is both the folder windows and the desktop. The desktop and the
 //! task bar are never touched: closing them asks to shut Windows down.
 
-use super::{MAX_ITEMS, matches_program};
+use super::{How, MAX_ITEMS, matches_program};
 use crate::os::active_window::windows::{app_id, identify};
 use deckly_core::AppRule;
 use std::path::Path;
@@ -19,9 +19,11 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_MOUSE, SendInput};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GW_OWNER, GetClassNameW, GetShellWindow, GetWindow, GetWindowThreadProcessId,
-    IsWindowVisible, PostMessageW, WM_CLOSE,
+    EnumWindows, GW_OWNER, GetClassNameW, GetShellWindow, GetWindow, GetWindowTextLengthW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW, SW_RESTORE,
+    SetForegroundWindow, ShowWindowAsync, WM_CLOSE,
 };
 use windows::core::BOOL;
 
@@ -51,6 +53,45 @@ pub fn close_windows(rule: &AppRule, _: Option<&Path>) -> Result<usize, String> 
         return Err(refused(rule));
     }
     Ok(closed)
+}
+
+/// Raises the application's topmost window, out of the task bar if it is
+/// minimized. `false` when it has no window.
+pub fn bring_to_front(rule: &AppRule, _: Option<&Path>) -> Result<bool, String> {
+    // Windows lists them from the top; a window without a title is a helper.
+    let titled = |window: &HWND| {
+        // SAFETY: a plain query; a window gone meanwhile has no title.
+        unsafe { GetWindowTextLengthW(*window) > 0 }
+    };
+    let Some(window) = windows_of(rule).into_iter().find(titled) else {
+        return Ok(false);
+    };
+    // SAFETY: plain calls on a window handle, which may have gone meanwhile
+    // and then fail. `ShowWindowAsync` does not wait for a program that hangs.
+    let raised = unsafe {
+        if IsIconic(window).as_bool() {
+            let _ = ShowWindowAsync(window, SW_RESTORE);
+        }
+        SetForegroundWindow(window).as_bool() || {
+            // Windows gives the foreground only to a program that took the
+            // last input. The key on the device was that input, but Windows
+            // does not know; a mouse move by nothing tells it.
+            let nothing = INPUT {
+                r#type: INPUT_MOUSE,
+                ..Default::default()
+            };
+            SendInput(&[nothing], size_of::<INPUT>() as i32);
+            SetForegroundWindow(window).as_bool()
+        }
+    };
+    if raised {
+        Ok(true)
+    } else {
+        Err(format!(
+            "Windows did not let {} come to the front; its task bar button blinks instead",
+            rule.id
+        ))
+    }
 }
 
 fn refused(rule: &AppRule) -> String {
@@ -131,7 +172,8 @@ fn session(pid: u32) -> Option<u32> {
 }
 
 /// Ends each process whose program the rule names. Returns how many ended.
-pub fn end_processes(rule: &AppRule, _: Option<&Path>) -> Result<usize, String> {
+/// Windows has only the one way, so asking and forcing are the same.
+pub fn end_processes(rule: &AppRule, _: Option<&Path>, _: How) -> Result<usize, String> {
     let matching = processes_of(rule);
     // SAFETY: takes no arguments; no desktop gives a null window, process 0.
     let shell = process_of(unsafe { GetShellWindow() });
@@ -209,7 +251,7 @@ fn processes_of(rule: &AppRule) -> Vec<u32> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Closed, close};
+    use super::super::{Closed, How, bring_to_front, close, quit};
     use super::*;
     use std::path::PathBuf;
     use std::process::{Child, Command, Stdio};
@@ -379,6 +421,26 @@ mod tests {
         assert_eq!(second.exit_code(), Some(1));
         let error = close(name).unwrap_err();
         assert!(error.contains("is not running"), "{error}");
+    }
+
+    /// The first name is nothing that runs, as a window class of another
+    /// system would be.
+    #[test]
+    fn a_long_press_ends_the_program_under_any_of_its_names() {
+        let mut program = Program::start("forced", "child_waits");
+        let own = rule(program.name());
+        wait_until("no process", || processes_of(&own).len() == 1);
+        let names = [
+            "deckly-no-such-program".to_owned(),
+            program.name().to_owned(),
+        ];
+        // Without a window there is nothing to raise, and nothing is touched.
+        assert_eq!(bring_to_front(&names), Ok(false));
+        assert_eq!(quit(&names, How::Force), Ok(Closed::Processes(1)));
+        assert_eq!(program.exit_code(), Some(1));
+        let error = quit(&names, How::Force).unwrap_err();
+        assert!(error.contains("is not running"), "{error}");
+        assert!(quit(&[], How::Ask).is_err());
     }
 
     /// Looks only: a failed test must not end the desktop.

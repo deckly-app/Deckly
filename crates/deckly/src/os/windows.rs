@@ -1,5 +1,7 @@
 //! Windows: SendInput for keys and text, ShellExecuteW for opening targets.
 
+mod clipboard;
+
 use super::command::split_words;
 use super::{Hotkey, MediaKey};
 use windows::Win32::Foundation::ERROR_SUCCESS;
@@ -244,6 +246,23 @@ pub fn type_text(text: &str) -> Result<(), String> {
     send(&inputs)
 }
 
+/// Pastes text with Ctrl+V and gives the clipboard back.
+pub fn paste_text(text: &str) -> Result<(), String> {
+    let press = || {
+        send_hotkey(&Hotkey {
+            ctrl: true,
+            key: "V".into(),
+            ..Hotkey::default()
+        })
+    };
+    super::paste::paste_or_type(&mut clipboard::System, text, press, type_text)
+}
+
+pub fn paste_note() -> &'static str {
+    "Pasted with Ctrl+V; what you had copied is put back afterwards. If the \
+     clipboard holds something Deckly could not put back, the text is typed instead."
+}
+
 pub fn media_key(key: MediaKey) -> Result<(), String> {
     let vk = match key {
         MediaKey::Mute => 0xAD,
@@ -298,6 +317,61 @@ pub fn open_url(target: &str) -> Result<(), String> {
     }
 }
 
+/// What the application picker gives for a packaged app.
+const APPS_FOLDER: &str = r"shell:AppsFolder\";
+
+/// Opens a web address in the chosen browser: a program, or a packaged app
+/// by its id. The address is one argument, never a command.
+pub fn open_url_with(browser: &str, url: &str) -> Result<(), String> {
+    let program = browser.trim().trim_matches('"');
+    let address = browser_argument(url);
+    let opened = match program.strip_prefix(APPS_FOLDER) {
+        Some(app) => activate_packaged(app, &address).is_ok(),
+        None => shell_open(program, &address),
+    };
+    if opened {
+        Ok(())
+    } else {
+        Err(format!("cannot open the browser \"{program}\""))
+    }
+}
+
+/// The address in quotes. A quote or a backslash in it could end them early;
+/// neither belongs in an address as it is.
+fn browser_argument(url: &str) -> String {
+    let url = url.replace('"', "%22").replace('\\', "%5C");
+    format!("\"{url}\"")
+}
+
+/// Starts a packaged app with an argument; the shell drops it for these.
+fn activate_packaged(app: &str, argument: &str) -> windows::core::Result<()> {
+    use windows::Win32::System::Com::{
+        CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+        CoUninitialize,
+    };
+    use windows::Win32::UI::Shell::{
+        AO_NONE, ApplicationActivationManager, IApplicationActivationManager,
+    };
+    // SAFETY: balanced below when it succeeds; a thread in another apartment
+    // refuses and is left as it is.
+    let started = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+    let activate = || {
+        // SAFETY: COM is ready on this thread. The strings outlive the call
+        // and the interface is released when this closure returns.
+        unsafe {
+            let manager: IApplicationActivationManager =
+                CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER)?;
+            manager.ActivateApplication(&HSTRING::from(app), &HSTRING::from(argument), AO_NONE)
+        }
+    };
+    let result = activate();
+    if started {
+        // SAFETY: undoes the successful call above on the same thread.
+        unsafe { CoUninitialize() };
+    }
+    result.map(drop)
+}
+
 /// Opens what the user wrote in an Open action: a URL, a path, or a command
 /// line with arguments.
 pub fn open(target: &str) -> Result<(), String> {
@@ -331,6 +405,13 @@ pub fn allow_foreground() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_address_cannot_become_a_second_argument() {
+        let argument = browser_argument(r#"https://a.b/" --bad "x\"#);
+        assert_eq!(argument, r#""https://a.b/%22 --bad %22x%5C""#);
+        assert!(open_url_with(r"C:\no\such\deckly-browser.exe", "https://a.b").is_err());
+    }
 
     #[test]
     fn command_line_words_are_quoted_again() {

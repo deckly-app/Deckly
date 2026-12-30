@@ -333,6 +333,18 @@ impl Selections {
     }
 }
 
+/// Whether the compositor lets Deckly reach the clipboard this way.
+pub fn supported() -> bool {
+    Connection::connect_to_env()
+        .ok()
+        .and_then(|connection| registry_queue_init::<State>(&connection).ok())
+        .is_some_and(|(globals, queue)| {
+            let manager: Result<ZwlrDataControlManagerV1, _> =
+                globals.bind(&queue.handle(), 1..=2, ());
+            manager.is_ok()
+        })
+}
+
 /// Pastes `text` with `press`, which sends the key. `Unavailable` means the
 /// clipboard was not touched and nothing was pressed.
 pub fn paste(text: &str, press: impl FnOnce() -> Result<(), Failure>) -> Result<(), Failure> {
