@@ -523,6 +523,18 @@ mod tests {
     }
 
     #[test]
+    fn a_plugin_is_listed_under_its_own_name() {
+        let mut m = proto::Manifest {
+            id: "com.example.dice".into(),
+            name: "Dice".into(),
+            ..Default::default()
+        };
+        assert_eq!(describe(m.clone()).category_name(), "Dice");
+        m.category = "Fun".into();
+        assert_eq!(describe(m).category_name(), "Dice");
+    }
+
+    #[test]
     fn secrets_are_put_back_on_the_writer_thread_in_order() {
         let (tx, rx) = std::sync::mpsc::sync_channel(8);
         let mut first = translate(&instance().event("keyDown")).unwrap();

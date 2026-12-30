@@ -348,7 +348,8 @@ pub struct App {
     group_holder: Option<String>,
     search: String,
     tab: ListTab,
-    /// Open categories in the action list, by name.
+    /// Open categories in the action list: a built-in one by name, a
+    /// plugin's by the plugin's id, since two plugins can share a name.
     expanded: HashSet<String>,
     /// `None` when the plugin host could not start.
     host: Option<Host>,
@@ -1415,15 +1416,21 @@ impl App {
                     if items.is_empty() {
                         continue;
                     }
-                    let open = self.category_row(ui, category.label(), &query, |p, r| {
-                        p.text(
-                            r.center(),
-                            Align2::CENTER_CENTER,
-                            category.icon(),
-                            font(22.0),
-                            TEXT,
-                        );
-                    });
+                    let open = self.category_row(
+                        ui,
+                        category.label(),
+                        category.label(),
+                        &query,
+                        |p, r| {
+                            p.text(
+                                r.center(),
+                                Align2::CENTER_CENTER,
+                                category.icon(),
+                                font(22.0),
+                                TEXT,
+                            );
+                        },
+                    );
                     if open {
                         for action in items {
                             let glyph = |p: &egui::Painter, r: Rect, color| {
@@ -1467,9 +1474,10 @@ impl App {
                         .as_ref()
                         .or(plugin.icon.as_ref())
                         .map(|img| self.image_texture(ui.ctx(), img, 16.0));
-                    let open = self.category_row(ui, &plugin.category, &query, |p, r| {
-                        draw_list_icon(p, r.shrink(4.0), icon_tex, TEXT);
-                    });
+                    let open =
+                        self.category_row(ui, &plugin.id, &plugin.category, &query, |p, r| {
+                            draw_list_icon(p, r.shrink(4.0), icon_tex, TEXT);
+                        });
                     if open {
                         for action in items {
                             let tex = action
@@ -1488,15 +1496,17 @@ impl App {
     }
 
     /// A category header in the action list; returns whether it is open.
-    /// Collapsed categories open while searching.
+    /// Collapsed categories open while searching. `id` is what `expanded`
+    /// remembers it by.
     fn category_row(
         &mut self,
         ui: &mut Ui,
+        id: &str,
         label: &str,
         query: &str,
         draw_icon: impl FnOnce(&egui::Painter, Rect),
     ) -> bool {
-        let open = !query.is_empty() || self.expanded.contains(label);
+        let open = !query.is_empty() || self.expanded.contains(id);
         let (rect, resp) =
             ui.allocate_exact_size(vec2(ui.available_width(), CATEGORY_ROW), Sense::click());
         let fill = if resp.hovered() {
@@ -1530,8 +1540,8 @@ impl App {
             bold(13.0),
             TEXT,
         );
-        if resp.clicked() && !self.expanded.remove(label) {
-            self.expanded.insert(label.to_owned());
+        if resp.clicked() && !self.expanded.remove(id) {
+            self.expanded.insert(id.to_owned());
         }
         open
     }
@@ -6990,6 +7000,97 @@ mod key_image_tests {
         frame(&ctx, &mut app, &mut profile, Vec::new());
         assert!(app.image_editor.is_none());
         assert_eq!(profile, original);
+    }
+}
+
+#[cfg(test)]
+mod action_list_tests {
+    use super::*;
+
+    fn plugin(id: &str, name: &str) -> Arc<plugins::CatalogPlugin> {
+        Arc::new(plugins::CatalogPlugin {
+            id: id.into(),
+            name: name.into(),
+            version: String::new(),
+            author: String::new(),
+            category: name.into(),
+            category_icon: None,
+            icon: None,
+            actions: vec![plugins::CatalogAction {
+                uuid: format!("{id}.a"),
+                name: format!("Action of {id}"),
+                tooltip: String::new(),
+                icon: None,
+                states: vec![],
+                automatic_states: true,
+                has_inspector: false,
+                visible: true,
+                in_multi_actions: true,
+                in_key_logic: true,
+                form: None,
+            }],
+            status: Status::Running,
+            dir: std::path::PathBuf::new(),
+            official_only: false,
+            form: None,
+            dev_source: None,
+            source: 0,
+        })
+    }
+
+    /// Draws the list and returns its texts with their centers.
+    fn frame(
+        ctx: &egui::Context,
+        app: &mut App,
+        events: Vec<egui::Event>,
+    ) -> Vec<(String, egui::Pos2)> {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, 900.0))),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| app.key_actions(ui));
+        output.textures_delta.clear();
+        output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => {
+                    Some((t.galley.job.text.clone(), t.pos + t.galley.size() / 2.0))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn plugins_with_the_same_name_open_one_by_one() {
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        let mut app = super::clipboard_tests::editor();
+        runtime::lock(&app.state).catalog.plugins = vec![
+            plugin("com.example.one", "Dice"),
+            plugin("com.example.two", "Dice"),
+        ];
+        frame(&ctx, &mut app, Vec::new());
+        let texts = frame(&ctx, &mut app, Vec::new());
+        let headers: Vec<_> = texts.iter().filter(|(t, _)| t == "Dice").collect();
+        assert_eq!(headers.len(), 2);
+        let pos = headers[1].1;
+        for pressed in [true, false] {
+            let button = egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let events = vec![egui::Event::PointerMoved(pos), button];
+            frame(&ctx, &mut app, events);
+        }
+        let texts = frame(&ctx, &mut app, Vec::new());
+        let shown = |text: &str| texts.iter().any(|(t, _)| t == text);
+        assert!(shown("Action of com.example.two"));
+        assert!(!shown("Action of com.example.one"));
     }
 }
 

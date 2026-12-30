@@ -329,7 +329,8 @@ impl Plugin {
         self
     }
 
-    /// The group in Deckly's action list; the plugin name by default.
+    /// Has no effect: Deckly's action list shows a plugin's actions under
+    /// the plugin's name. Marketplace categories are set in the listing.
     pub fn category(mut self, category: &str) -> Self {
         category.clone_into(&mut self.manifest.category);
         self

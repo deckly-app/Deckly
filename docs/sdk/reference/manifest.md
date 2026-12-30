@@ -42,13 +42,13 @@ plugin folder. The SDK writes it: run the plugin program with
 | Field | Set with | Meaning |
 | --- | --- | --- |
 | `id` | `Plugin::new(id, _)` | Reverse-DNS id, also the folder name. Letters, digits, `.`, `-`, `_`; at most 128 bytes. Never change it after release. |
-| `name` | `Plugin::new(_, name)` | Shown in the Plugins tab. Required. |
+| `name` | `Plugin::new(_, name)` | Shown in the Plugins tab and above the plugin's actions in the action list. Required. |
 | `version` | `.version(..)` | The plugin's version; `0.0.1` if not set. |
 | `author` | `.author(..)` | Shown with the plugin. |
 | `license` | `.license(..)` | The plugin's licence, such as `MIT`. |
 | `description` | `.description(..)` | Up to 2000 characters. |
 | `icon` | `.icon(..)` | An image in the plugin folder. |
-| `category` | `.category(..)` | The group in the action list; the plugin's name when empty. |
+| `category` | `.category(..)` | Has no effect: the action list shows a plugin's actions under its `name`. The Marketplace's categories are set in [its listing](../publish/listing.md). |
 | `protocol` | the SDK | The protocol number the plugin needs. Deckly refuses to start a plugin that needs a newer one. |
 | `sdk` | the SDK | The SDK version that wrote the manifest. |
 | `services` | | Host services the plugin uses. Empty for now. |

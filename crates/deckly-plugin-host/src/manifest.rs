@@ -226,9 +226,11 @@ impl Manifest {
         }
     }
 
-    /// The name the action list groups this plugin's actions under.
+    /// The name the action list groups this plugin's actions under. A Deckly
+    /// plugin always goes by its own name: a kind, such as "Fun", does not
+    /// say whose actions they are.
     pub fn category_name(&self) -> &str {
-        if self.category.is_empty() {
+        if self.deckly.is_some() || self.category.is_empty() {
             &self.name
         } else {
             &self.category
