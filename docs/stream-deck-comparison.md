@@ -10,7 +10,7 @@ proposal; the project owner decides.
 
 1. **Finish what is already written.** `feature/wallpaper-slideshow` is not in
    `main` and has a merge conflict. Timer and Close are merged.
-2. **Stop losing settings on import.** Done on `fix/import-lost-settings`; what
+2. **Stop losing settings on import.** Done; what
    remains is below.
 3. **Soundboard, Hotkey Switch and the richer System actions.** With Timer they
    close the gap in built-in actions for key-only devices.
