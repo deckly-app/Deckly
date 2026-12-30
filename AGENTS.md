@@ -48,6 +48,8 @@ Crates form layers. A crate may depend only on crates in lower layers.
 | tool | `deckly-cli` | The plugin tool for plugin authors: `create` (a new project from templates), `build`, `link`/`unlink`/`list`, `dev`, `validate`, `screenshot`, `pack`, `release` (a GitHub release on the author's repository), `log`, `doctor`. Also installed as `cargo-deckly`. Depends only on `deckly-plugin-protocol` and `deckly-draw` (L1), never on the app, the host or the SDK; runs `cargo`, `git` and `gh` as commands. Own version (`0.0.x`). |
 | example | `examples/hello-deckly`, `examples/counter-plugin`, `examples/transport-bench` | The plugin from the SDK book's Getting started page, a fuller example Deckly plugin with its tests, and the transport measurements. Not shipped in releases. |
 
+`vendor/epaint` is egui's text code with LCD smoothing added; `vendor/README.md` says what was changed and what to do when egui is updated.
+
 Planned, add when the work starts (not before): headless control and inspection of Deckly, as more subcommands of `deckly-cli`.
 
 The plugin SDK docs for plugin authors are the mdBook in `docs/sdk`, published on GitHub Pages; `cargo dev book` builds them. A change to the SDK's API updates those pages in the same branch. `skills/create-deckly-plugin/SKILL.md` takes an AI agent from nothing to a working plugin; a change to `deckly-cli` or to the first steps updates it too. Rules for plugins, such as transparent keys, search fields, icons and one-screen READMEs, live in `docs/sdk/guide/look.md` and `docs/sdk/publish/pictures.md`; the skills and the `deckly-cli` templates repeat the short form, so change them together. The empty decks of `deckly-cli screenshot` are rendered from `docs/assets/deck-*.blend` (Blender, Cycles; frame 1920 × 1080). `docs/plugin-sdk.md` is the design record for Deckly contributors, not user docs.
@@ -72,6 +74,15 @@ The plugin SDK docs for plugin authors are the mdBook in `docs/sdk`, published o
 - Low startup time, idle CPU, memory, and key-press latency on all platforms. No busy polling; block on device reads or use events.
 - Re-render and re-send a key image only when it changed.
 - Measure before optimizing and do not claim numbers you did not measure.
+
+### Sharp at every scale
+
+Text, icons and pictures look as sharp as in the programs beside Deckly, first of all at 100% scale, where every blur shows.
+
+- Text goes through `theme::font` and `theme::bold`. They smooth letters the way the system does (ClearType on Windows), with the changed `epaint` in `vendor/`. Do not load fonts or change hinting anywhere else.
+- A picture becomes a texture of exactly the pixels it is drawn on: scale it first (`prefs::shrink_to`, `Picture::texture`) for points × `pixels_per_point`, rounded, and place it with `round_to_pixels`. The graphics card must not scale it; it has no mipmaps and skips pixels.
+- Icons are Phosphor glyphs. Draw one only when the set has nothing that fits, as clean as those.
+- Before a visual change is finished, enlarge a screenshot at 100% and look at the pixels, beside the official app where it has the same thing: menus, lists, dialogs and keys, not only the place you changed. Look at 125% and 150% too.
 
 ## 5. Clean-room implementation
 

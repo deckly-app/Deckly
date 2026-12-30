@@ -75,12 +75,56 @@ pub fn bold(size: f32) -> FontId {
 }
 
 pub fn apply(ctx: &egui::Context) {
+    set_fonts(ctx, false);
+    set_style(ctx);
+}
+
+/// Smooths letters over the stripes of an LCD pixel where the system does so
+/// for other programs. Asking may take a moment on Linux, so the answer comes
+/// from a thread there.
+pub fn follow_system(ctx: &egui::Context) {
+    if cfg!(target_os = "linux") {
+        let ctx = ctx.clone();
+        let ask = move || {
+            if crate::os::text::lcd() {
+                set_fonts(&ctx, true);
+                ctx.request_repaint();
+            }
+        };
+        // Without a thread, text stays gray.
+        let _ = std::thread::Builder::new()
+            .name("font-smoothing".into())
+            .spawn(ask);
+    } else if crate::os::text::lcd() {
+        set_fonts(ctx, true);
+    }
+}
+
+pub(crate) fn set_fonts(ctx: &egui::Context, lcd: bool) {
+    let letters = |bytes| {
+        let mut font = FontData::from_owned(bytes);
+        if lcd {
+            font.lcd = true;
+            // With three times the resolution, letters can stand between
+            // pixels, which spaces them evenly, and stay sharp.
+            font.tweak.subpixel_binning = Some(true);
+        }
+        font
+    };
     let mut fonts = FontDefinitions::default();
+    // egui's own letters, for code and where the system's fonts are missing.
+    for name in ["Hack", "Ubuntu-Light"] {
+        if let Some(font) = fonts.font_data.get_mut(name) {
+            let font = std::sync::Arc::make_mut(font);
+            font.lcd = lcd;
+            font.tweak.subpixel_binning = lcd.then_some(true);
+        }
+    }
     let (regular, bold) = system_ui_fonts();
     if let Some(bytes) = regular {
         fonts
             .font_data
-            .insert("system-ui".into(), FontData::from_owned(bytes).into());
+            .insert("system-ui".into(), letters(bytes).into());
         if let Some(family) = fonts.families.get_mut(&FontFamily::Proportional) {
             family.insert(0, "system-ui".into());
         }
@@ -96,14 +140,16 @@ pub fn apply(ctx: &egui::Context) {
     if let Some(bytes) = bold {
         fonts
             .font_data
-            .insert("system-ui-bold".into(), FontData::from_owned(bytes).into());
+            .insert("system-ui-bold".into(), letters(bytes).into());
         bold_family.insert(0, "system-ui-bold".into());
     }
     fonts
         .families
         .insert(FontFamily::Name(BOLD.into()), bold_family);
     ctx.set_fonts(fonts);
+}
 
+fn set_style(ctx: &egui::Context) {
     ctx.set_theme(egui::ThemePreference::Dark);
     ctx.style_mut_of(egui::Theme::Dark, |style| {
         let v = &mut style.visuals;
@@ -167,4 +213,40 @@ fn system_ui_fonts() -> (Option<Vec<u8>>, Option<Vec<u8>>) {
     };
     let read = |paths: &[&str]| paths.iter().find_map(|p| std::fs::read(p).ok());
     (read(regular), read(bold))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The colours in the font texture after drawing a word.
+    fn colored(lcd: bool) -> bool {
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        set_fonts(&ctx, lcd);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.painter().text(
+                egui::Pos2::ZERO,
+                egui::Align2::LEFT_TOP,
+                "Will",
+                font(13.0),
+                TEXT,
+            );
+        });
+        output.textures_delta.clear();
+        ctx.fonts(|f| {
+            f.image()
+                .pixels
+                .iter()
+                .any(|p| p.r() != p.g() || p.g() != p.b())
+        })
+    }
+
+    #[test]
+    fn only_lcd_smoothing_colors_the_edges_of_letters() {
+        assert!(!colored(false));
+        if system_ui_fonts().0.is_some() {
+            assert!(colored(true));
+        }
+    }
 }

@@ -96,10 +96,16 @@ The plugin id must never change once people use the plugin.
      up. A plugin that works at once, such as dice, marks nothing.
      If the SDK in `Cargo.toml` does not have it yet, say so to the user.
    - Settings few people need go in a closed section, "Advanced".
-4. Replace the icons in `assets/` with SVGs of your own: one object that is
-   clear at 32 pixels without the plugin's name, two to four colours, no
-   stars, glows or tiny details. Draw two or three variants, look at each
-   small and large, and let the user choose. The rules for keys and icons:
+4. Replace the icons in `assets/`. Take them from
+   [Phosphor](https://phosphoricons.com/) (MIT; add its licence file), the set
+   Deckly itself uses; draw your own only when it has nothing that fits, and
+   then as clean as those. Two files each: for the action list plain white,
+   Regular weight, no colours or dark edge, `viewBox` cropped to the drawing;
+   for the key Bold or Fill with a thin dark edge, coloured only where the
+   colour says something. One object, clear without the plugin's name. Render
+   them at 14 and 32 pixels and look: muddy, tiny or uneven is not finished.
+   Show the user two or three variants to choose from. No company logos. The
+   rules for keys and icons:
    <https://deckly-app.github.io/Deckly/guide/look.html>.
 5. Write tests with the SDK's test harness for what the action does.
 
