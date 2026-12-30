@@ -62,10 +62,14 @@ The rules: https://deckly-app.github.io/Deckly/guide/look.html
 - Keys are transparent, also for errors and results. Fill the background
   only when the colour says something or the user chose it.
 - One value or picture, large, and at most one short line with it.
-- Icons are SVGs of one object that is clear at 32 pixels without the
-  plugin's name: two to four colours, no stars, glows or tiny details. Draw
-  two or three variants, look at each small and large, and let the user
-  choose.
+- Icons are SVGs from Phosphor (https://phosphoricons.com/, MIT; add its
+  licence file), the set Deckly uses; draw your own only when it has nothing
+  that fits, and then as clean as those. For the action list: plain white,
+  Regular weight, no colours or dark edge, `viewBox` cropped to the drawing.
+  For keys: Bold or Fill with a thin dark edge, coloured only where the colour
+  says something. One object, clear without the plugin's name, no company
+  logos. Look at them at 14 and 32 pixels: muddy, tiny or uneven is not
+  finished. Let the user choose between two or three variants.
 - What the user looks up by name (a city, a song) is a search field,
   `form.search`, never a text field with a list and a refresh button.
 - What all keys share (an address, an account, a home city) goes in the
